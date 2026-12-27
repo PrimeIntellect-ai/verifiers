@@ -50,6 +50,13 @@ from verifiers.v1.kv.types import (
 from verifiers.v1.trace import Trace
 from verifiers.v1.utils.logging import get_logger
 
+# Prime-RL provides msgspec. Standalone verifiers installations and older
+# vLLM endpoints continue to use the JSON response with base64 routing.
+try:
+    import msgspec
+except ImportError:
+    msgspec = None
+
 logger = get_logger(__name__)
 
 _SPAWN_TICKET_RE = re.compile(r"__KV_SPAWN:([A-Za-z0-9_-]+)__\n?")
@@ -105,6 +112,22 @@ def _contiguous_runs(candidates: list[Sequence[int]]):
                 yield pos[start:i]
                 start = i
         yield pos[start:]
+
+
+def _kv_headers(headers: Mapping[str, str] | None, api_key: str | None) -> dict[str, str]:
+    out = dict(headers or {})
+    if api_key and api_key != "EMPTY":
+        out.setdefault("Authorization", f"Bearer {api_key}")
+    if msgspec is not None and not any(k.lower() == "accept" for k in out):
+        out["Accept"] = "application/msgpack, application/json"
+    return out
+
+
+def _kv_result(response: httpx.Response) -> Any:
+    content_type = response.headers.get("content-type", "").partition(";")[0]
+    if msgspec is not None and content_type == "application/msgpack":
+        return msgspec.msgpack.decode(response.content)["result"]
+    return response.json().get("result")
 
 
 def _vllm_root_url(base_url: str) -> str:
@@ -190,12 +213,9 @@ class KVSessionController:
             self._http = http_client
             self._owns_http = False
         else:
-            req_headers: dict[str, str] = dict(headers or {})
-            if api_key and api_key != "EMPTY":
-                req_headers.setdefault("Authorization", f"Bearer {api_key}")
             self._http = httpx.AsyncClient(
                 base_url=self.vllm_root,
-                headers=req_headers,
+                headers=_kv_headers(headers, api_key),
                 timeout=httpx.Timeout(120.0, connect=10.0),
                 trust_env=False,
             )
@@ -261,8 +281,7 @@ class KVSessionController:
     async def _rpc(self, op: str, payload: dict[str, Any] | None = None) -> Any:
         resp = await self._http.post("/kv_lab_rpc", json={"op": op, "payload": payload or {}})
         resp.raise_for_status()
-        data = resp.json()
-        return data.get("result")
+        return _kv_result(resp)
 
     async def ensure_anatomy(self) -> dict[str, Any]:
         if self._anatomy is None:
@@ -1469,12 +1488,9 @@ class KVRolloutRegistry:
         self.kv_max_tag_len = max(1, int(kv_max_tag_len))
         self.kv_max_tags = max(1, int(kv_max_tags))
 
-        req_headers: dict[str, str] = dict(headers or {})
-        if api_key and api_key != "EMPTY":
-            req_headers.setdefault("Authorization", f"Bearer {api_key}")
         self._http = httpx.AsyncClient(
             base_url=self.vllm_root,
-            headers=req_headers,
+            headers=_kv_headers(headers, api_key),
             timeout=httpx.Timeout(300.0, connect=30.0),
             limits=httpx.Limits(max_connections=32, max_keepalive_connections=8),
             trust_env=False,

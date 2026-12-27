@@ -39,17 +39,12 @@ from verifiers.v1.graph import PendingTurn
 from verifiers.v1.kv.controller import (
     KVRolloutRegistry,
     KVSessionController,
+    _kv_headers,
+    _kv_result,
     _vllm_root_url,
 )
 from verifiers.v1.types import Response
 from verifiers.v1.utils.logging import get_logger
-
-# Prime-RL provides msgspec. Standalone verifiers installations and older
-# vLLM endpoints continue to use the JSON response with base64 routing.
-try:
-    import msgspec
-except ImportError:
-    msgspec = None
 
 logger = get_logger(__name__)
 
@@ -160,12 +155,7 @@ class KVTrainClient(TrainClient):
 
     def __init__(self, config: TrainClientConfig) -> None:
         super().__init__(config)
-        self._kv_headers = dict(resolve_headers(config))
-        if msgspec is not None and not any(k.lower() == "accept" for k in self._kv_headers):
-            self._kv_headers["Accept"] = "application/msgpack, application/json"
-        api_key = resolve_api_key(config)
-        if api_key and api_key != "EMPTY":
-            self._kv_headers.setdefault("Authorization", f"Bearer {api_key}")
+        self._kv_headers = _kv_headers(resolve_headers(config), resolve_api_key(config))
         root_url = _vllm_root_url(config.base_url)
         self._kv_http = self._make_kv_http(root_url)
         self._kv_http_by_root: dict[str, httpx.AsyncClient] = {root_url: self._kv_http}
@@ -469,11 +459,7 @@ class KVTrainClient(TrainClient):
                             f"vLLM /kv_lab/session/turn failed ({http_resp.status_code}): {http_resp.text}",
                             status_code=http_resp.status_code,
                         )
-                    content_type = http_resp.headers.get("content-type", "").partition(";")[0]
-                    if msgspec is not None and content_type == "application/msgpack":
-                        turn_data = msgspec.msgpack.decode(http_resp.content)["result"]
-                    else:
-                        turn_data = http_resp.json()["result"]
+                    turn_data = _kv_result(http_resp)
                 except ProviderError:
                     raise
                 except Exception as exc:

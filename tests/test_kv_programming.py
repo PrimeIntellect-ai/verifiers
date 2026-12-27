@@ -350,6 +350,8 @@ async def test_multiagent_registry_modes_editable_snapshot_and_import_span():
     rpc_log: list[tuple[str, dict[str, Any]]] = []
 
     class _FakeResp:
+        headers = {}
+
         def __init__(self, data: dict[str, Any]):
             self.status_code = 200
             self._data = data
@@ -541,6 +543,7 @@ async def test_text_compaction_controller_rotation_and_dag_pointer_rewrite():
 
     async def _fake_post(path: str, json: dict | None = None, **kwargs):
         class _Resp:
+            headers = {}
             status_code = 200
             text = "ok"
 
@@ -901,6 +904,7 @@ async def test_registry_propagates_discovered_unit_block_size() -> None:
 
     async def _fake_post(path: str, json: dict | None = None, **kwargs):
         class _Resp:
+            headers = {}
             status_code = 200
             text = "ok"
 
