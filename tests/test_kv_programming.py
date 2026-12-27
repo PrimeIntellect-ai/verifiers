@@ -2332,3 +2332,36 @@ async def test_broken_trace_does_not_prevent_remote_cleanup():
         agent.session_id for agent in agents
     }
     assert reg._http.is_closed
+
+
+def test_journal_rechecks_earlier_tokens_edits_and_fork_rewrites():
+    from verifiers.v1.kv.controller import _JournalEncoder
+    from verifiers.v1.kv.types import AgentTraceProgram, ForkSpec, MutationOp, TurnSegment
+
+    edit = MutationOp("import_span_kv", src_agent_id="parent", src_turn_idx=0, src_positions=[0], positions=[1])
+    first = TurnSegment(0, [10, 11], [12], [-1e-8], False, [edit])
+    second = TurnSegment(1, [12, 13], [14], [-0.0], False)
+    child = AgentTraceProgram("child", 1, ForkSpec("parent", 0), [first, second])
+    chain = MutationProgram("child", segments=[first, second])
+    dag = MutationProgram('r"⚡', agents=[child], metadata={"agents": [{"segments": ["x", "é"]}]})
+    encoder = _JournalEncoder()
+
+    def check():
+        for program in (chain, dag):
+            assert encoder.encode(program) == program.to_json()
+
+    check()
+    first.dropped_trailing_token = True
+    check()
+    first.input_token_ids[0] = 999
+    check()
+    first.rollout_logprobs[0] = -0.125
+    check()
+    edit.src_positions[0] = 1
+    check()
+    edit.src_agent_id = child.fork_from.parent_agent_id = "parent__seg0"
+    child.branch_index = 3
+    dag.detach_cross_agent_kv = True
+    check()
+    first.edits_after_turn.clear()
+    check()

@@ -16,6 +16,7 @@ Sits in the `verifiers` v1 host process alongside `InterceptionServer` and maint
 from __future__ import annotations
 
 import asyncio
+import json
 import re
 import secrets
 import time
@@ -138,6 +139,51 @@ def _vllm_root_url(base_url: str) -> str:
     return url
 
 
+class _JournalEncoder:
+    """Reuse compact JSON for unchanged turn snapshots in this rollout.
+
+    Only the top-level program and agent records are composed here. All user
+    strings, metadata, fork edges and segment contents go through the normal
+    JSON encoder. Never key solely on turn number or list length: earlier
+    edits can change when a branch rotates or an agent imports a span.
+    """
+
+    def __init__(self) -> None:
+        self._turns: dict[int, tuple[dict, str]] = {}
+        self._dump = json.JSONEncoder(separators=(",", ":")).encode
+
+    def clear(self) -> None:
+        self._turns.clear()
+
+    def _turn(self, segment: TurnSegment, snapshot: dict) -> str:
+        # to_dict() copies the flat payload arrays, including edit positions.
+        # An id is just a lookup hint. Compare the whole snapshot on every hit.
+        entry = self._turns.get(id(segment))
+        if entry is None or entry[0] != snapshot:
+            entry = (snapshot, self._dump(snapshot))
+            self._turns[id(segment)] = entry
+        return entry[1]
+
+    def _record(self, program: MutationProgram | AgentTraceProgram, fields: dict) -> str:
+        items = []
+        for key, value in fields.items():
+            if key == "segments":
+                pairs = zip(program.segments, value, strict=True)
+                encoded = "[" + ",".join(self._turn(seg, snapshot) for seg, snapshot in pairs) + "]"
+            elif key == "agents" and isinstance(program, MutationProgram):
+                agents = zip(program.agents, value, strict=True)
+                encoded = "[" + ",".join(self._record(agent, data) for agent, data in agents) + "]"
+            else:
+                encoded = self._dump(value)
+            items.append(self._dump(key) + ":" + encoded)
+        return "{" + ",".join(items) + "}"
+
+    def encode(self, program: MutationProgram) -> str:
+        if not program.agents and len(program.segments) <= 1:
+            return program.to_json()
+        return self._record(program, program.to_dict())
+
+
 class AgentBusyError(RuntimeError):
     """Raised when attempting to access a KV cache while its agent is actively generating."""
 
@@ -206,6 +252,7 @@ class KVSessionController:
         self.leaf_node_id: int | None = None
         self.init_snapshot_id: str | None = None
         self.state: AgentKVState = "IDLE_PARKED"
+        self._journal = _JournalEncoder()
         self._on_sync = on_sync
         self._on_unit_block_size = on_unit_block_size
 
@@ -537,7 +584,7 @@ class KVSessionController:
             return
         self.program.metadata["unit_block_size"] = self.unit_block_size
         self.program.metadata["committed_epochs"] = self.committed_epochs
-        self.trace.info[KV_MUTATION_PROGRAM_INFO_KEY] = self.program.to_json()
+        self.trace.info[KV_MUTATION_PROGRAM_INFO_KEY] = self._journal.encode(self.program)
         self.trace.info[KV_UNIT_BLOCK_SIZE_INFO_KEY] = self.unit_block_size
 
     # ------------------------------------------------------------------
@@ -1471,8 +1518,11 @@ class KVSessionController:
                         await self._http.aclose()
                     except Exception:
                         pass
-                if sync_trace:
-                    self.sync_trace_info()
+                try:
+                    if sync_trace:
+                        self.sync_trace_info()
+                finally:
+                    self._journal.clear()
 
         cleanup_task = asyncio.create_task(_remote_cleanup())
         try:
@@ -1538,6 +1588,7 @@ class KVRolloutRegistry:
         self.root_agent_id: str | None = None
         self.agents: dict[str, KVSessionController] = {}
         self.agent_order: list[str] = []
+        self._journal = _JournalEncoder()
         self._rotation_counts: dict[str, int] = {}
         self.snapshots: dict[str, KVSessionController] = {}
         self.snapshot_owners: dict[str, str] = {}
@@ -2159,7 +2210,7 @@ class KVRolloutRegistry:
             eff_ubs = root.unit_block_size if root._unit_block_size_discovered else self.unit_block_size
             root.program.metadata["unit_block_size"] = eff_ubs
             root.program.metadata["committed_epochs"] = root.committed_epochs
-            self.trace.info[KV_MUTATION_PROGRAM_INFO_KEY] = root.program.to_json()
+            self.trace.info[KV_MUTATION_PROGRAM_INFO_KEY] = self._journal.encode(root.program)
             self.trace.info[KV_UNIT_BLOCK_SIZE_INFO_KEY] = eff_ubs
             return
 
@@ -2174,7 +2225,7 @@ class KVRolloutRegistry:
                 "parked_excludes_last_sample": True,
             },
         )
-        self.trace.info[KV_MUTATION_PROGRAM_INFO_KEY] = dag_prog.to_json()
+        self.trace.info[KV_MUTATION_PROGRAM_INFO_KEY] = self._journal.encode(dag_prog)
         self.trace.info[KV_UNIT_BLOCK_SIZE_INFO_KEY] = self.unit_block_size
 
         # Also emit per-branch single-agent programs for Level-1 isolated fallback
@@ -2190,9 +2241,11 @@ class KVRolloutRegistry:
                         "parked_excludes_last_sample": True,
                     },
                 )
-                by_branch[str(a.branch_index)] = p_single.to_json()
+                by_branch[str(a.branch_index)] = self._journal.encode(p_single)
         if by_branch:
             self.trace.info[KV_MUTATION_PROGRAMS_INFO_KEY] = by_branch
+        else:
+            self.trace.info.pop(KV_MUTATION_PROGRAMS_INFO_KEY, None)
 
     async def close(self) -> None:
         """Close EVERY agent session and release EVERY CoW snapshot so 0 GPU KV blocks leak."""
@@ -2218,7 +2271,10 @@ class KVRolloutRegistry:
 
             # Persist once after draining writers and releasing pages. An
             # invalid trace must never prevent cleanup of the remaining agents.
-            self.sync_trace_info()
+            try:
+                self.sync_trace_info()
+            finally:
+                self._journal.clear()
 
         cleanup_task = asyncio.create_task(_close_all())
         try:
