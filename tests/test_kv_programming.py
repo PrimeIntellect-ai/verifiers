@@ -2044,3 +2044,32 @@ def test_bad_route_sidecars_cannot_be_restamped_as_complete_turns(change):
     assert _slice_routed_experts_tail(None, tail_rows=2, logical_start=3) is None
     with pytest.raises(ProviderError, match="router replay"):
         _slice_routed_experts_tail(wire | change, tail_rows=2, logical_start=3)
+
+
+@pytest.mark.asyncio
+async def test_search_and_eviction_respect_role_gaps_utf8_boundaries_tags_and_pins():
+    ctrl = KVSessionController(trace=_make_dummy_trace(), vllm_base_url="http://unused/v1")
+    try:
+        ctrl.bind_decoder(lambda ids: bytes(ids).decode("utf-8", errors="replace"))
+        tokens = list("aXb😀 café!".encode())
+        ctrl.record_turn(
+            turn_idx=0, vllm_input_token_ids=tokens,
+            completion_ids=[68], completion_logprobs=[-0.5], message_spans=[("user", 0, len(tokens))],
+        )
+        ctrl.tag("gap", [0, 2])
+        ctrl.tag("remove", [1])
+        ctrl.pin([0, 2, 3])
+        assert ctrl.find_text("ab", within="gap", role="user") == []
+        assert ctrl.find_text(".", regex=True, max_matches=0) == []
+        for query in ("😀", "b😀", "café", "é!", "aXb😀 café!"):
+            hit, = ctrl.find_text(query, role="user")
+            assert ctrl.read_text({"start": hit["start"], "end": hit["end"]})["text"] == query
+        ctrl._apply_local_eviction([1, 1, -1, 99])
+        assert ctrl.resolve_positions("gap") == [0, 1]
+        assert ctrl._pinned == {0, 1, 2}
+        assert "remove" not in ctrl._tags
+        assert ctrl.resolve_positions("msg:0") == list(range(len(tokens) - 1))
+        assert ctrl.find_text("ab", within="gap", role="user")[0]["length"] == 2
+        assert ctrl.find_text("😀")[0]["length"] == 4
+    finally:
+        await ctrl.close()

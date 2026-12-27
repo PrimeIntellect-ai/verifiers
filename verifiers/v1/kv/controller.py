@@ -19,11 +19,14 @@ import asyncio
 import re
 import secrets
 import time
+from bisect import bisect_left, bisect_right
 from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from contextlib import AsyncExitStack, asynccontextmanager
+from itertools import accumulate, compress, islice
 from typing import Any, Literal
 
 import httpx
+import numpy as np
 
 from verifiers.v1.kv.optimizer import compile_staged_ops, validate_merge_weights
 from verifiers.v1.kv.types import (
@@ -52,6 +55,22 @@ _READ_ONLY_OPS = frozenset(
     {"info", "turns", "messages", "read_text", "find", "stats", "probe_attention", "staged"}
 )
 _WRITE_OPS = frozenset({"tag", "untag", "pin", "unpin", "stage", "reset_staged", "commit"})
+
+
+def _contiguous_runs(candidates: list[Sequence[int]]):
+    """Never match across a gap in a tag, including within a role filter."""
+    for pos in candidates:
+        if not pos:
+            continue
+        if pos[-1] - pos[0] + 1 == len(pos):
+            yield pos
+            continue
+        start = 0
+        for i in range(1, len(pos)):
+            if pos[i] != pos[i - 1] + 1:
+                yield pos[start:i]
+                start = i
+        yield pos[start:]
 
 
 def _vllm_root_url(base_url: str) -> str:
@@ -485,30 +504,34 @@ class KVSessionController:
         if not dropped_positions:
             return
         old_len = len(self.live_tokens)
-        drop_set = set(int(p) for p in dropped_positions if 0 <= int(p) < old_len)
-        if not drop_set:
+        drop = np.asarray(dropped_positions, dtype=np.int64)
+        drop = drop[(drop >= 0) & (drop < old_len)]
+        if not len(drop):
             return
+        # A prefix count maps *boundaries*, even if a boundary token
+        # itself is dropped. Contiguous spans therefore stay contiguous.
+        keep = np.ones(old_len, dtype=np.uint8)
+        keep[drop] = 0
+        before = np.empty(old_len + 1, dtype=np.int64)
+        before[0] = 0
+        np.cumsum(keep, out=before[1:])
+        first = int(drop.min())
 
-        old_to_new: dict[int, int] = {}
-        new_tokens: list[int] = []
-        new_idx = 0
-        for old_idx, tok in enumerate(self.live_tokens):
-            if old_idx in drop_set:
-                continue
-            old_to_new[old_idx] = new_idx
-            new_tokens.append(tok)
-            new_idx += 1
+        def remap(pos: list[int]) -> list[int]:
+            # Both registered spans and resolved tags are sorted and unique.
+            if not pos or pos[-1] < first:
+                return pos
+            if pos[-1] - pos[0] + 1 == len(pos):
+                return list(range(int(before[pos[0]]), int(before[pos[-1] + 1])))
+            idx = np.asarray(pos, dtype=np.int64)
+            return before[idx[keep[idx] != 0]].tolist()
 
-        self.live_tokens = new_tokens
-        self._pinned = {old_to_new[p] for p in self._pinned if p in old_to_new}
+        self.live_tokens = list(compress(self.live_tokens, keep.tobytes()))
+        pins = np.fromiter(self._pinned, dtype=np.int64)
+        self._pinned = set(before[pins[keep[pins] != 0]].tolist())
         for span in self._spans:
-            span.positions = [old_to_new[p] for p in span.positions if p in old_to_new]
-        for tag_name in list(self._tags.keys()):
-            remapped = [old_to_new[p] for p in self._tags[tag_name] if p in old_to_new]
-            if remapped:
-                self._tags[tag_name] = remapped
-            else:
-                self._tags.pop(tag_name, None)
+            span.positions = remap(span.positions)
+        self._tags = {k: mapped for k, pos in self._tags.items() if (mapped := remap(pos))}
 
     # ------------------------------------------------------------------
     # Target Resolution Helpers
@@ -689,68 +712,51 @@ class KVSessionController:
         max_matches: int = 32,
     ) -> list[dict[str, Any]]:
         """Find text matches in live KV tokens and map them back to exact live token spans."""
-        if not query or not self.live_tokens:
+        if not query or not self.live_tokens or max_matches <= 0:
             return []
 
         live_len = len(self.live_tokens)
-        within_pos: list[int] | None = None
-        if within is not None:
-            within_pos = self.resolve_positions(within)
-            if not within_pos:
-                return []
-
-        if role is not None:
-            within_set = set(within_pos) if within_pos is not None else None
-            candidate_runs: list[list[int]] = []
-            for s in self._spans:
-                if s.kind in ("message", "imported") and s.role == role and s.alive:
-                    pos = (
-                        [p for p in s.positions if p in within_set]
-                        if within_set is not None
-                        else s.positions
-                    )
-                    if pos:
-                        candidate_runs.append(pos)
-        elif within_pos is not None:
-            # Split non-contiguous `within` positions into contiguous runs so
-            # regex/substring matches never bridge across unrelated regions.
-            candidate_runs = []
-            cur_run: list[int] = [within_pos[0]]
-            for p in within_pos[1:]:
-                if p == cur_run[-1] + 1:
-                    cur_run.append(p)
-                else:
-                    candidate_runs.append(cur_run)
-                    cur_run = [p]
-            candidate_runs.append(cur_run)
+        within_pos = self.resolve_positions(within) if within is not None else None
+        if within_pos == []:
+            return []
+        candidates: list[Sequence[int]]
+        if role is None:
+            candidates = [range(live_len) if within_pos is None else within_pos]
         else:
-            candidate_runs = [list(range(live_len))]
+            allowed = set(within_pos) if within_pos is not None else None
+            candidates = [
+                span.positions if allowed is None else [p for p in span.positions if p in allowed]
+                for span in self._spans
+                if span.kind in ("message", "imported") and span.role == role and span.alive
+            ]
 
-        pattern = re.compile(query) if regex else re.compile(re.escape(query))
+        pattern = re.compile(query if regex else re.escape(query))
         matches_out: list[dict[str, Any]] = []
+        decoded: dict[int, str] = {}
 
-        for run in candidate_runs:
-            if not run:
+        for run in _contiguous_runs(candidates):
+            ids = [self.live_tokens[p] for p in run]
+            # Search the exact text returned by read_text. Decoding one
+            # token at a time can split a UTF-8 character or lose spaces.
+            full_text = self._decode_tokens(ids)
+            hits = list(islice(pattern.finditer(full_text), max_matches - len(matches_out)))
+            if not hits:
                 continue
-            pieces: list[str] = []
-            char_starts: list[int] = []
-            char_ends: list[int] = []
-            cursor = 0
-            for p in run:
-                piece = self._decode_tokens([self.live_tokens[p]])
-                pieces.append(piece)
-                char_starts.append(cursor)
-                cursor += len(piece)
-                char_ends.append(cursor)
-            full_text = "".join(pieces)
+            pieces = []
+            for token in ids:
+                if token not in decoded:
+                    decoded[token] = self._decode_tokens([token])
+                pieces.append(decoded[token])
+            if "".join(pieces) == full_text:
+                # Common additive decoder. Avoid scanning all tokens again
+                # for each match, even for a frequent regular expression.
+                ends = list(accumulate(map(len, pieces)))
+                spans = [(bisect_right(ends, m.start()), bisect_left(ends, m.end()) + 1) for m in hits]
+            else:
+                spans = self._contextual_match_spans(ids, full_text, hits)
 
-            for m in pattern.finditer(full_text):
-                ms, me = m.start(), m.end()
-                hit_pos = [
-                    run[i]
-                    for i in range(len(run))
-                    if char_ends[i] > ms and char_starts[i] < me
-                ]
+            for m, (left, right) in zip(hits, spans, strict=True):
+                hit_pos = list(run[left:right])
                 if not hit_pos:
                     continue
                 rec = SpanRecord(
@@ -773,6 +779,33 @@ class KVSessionController:
                 if len(matches_out) >= max_matches:
                     return matches_out
         return matches_out
+
+    def _contextual_match_spans(
+        self, ids: list[int], text: str, hits: list[re.Match[str]]
+    ) -> list[tuple[int, int]]:
+        """Locate a match in a context-sensitive decoder, including split bytes."""
+        # For a partially decoded UTF-8 codepoint, the first byte already
+        # produces a replacement character, but only the last completes it.
+        # Locate the two boundaries separately. Cache lengths, not long texts.
+        lengths: dict[int, tuple[int, int]] = {0: (0, 0), len(ids): (len(text), len(text))}
+
+        def boundary(n: int) -> tuple[int, int]:
+            if n not in lengths:
+                prefix = self._decode_tokens(ids[:n])
+                stable = len(prefix)
+                if prefix.endswith("\ufffd") and not text.startswith(prefix):
+                    stable = len(prefix.rstrip("\ufffd"))
+                lengths[n] = (len(prefix), stable)
+            return lengths[n]
+
+        boundaries = range(len(ids) + 1)
+        return [
+            (
+                max(0, bisect_right(boundaries, m.start(), key=lambda n: boundary(n)[0]) - 1),
+                bisect_left(boundaries, m.end(), key=lambda n: boundary(n)[1]),
+            )
+            for m in hits
+        ]
 
     def tag(self, name: str, target: Any) -> dict[str, Any]:
         if self.strict_kv_only:
