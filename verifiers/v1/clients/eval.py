@@ -63,8 +63,8 @@ _BLOCKED_REQUEST_HEADERS = (
 )
 
 
-# Let the regex skip to CR/LF. The possessive optional LF keeps a CRLF together.
-_SSE_EVENT_END = re.compile(rb"(?:\r\n?+|\n)" * 2)
+# Let the regex skip to CR/LF; defer a trailing CR until the next byte rules out CRLF.
+_SSE_EVENT_END = re.compile(rb"(?:\r\n|\n|\r(?=[^\n]))" * 2)
 
 
 class EvalClient(Client):
