@@ -415,8 +415,11 @@ class Server:
                     request["message"], request.get("message_id")
                 )
             elif operation == "shutdown":
-                if self.tasks:
-                    await asyncio.gather(*self.tasks, return_exceptions=True)
+                pending = list(self.tasks)
+                for task in pending:
+                    task.cancel()
+                if pending:
+                    await asyncio.gather(*pending, return_exceptions=True)
                 result = {"response_metadata": await session.close()}
             else:
                 raise ValueError(f"unknown ACP session operation: {operation!r}")
