@@ -426,7 +426,7 @@ class HarborTask(Task[HarborData, State, HarborTaskConfig]):
                         f"(exit {identity.exit_code}): "
                         f"{(identity.stderr or identity.stdout).strip()[-500:]}"
                     )
-                owner = f" && chown {ids[0]}:{ids[1]} /tests && chmod u+rwx /tests"
+                owner = f" && chown {ids[0]}:{ids[1]} /tests && chmod u+rwx,go-w /tests"
             # The packaged tests must be all that is in /tests: in a shared box the
             # agent may have left a conftest.py or pytest.ini there, which the tests
             # would load. An existing directory is emptied in place using POSIX sh
@@ -434,13 +434,17 @@ class HarborTask(Task[HarborData, State, HarborTaskConfig]):
             # is replaced by a fresh directory. Ownership is set to the staging user
             # when switching from root, so a pre-existing /tests (e.g. mode 0700 owned
             # by agent_user) or missing /tests never blocks the non-root unpack.
+            # The owner changes, and nobody else may write, before /tests is emptied:
+            # the agent's programs may still run, and a /tests that the agent's user
+            # owns or that anyone can write to would take their files while it is
+            # emptied, or after the tests are unpacked.
             clear = (
-                "if [ -d /tests ] && [ ! -L /tests ]; then "
+                "if [ ! -d /tests ] || [ -L /tests ]; then "
+                "rm -f /tests && mkdir /tests; fi"
+                f"{owner} && "
                 "for p in /tests/* /tests/.[!.]* /tests/..?*; do "
                 'if [ -e "$p" ] || [ -L "$p" ]; then rm -rf -- "$p" || exit 1; fi; '
-                "done; "
-                "else rm -f /tests && mkdir /tests; fi"
-                f"{owner} && "
+                "done && "
             )
             # `$1` is the private directory that holds the archive (made below). It
             # goes once the archive is unpacked, and also when unpacking fails: the

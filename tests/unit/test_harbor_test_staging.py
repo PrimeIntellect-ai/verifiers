@@ -121,3 +121,15 @@ async def test_tests_arrive_complete_in_a_tests_folder_the_agent_owns(box, tmp_p
     await harbor_task(tmp_path).stage_tests(box)
 
     assert await staged_tree(box) == STAGED
+
+
+async def test_the_agent_user_cannot_add_to_tests_once_they_are_staged(box, tmp_path):
+    planted = await sh(
+        box, 'mkdir /tests && chown "$1" /tests && chmod 777 /tests', AGENT
+    )
+    assert planted.exit_code == 0, planted
+
+    await harbor_task(tmp_path).stage_tests(box)
+
+    added = await sh(box.with_user(AGENT), "test -w /tests")
+    assert added.exit_code != 0, "the agent's user can still write to /tests"
