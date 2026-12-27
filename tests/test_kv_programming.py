@@ -1895,3 +1895,23 @@ def test_ragged_weighted_merge_tracks_coverage_and_overlapping_sources():
         for pos, value in zip(op.positions, src):
             values[pos] = (1 - op.alpha) * values[pos] + op.alpha * value
     assert values[1:4] == pytest.approx([2.0, 2.5, 2.5])
+
+
+def test_routes_tail_preserves_byte_alignment_and_reuses_turn_data():
+    import base64
+
+    import numpy as np
+
+    from verifiers.v1.kv.client import _slice_routed_experts_tail
+
+    for dtype in (np.uint8, np.uint16, np.int32):
+        for width in (1, 2, 3, 7, 32):
+            rows = np.arange(17 * width, dtype=dtype).reshape(17, 1, width)
+            wire = dict(data=base64.b64encode(rows).decode("ascii"), dtype=rows.dtype.name, shape=list(rows.shape))
+            for n in range(1, len(rows) + 1):
+                result = _slice_routed_experts_tail(wire, tail_rows=n, logical_start=123)
+                assert result["start"] == 123 and result["shape"] == [n, 1, width]
+                assert base64.b64decode(result["data"]) == rows[-n:].tobytes()
+                if n == len(rows):
+                    assert result["data"] is wire["data"]
+                assert wire["shape"] == [17, 1, width]

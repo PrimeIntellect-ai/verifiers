@@ -8,6 +8,7 @@ live agent-authored probes & mutations through `KVSessionController`.
 from __future__ import annotations
 
 import base64
+import math
 from collections.abc import Mapping
 from typing import Any
 
@@ -25,7 +26,11 @@ from verifiers.v1.clients.train import (
     serialize_completion,
     tool_to_wire,
 )
-from verifiers.v1.configs.client import TrainClientConfig, resolve_api_key, resolve_headers
+from verifiers.v1.configs.client import (
+    TrainClientConfig,
+    resolve_api_key,
+    resolve_headers,
+)
 from verifiers.v1.configs.sampling import SamplingConfig
 from verifiers.v1.dialects import ChatDialect, Dialect
 from verifiers.v1.dialects.chat import message_to_wire
@@ -91,17 +96,26 @@ def _slice_routed_experts_tail(
     try:
         shape = list(wire["shape"])
         dtype = np.dtype(wire["dtype"])
-        raw = base64.b64decode(wire["data"])
-        arr = np.frombuffer(raw, dtype=dtype).reshape(shape)
-        if arr.shape[0] > tail_rows:
-            arr = np.ascontiguousarray(arr[-tail_rows:])
-        return {
-            "data": base64.b64encode(arr.tobytes()).decode("ascii"),
-            "shape": list(arr.shape),
-            "dtype": arr.dtype.name,
-            "start": int(logical_start),
-        }
-    except Exception:
+        data = wire["data"]
+        if dtype.hasobject or not shape or any(dim < 0 for dim in shape):
+            return wire
+        size = math.prod(shape) * dtype.itemsize
+        if len(data) != 4 * ((size + 2) // 3):
+            return wire
+        if shape[0] > tail_rows:
+            # Older engines send cumulative histories. Base64 groups three
+            # bytes into four characters. Skip complete groups without decoding.
+            n = math.prod(shape[1:]) * dtype.itemsize * tail_rows
+            groups, offset = divmod(size - n, 3)
+            suffix = data[4 * groups :]
+            if offset:
+                raw = base64.b64decode(suffix, validate=True)
+                suffix = base64.b64encode(memoryview(raw)[offset:]).decode("ascii")
+            data = suffix
+            shape[0] = tail_rows
+        # Native per-turn results require no binary re-encoding.
+        return {"data": data, "shape": shape, "dtype": dtype.name, "start": int(logical_start)}
+    except (KeyError, TypeError, ValueError, OverflowError):
         return wire
 
 
@@ -391,6 +405,7 @@ class KVTrainClient(TrainClient):
                         "token_ids": vllm_input_ids,
                         "sampling_params": sampling_params,
                         "return_routed_experts": True,
+                        "routed_experts_per_turn": True,
                         "snapshot_routed_experts_start": snapshot_re_start,
                         "expected_turn_idx": expected_turn_idx,
                     }
