@@ -104,8 +104,50 @@ def parse_judge_choice(
         match = re.search(choice_re, text_upper[verdict.end() :])
         return choices_by_upper.get(match.group(1)) if match else None
 
-    matches = re.findall(choice_re, text_upper)
-    return choices_by_upper.get(matches[-1]) if matches else None
+    return _fallback_choice(text_upper, choice_re, choices_by_upper, horizontal_space)
+
+
+def _fallback_choice(
+    text_upper: str,
+    choice_re: str,
+    choices_by_upper: dict[str, str],
+    horizontal_space: str,
+) -> str | None:
+    """Resolve a reply that carries no explicit FINAL/Answer/Verdict marker.
+
+    A reply that opens with a punctuated label of two or more characters states
+    its verdict first, so later label words are explanation. Otherwise the last
+    set-off label (one followed by punctuation, a dash, or the end of a line) is
+    the verdict; a label embedded in prose such as "no other value" is not.
+    Single-character labels keep the legacy last-mention fallback because "A."
+    or "1." is as likely a list marker as a verdict.
+    """
+    leading = re.match(
+        rf"[\s*`'\"#>]*{choice_re}[*`'\"]*{horizontal_space}*"
+        r"(?:[.,;:!\u2013\u2014]|-(?!\w)|$)",
+        text_upper,
+        re.MULTILINE,
+    )
+    if leading and len(leading.group(1)) > 1:
+        return choices_by_upper.get(leading.group(1))
+
+    matches = list(re.finditer(choice_re, text_upper))
+    if not matches:
+        return None
+    if all(len(choice) == 1 for choice in choices_by_upper):
+        return choices_by_upper.get(matches[-1].group(1))
+    set_off = [
+        match
+        for match in matches
+        if re.match(
+            rf"[*`'\"]*{horizontal_space}*(?:[.,;:!\u2013\u2014]|-(?!\w)|$)",
+            text_upper[match.end() :],
+            re.MULTILINE,
+        )
+    ]
+    if set_off:
+        return choices_by_upper.get(set_off[-1].group(1))
+    return None
 
 
 def verify_boxed_math_answer(
