@@ -5,7 +5,7 @@ from typing import Annotated, Any, Literal
 import numpy as np
 from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, field_serializer
 from pydantic.json_schema import WithJsonSchema
-from typing_extensions import TypedDict
+from typing_extensions import NotRequired, TypedDict
 
 
 def encode_ndarray(arr: np.ndarray) -> dict:
@@ -252,6 +252,7 @@ class RoutedExperts(TypedDict):
     data: Any
     shape: list[int]
     start: int
+    dtype: NotRequired[str]  # Older sidecars omit dtype and carry uint8.
 
 
 class WeightVersionSpan(BaseModel):

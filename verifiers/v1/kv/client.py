@@ -100,17 +100,29 @@ def _slice_routed_experts_tail(
     logical_start: int,
 ) -> dict[str, Any] | None:
     """Slice the last `tail_rows` from base64-encoded routed_experts and stamp logical `start`."""
-    if not wire or not wire.get("data") or tail_rows <= 0:
-        return wire
+    if wire is None or tail_rows == 0:
+        return None
     try:
         shape = list(wire["shape"])
-        dtype = np.dtype(wire["dtype"])
+        dtype = np.dtype(wire.get("dtype", "uint8"))
         data = wire["data"]
-        if dtype.hasobject or not shape or any(dim < 0 for dim in shape):
-            return wire
+        if (
+            len(shape) != 3
+            or any(type(dim) is not int or dim <= 0 for dim in shape)
+            or not 0 < tail_rows <= shape[0]
+            or dtype.kind not in ("i", "u")
+            or not dtype.isnative
+            or not isinstance(data, str)
+        ):
+            raise ValueError("incomplete or invalid routing layout")
         size = math.prod(shape) * dtype.itemsize
-        if len(data) != 4 * ((size + 2) // 3):
-            return wire
+        padding = (-size) % 3
+        if (
+            len(data) != 4 * ((size + 2) // 3)
+            or not data.endswith("=" * padding)
+            or data[-padding - 1] == "="
+        ):
+            raise ValueError("routing byte length does not match its layout")
         if shape[0] > tail_rows:
             # Older engines send cumulative histories. Base64 groups three
             # bytes into four characters. Skip complete groups without decoding.
@@ -124,8 +136,8 @@ def _slice_routed_experts_tail(
             shape[0] = tail_rows
         # Native per-turn results require no binary re-encoding.
         return {"data": data, "shape": shape, "dtype": dtype.name, "start": int(logical_start)}
-    except (KeyError, TypeError, ValueError, OverflowError):
-        return wire
+    except (KeyError, TypeError, ValueError, OverflowError) as exc:
+        raise ProviderError("Malformed or incomplete vLLM router replay", status_code=502) from exc
 
 
 class KVTrainClient(TrainClient):
@@ -329,7 +341,9 @@ class KVTrainClient(TrainClient):
                     len(prompt_ids) >= len(prev_prefix)
                     and prompt_ids[: len(prev_prefix)] == prev_prefix
                 )
-                if not prefix_matches and isinstance(kv_controller, KVRolloutRegistry):
+                if not prefix_matches:
+                    if not isinstance(kv_controller, KVRolloutRegistry):
+                        raise ProviderError("Rendered prompt diverged from the parked KV session", status_code=409)
                     ctrl = await kv_controller.rotate_agent_controller(ctrl.agent_id)
                     prepared = ctrl._checkpoint()
                     if tokenizer is not None:
@@ -376,7 +390,7 @@ class KVTrainClient(TrainClient):
                     offset_start=msg_offset,
                     total_len=len(vllm_input_ids),
                 )
-                logical_re_start = max(prev_total - 1, 0)
+                logical_re_start = msg_offset
                 snapshot_re_start = len(ctrl.live_tokens)
 
             # Enforce optional harness-level live KV cap (decoupled from vllm max_model_len)
@@ -464,6 +478,13 @@ class KVTrainClient(TrainClient):
 
                 # Slice routed_experts to exact computed token count for this turn segment
                 n_comp_turn = len(vllm_input_ids) + max(0, len(completion_ids) - 1)
+                # The physical cursor can be much shorter than the renderer
+                # prefix after evictions, and longer after a fork or import.
+                cursor = turn_data.get("num_computed_tokens")
+                if turn_data.get("session_id", ctrl.session_id) != ctrl.session_id or (
+                    cursor is not None and cursor != snapshot_re_start + n_comp_turn
+                ):
+                    raise ProviderError("vLLM returned an unexpected parked KV cursor or session", status_code=409)
                 routed_experts = _slice_routed_experts_tail(
                     turn_data.get("routed_experts"),
                     tail_rows=n_comp_turn,

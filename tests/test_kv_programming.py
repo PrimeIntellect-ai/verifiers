@@ -2022,3 +2022,25 @@ def test_kv_client_never_invents_a_missing_policy_logprob(values):
     with pytest.raises(ProviderError, match="sampled-token"):
         _checked_completion_logprobs(values, 2)
     assert _checked_completion_logprobs([-0.2, 0.0], 2) == [-0.2, 0.0]
+
+
+@pytest.mark.parametrize("change", [
+    {"shape": [1, 1, 2], "data": "AQI="},
+    {"shape": [2, 2]},
+    {"shape": [2, 1, 1.5]},
+    {"shape": [2, 1, -2]},
+    {"data": "AAAA"},
+    {"data": "AAAAAAE="},
+    {"dtype": "object"},
+    {"dtype": "float32"},
+])
+def test_bad_route_sidecars_cannot_be_restamped_as_complete_turns(change):
+    from verifiers.v1.errors import ProviderError
+    from verifiers.v1.kv.client import _slice_routed_experts_tail
+
+    wire = {"shape": [2, 1, 2], "data": "AQIDBA=="}
+    sliced = _slice_routed_experts_tail(wire, tail_rows=2, logical_start=3)
+    assert sliced["start"] == 3 and sliced["dtype"] == "uint8"
+    assert _slice_routed_experts_tail(None, tail_rows=2, logical_start=3) is None
+    with pytest.raises(ProviderError, match="router replay"):
+        _slice_routed_experts_tail(wire | change, tail_rows=2, logical_start=3)

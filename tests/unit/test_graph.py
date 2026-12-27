@@ -112,7 +112,8 @@ def test_out_of_order_message_spans_are_rejected():
     assert trace.nodes == []
 
 
-def test_bridged_turn_recovers_the_prior_turn_unforwarded_row():
+@pytest.mark.parametrize("dtype", ["uint8", "uint16", "int32"])
+def test_bridged_turn_recovers_the_prior_turn_unforwarded_row(dtype):
     """A turn never forwards its own final sampled token, so the engine returns one routing row
     fewer than the turn has prompt plus completion positions, and that final position is filled
     with a copy of its predecessor: a placeholder, effectively. The next turn's prefill does
@@ -150,9 +151,10 @@ def test_bridged_turn_recovers_the_prior_turn_unforwarded_row():
 
     # Start second turn
     bridged = _routed_payload(4, 4, 100)
-    true_row = np.frombuffer(base64.b64decode(bridged["data"]), dtype=np.uint8).reshape(
-        bridged["shape"]
-    )[0]
+    rows = np.arange(8, dtype=dtype).reshape(bridged["shape"]) + (100 if dtype == "uint8" else 300)
+    bridged["data"] = base64.b64encode(rows).decode("ascii")
+    bridged["dtype"] = dtype
+    true_row = rows[0]
     graph.prepare_turn(
         trace,
         [user, vf.AssistantMessage(content="a1"), vf.UserMessage(content="u2")],
@@ -174,6 +176,7 @@ def test_bridged_turn_recovers_the_prior_turn_unforwarded_row():
 
     recovered = sampled_node.routed_experts
     assert recovered is not None
+    assert recovered.dtype == dtype
     # Did the first turn's final placeholder get corrected?
     assert bool((recovered[-1] == true_row).all()), (
         f"expected turn 1's final position to hold {true_row.tolist()}, "
