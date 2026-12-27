@@ -1349,6 +1349,8 @@ async def test_deferred_turn_commit_prevents_uncommitted_turn_leak_and_preserves
         reg.sync_trace_info()
         prog_during_teardown = MutationProgram.from_json(trace.info[KV_MUTATION_PROGRAM_INFO_KEY])
         assert len(prog_during_teardown.segments) == 1
+        assert prog_during_teardown.metadata["parked_excludes_last_sample"] is True
+        assert prog_during_teardown.metadata["agent_id"] == "root"
         assert prog_during_teardown.segments[0].dropped_trailing_token is False
         assert len(prog_during_teardown.segments[0].input_token_ids) + len(
             prog_during_teardown.segments[0].generated_token_ids

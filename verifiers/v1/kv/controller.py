@@ -177,7 +177,12 @@ class KVSessionController:
         # Staging buffer & authoritative MVCC replay journal
         self.staged_ops: list[StagedOp] = []
         self.committed_epochs: int = 0
-        self.program = MutationProgram(rollout_id=trace.id)
+        # The final sampled token is part of the training trace but the
+        # engine has not computed its KV when the session is parked.
+        self.program = MutationProgram(
+            rollout_id=trace.id,
+            metadata={"agent_id": agent_id, "parked_excludes_last_sample": True},
+        )
         # Deferred turn-segment commit state (keeps `self.program` strictly atomic with `Trace`)
         self._pending_turn_seg: TurnSegment | None = None
         self._pending_prev_dropped: bool = False
@@ -2020,6 +2025,7 @@ class KVRolloutRegistry:
                 "unit_block_size": self.unit_block_size,
                 "subagent_mode": self.subagent_config.mode,
                 "num_agents": len(active_agents),
+                "parked_excludes_last_sample": True,
             },
         )
         self.trace.info[KV_MUTATION_PROGRAM_INFO_KEY] = dag_prog.to_json()
@@ -2032,7 +2038,11 @@ class KVRolloutRegistry:
                 p_single = MutationProgram(
                     rollout_id=self.trace.id,
                     segments=list(a.program.segments),
-                    metadata={"unit_block_size": self.unit_block_size, "agent_id": a.agent_id},
+                    metadata={
+                        "unit_block_size": self.unit_block_size,
+                        "agent_id": a.agent_id,
+                        "parked_excludes_last_sample": True,
+                    },
                 )
                 by_branch[str(a.branch_index)] = p_single.to_json()
         if by_branch:
