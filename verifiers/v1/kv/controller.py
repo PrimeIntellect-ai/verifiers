@@ -1136,6 +1136,7 @@ class KVSessionController:
                                     "passes": anchor.passes,
                                     "heads": anchor.heads,
                                     "reduce": "summary",
+                                    "norms_only": True,
                                 },
                             )
                         except Exception as exc:
@@ -1158,6 +1159,7 @@ class KVSessionController:
                                         "passes": anchor.passes,
                                         "heads": anchor.heads,
                                         "reduce": "summary",
+                                        "norms_only": True,
                                     },
                                 )
                             except Exception as exc:
