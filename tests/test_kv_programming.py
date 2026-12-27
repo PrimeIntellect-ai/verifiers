@@ -1850,3 +1850,46 @@ def test_affine_fusion_respects_overlapping_head_and_layer_selectors():
         assert len(result.ops) == 2
         assert result.ops[0].k_bias == 2
         assert result.fused_affine_ops == 1
+
+
+def test_keep_only_does_not_drop_future_appends_and_empty_merge_keeps_sources():
+    ops = [
+        StagedOp("keep_only", positions=[0, 2, 3]),
+        StagedOp("import_span", append=True, src_positions=[0, 1, 3, 7], src_tokens=[11, 12, 13, 14]),
+        StagedOp("scale", positions=[4, 5], k_scale=0.75),
+        StagedOp("merge", positions=[], src_groups=[[0, 2, 3]]),
+    ]
+    result = compile_staged_ops(ops, live_len=4)
+    assert result.appended_tokens == [11, 12, 13, 14]
+    assert result.evicted_positions == [1]
+    assert [o.op for o in result.ops] == ["import_span_kv", "scale_kv", "evict_and_compact_tokens"]
+    assert result.ops[1].positions == [4, 5]
+
+
+@pytest.mark.parametrize("weights", [[-1.0, 2.0], [0.0, 0.0], [1.0, float("nan")], [float("inf"), 1.0]])
+def test_merge_invalid_weights_fail_before_source_eviction(weights):
+    with pytest.raises(ValueError, match="merge weights"):
+        compile_staged_ops([StagedOp("merge", [0], src_groups=[[1]], weights=weights)], live_len=12)
+
+
+def test_ragged_weighted_merge_tracks_coverage_and_overlapping_sources():
+    result = compile_staged_ops(
+        [StagedOp("merge", [0, 1, 2], src_groups=[[5], [6, 7, 8]], weights=[1.0, 2.0, 3.0])],
+        live_len=12,
+    )
+    assert [(o.src_positions, o.alpha) for o in result.ops[:2]] == [
+        ([6, 7, 8], pytest.approx(3 / 4)), ([5], pytest.approx(2 / 6))
+    ]
+    assert result.merge_norm_anchors[0].ref_positions == [6, 7, 8]
+
+    # Moving [0, 1, 2] one place to the right must read position 1 before
+    # the first copy writes it. The two prefixes have different weights.
+    result = compile_staged_ops(
+        [StagedOp("merge", [1, 2, 3], src_groups=[[5], [0, 1, 2]], evict_sources=False)], live_len=12
+    )
+    values = [float(x) for x in range(12)]
+    for op in result.ops:
+        src = [values[x] for x in op.src_positions]
+        for pos, value in zip(op.positions, src):
+            values[pos] = (1 - op.alpha) * values[pos] + op.alpha * value
+    assert values[1:4] == pytest.approx([2.0, 2.5, 2.5])

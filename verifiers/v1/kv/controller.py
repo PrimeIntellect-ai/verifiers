@@ -24,7 +24,7 @@ from typing import Any, Literal
 
 import httpx
 
-from verifiers.v1.kv.optimizer import compile_staged_ops
+from verifiers.v1.kv.optimizer import compile_staged_ops, validate_merge_weights
 from verifiers.v1.kv.types import (
     KV_MUTATION_PROGRAM_INFO_KEY,
     KV_MUTATION_PROGRAMS_INFO_KEY,
@@ -909,11 +909,7 @@ class KVSessionController:
         raw_weights = op_dict.get("weights")
         if kind == "merge" and raw_weights is not None:
             raw_groups = src_groups if src_groups is not None else ([src_positions] if src_positions is not None else [])
-            if raw_groups and len(raw_weights) not in (len(raw_groups), len(raw_groups) + 1):
-                raise ValueError(
-                    f"merge weights length {len(raw_weights)} must equal len(src_groups)={len(raw_groups)} "
-                    f"or len(src_groups)+1={len(raw_groups) + 1}"
-                )
+            validate_merge_weights(raw_weights, len(raw_groups))
 
         staged = StagedOp(
             kind=kind,

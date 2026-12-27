@@ -23,8 +23,9 @@ from __future__ import annotations
 
 import math
 from collections import defaultdict
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, field
+from graphlib import TopologicalSorter
 
 from verifiers.v1.kv.types import MutationOp, StagedOp
 
@@ -192,6 +193,73 @@ def _lower_evictions(
     return ops, len(aligned_blocks), len(remapped)
 
 
+def validate_merge_weights(raw: list[float] | None, source_count: int) -> list[float]:
+    """Validate before staging and normalize the optional destination weight."""
+    weights = [float(w) for w in raw] if raw is not None else [1.0] * (source_count + 1)
+    if len(weights) == source_count:
+        weights.insert(0, 0.0)
+    if len(weights) != source_count + 1:
+        raise ValueError(
+            f"merge weights length {len(weights)} must equal len(src_groups)={source_count} "
+            f"or len(src_groups)+1={source_count + 1}"
+        )
+    if any(not math.isfinite(w) or w < 0 for w in weights):
+        raise ValueError("merge weights must be finite and nonnegative")
+    if source_count and not any(weights):
+        raise ValueError("merge weights must have a positive sum")
+    return weights
+
+
+def _merge_prefixes(
+    dst: list[int], groups: list[tuple[list[int], float]], w_dst: float
+) -> Iterator[tuple[list[int], list[int], float]]:
+    """Yield copy batches normalized over just the contributors present at each position."""
+    targets = set(dst)
+    overlap = any(not targets.isdisjoint(src) for src, _ in groups)
+    if not overlap:
+        # Longest first makes the accumulated weight uniform on each next
+        # prefix. This needs only one copy per source, even with ragged spans.
+        groups.sort(key=lambda pair: min(len(pair[0]), len(dst)), reverse=True)
+        mass = w_dst
+        for src, weight in groups:
+            n = min(len(src), len(dst))
+            mass += weight
+            yield src[:n], dst[:n], weight / mass
+        return
+
+    # Overlapping sources must observe preceding writes in caller order.
+    # Each (end, mass) describes a contiguous run with equal accumulated weight.
+    runs = [(len(dst), w_dst)]
+    for src, weight in groups:
+        n = min(len(src), len(dst))
+        updated = []
+        copies = []
+        start = 0
+        for end, mass in runs:
+            if start < n:
+                stop = min(end, n)
+                copies.append((src[start:stop], dst[start:stop], weight / (mass + weight)))
+                updated.append((stop, mass + weight))
+            if end > n:
+                updated.append((end, mass))
+            start = end
+        runs = updated
+        if len(copies) > 1:
+            # A copy reads all its sources before writing. Preserve that when
+            # different alphas split a source into multiple batches. The span
+            # resolver supplies sorted unique positions, so dependencies are acyclic.
+            writers = {p: i for i, (_, positions, _) in enumerate(copies) for p in positions}
+            order = TopologicalSorter()
+            for i, (positions, _, _) in enumerate(copies):
+                order.add(i)
+                for p in positions:
+                    if p in writers and writers[p] != i:
+                        order.add(writers[p], i)
+            yield from (copies[i] for i in order.static_order())
+        else:
+            yield from copies
+
+
 def compile_staged_ops(
     staged_ops: list[StagedOp],
     *,
@@ -207,52 +275,53 @@ def compile_staged_ops(
     pinned = set(pinned_positions or ())
     warnings: list[str] = []
 
-    # Track effective length including any staged `import_span(append=True)` tokens so
-    # subsequent edits (e.g. `kv.scale(imported, ...)`) can target newly appended slots
-    # within the same atomic commit.
+    # Defer the physical drops, but resolve each target at its own staging time.
+    # A keep_only before an append cannot implicitly evict future imports.
     appended_tokens: list[int] = []
     max_live_len = live_len
-    for op in staged_ops:
-        if op.kind == "import_span" and op.append and op.src_positions:
-            n_app = len(op.src_positions)
-            max_live_len += n_app
-            if op.src_tokens and len(op.src_tokens) == n_app:
-                appended_tokens.extend(int(t) for t in op.src_tokens)
-            else:
-                appended_tokens.extend([0] * n_app)
-
-    # Track global set of positions slated for eviction at the end of this transaction,
-    # plus positions read as copy/merge sources (so writes to them cannot be dead-eliminated).
     evict_set: set[int] = set()
     protected_pinned = 0
     read_as_source: set[int] = set()
 
-    # First pass: collect evictions & copy-source dependencies so dead-write elimination is exact.
     for op in staged_ops:
-        if op.kind == "evict":
-            for p in _valid_pos(op.positions, max_live_len):
-                if p in pinned and not op.force:
-                    protected_pinned += 1
+        if op.kind == "import_span" and op.src_positions:
+            if any(int(p) < 0 for p in op.src_positions):
+                raise ValueError("import_span requires nonnegative source positions")
+            if op.append or not op.positions:
+                n_app = len(op.src_positions)
+                max_live_len += n_app
+                if op.src_tokens is not None and len(op.src_tokens) == n_app:
+                    appended_tokens.extend(map(int, op.src_tokens))
                 else:
-                    evict_set.add(p)
-        elif op.kind == "keep_only":
-            keep = set(_valid_pos(op.positions, max_live_len))
-            for p in range(max_live_len):
-                if p not in keep:
-                    if p in pinned and not op.force:
+                    appended_tokens.extend([0] * n_app)
+        elif op.kind == "evict":
+            positions = _valid_pos(op.positions, max_live_len)
+            if not pinned or op.force:
+                evict_set.update(positions)
+            else:
+                for p in positions:
+                    if p in pinned:
                         protected_pinned += 1
                     else:
                         evict_set.add(p)
+        elif op.kind == "keep_only":
+            keep = set(_valid_pos(op.positions, max_live_len))
+            if not op.force:
+                protected_pinned += sum(0 <= p < max_live_len and p not in keep for p in pinned)
+                keep.update(pinned)
+            evict_set.update(p for p in range(max_live_len) if p not in keep)
         elif op.kind == "copy":
             if op.src_positions:
                 read_as_source.update(_valid_pos(op.src_positions, max_live_len))
         elif op.kind == "merge":
+            dst_set = set(_valid_pos(op.positions, max_live_len))
+            if not dst_set:
+                continue  # An empty destination is a no-op, including source evictions.
             groups = op.src_groups or ([] if op.src_positions is None else [op.src_positions])
             for grp in groups:
                 v_grp = _valid_pos(grp, max_live_len)
                 read_as_source.update(v_grp)
                 if op.evict_sources:
-                    dst_set = set(_valid_pos(op.positions, max_live_len))
                     for p in v_grp:
                         if p in dst_set:
                             continue
@@ -281,7 +350,7 @@ def compile_staged_ops(
                 f"to keep short-conv tail window intact."
             )
 
-    dead_write_positions = evict_set - read_as_source
+    dead_write_positions = evict_set - read_as_source if read_as_source else evict_set
 
     # Second pass: fuse affine/scale ops between data-dependent copy/import/merge barriers.
     out_ops: list[MutationOp] = []
@@ -340,7 +409,7 @@ def compile_staged_ops(
 
         if op.kind == "import_span":
             _flush_affine_table(affine_table, out_ops, dead_positions=dead_write_positions)
-            src = [int(p) for p in (op.src_positions or []) if int(p) >= 0]
+            src = list(map(int, op.src_positions or []))
             if not src:
                 continue
             safe_alpha, alpha_clamped = _clamp_finite(op.alpha, 0.0, 1.0, 1.0)
@@ -432,79 +501,40 @@ def compile_staged_ops(
             # or [src_0, src_1, ...] if len == len(raw_groups) or None.
             # Filter empty/evicted source groups in lockstep with their weights so evicting
             # one source span before merge doesn't cause a spurious weights length error.
-            raw_w = list(op.weights) if op.weights is not None else None
-            if raw_w is None:
-                groups = [g for g in raw_groups if len(g) > 0]
-                if not dst or not groups:
-                    continue
-                total_parts = len(groups) + 1
-                w_dst = 1.0 / total_parts
-                w_srcs = [1.0 / total_parts] * len(groups)
-            elif len(raw_w) == len(raw_groups) + 1:
-                kept = [(g, float(w)) for g, w in zip(raw_groups, raw_w[1:]) if len(g) > 0]
-                if not dst or not kept:
-                    continue
-                groups = [g for g, _ in kept]
-                w_dst_raw = float(raw_w[0])
-                w_srcs_raw = [w for _, w in kept]
-                w_sum = w_dst_raw + sum(w_srcs_raw) or 1.0
-                w_dst = w_dst_raw / w_sum
-                w_srcs = [w / w_sum for w in w_srcs_raw]
-            elif len(raw_w) == len(raw_groups):
-                kept = [(g, float(w)) for g, w in zip(raw_groups, raw_w) if len(g) > 0]
-                if not dst or not kept:
-                    continue
-                groups = [g for g, _ in kept]
-                w_srcs_raw = [w for _, w in kept]
-                w_sum = sum(w_srcs_raw) or 1.0
-                w_dst = 0.0
-                w_srcs = [w / w_sum for w in w_srcs_raw]
-            else:
-                raise ValueError(
-                    f"merge weights length {len(raw_w)} must equal len(src_groups)={len(raw_groups)} "
-                    f"or len(src_groups)+1={len(raw_groups) + 1}"
-                )
+            weights = validate_merge_weights(op.weights, len(raw_groups))
+            kept = [(g, w) for g, w in zip(raw_groups, weights[1:]) if g]
+            if not dst or not kept:
+                continue
+            total = weights[0] + sum(w for _, w in kept)
+            if not math.isfinite(total) or total <= 0:
+                raise ValueError("merge weights on live spans must have a positive finite sum")
+            w_dst = weights[0] / total
 
-            # Exact incremental convex combination using copy_span_kv(alpha):
-            #   dst <- (1 - alpha) * dst + alpha * src_i
-            # Maintaining running total weight `acc`:
-            #   alpha_i = w_i / (acc + w_i)
-            acc = w_dst
-            mismatched_src_lens: list[int] = []
+            groups = [(g, w / total) for g, w in kept if w / total > 0]
+            mismatched_src_lens = [len(g) for g, _ in groups if len(g) != len(dst)]
             merge_op_start = len(out_ops)
-            max_blended_n = 0
-            for src_grp, wi in zip(groups, w_srcs):
-                n = min(len(src_grp), len(dst))
-                if n <= 0 or abs(wi) <= _EPS:
-                    continue
-                if len(src_grp) != len(dst):
-                    mismatched_src_lens.append(len(src_grp))
-                if acc <= _EPS:
-                    alpha = 1.0
-                else:
-                    alpha = wi / (acc + wi)
-                safe_alpha, _ = _clamp_finite(alpha, 0.0, 1.0, 0.5)
-                acc += wi
-                max_blended_n = max(max_blended_n, n)
+            for src, target, alpha in _merge_prefixes(dst, groups, w_dst):
                 out_ops.append(
                     MutationOp(
                         op="copy_span_kv",
                         scope=op.scope,
-                        src_positions=src_grp[:n],
-                        positions=dst[:n],
-                        alpha=safe_alpha,
+                        src_positions=src,
+                        positions=target,
+                        alpha=alpha,
                         layer_ids=list(op.layer_ids) if op.layer_ids is not None else None,
                         passes=list(op.passes) if op.passes is not None else None,
                         heads=list(op.heads) if op.heads is not None else None,
                     )
                 )
             merge_op_end = len(out_ops)
-            if op.preserve_norm and merge_op_end > merge_op_start and max_blended_n > 0:
+            if op.preserve_norm and groups:
                 # Always anchor pre-merge reference norms on a fresh source span rather than
                 # `dst`: in multi-batch streaming merges (`dst <- merge(dst, new_srcs)`), `dst`
                 # may already carry damped post-merge norms from earlier batches, which would
                 # cause compounding downward norm drift across batches.
-                ref_pos = list(groups[0][:max_blended_n])
+                reference = max((g for g, _ in groups), key=lambda g: min(len(g), len(dst)))
+                max_blended_n = min(len(reference), len(dst))
+                ref_pos = reference[:max_blended_n]
                 merge_norm_anchors.append(
                     MergeNormAnchor(
                         op_start=merge_op_start,
