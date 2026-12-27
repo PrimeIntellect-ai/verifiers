@@ -68,13 +68,31 @@ class MutationOp:
     # before, destination after). Absent on pre-window-metadata journals.
     swa_starts: list[int] | None = None
     sconv_starts: list[int] | None = None
+    # [K/V shards, hidden stream shards]. Only needed for rank-local
+    # head selectors on Inkling's packed short-convolution cache.
+    sconv_tp_layout: list[int] | None = None
+
+    def record_layout(self, details: dict[str, Any]) -> None:
+        """Snapshot the physical cache layout returned for this operation."""
+        for name in ("swa_starts", "sconv_starts", "sconv_tp_layout"):
+            setattr(self, name, list(details[name]) if name in details else None)
+        self._validate_layout()
 
     def __post_init__(self) -> None:
+        self._validate_layout()
+
+    def _validate_layout(self) -> None:
         for starts in (self.swa_starts, self.sconv_starts):
             if starts is not None and (
                 not isinstance(starts, list) or len(starts) != 3 or any(type(i) is not int or i < 0 for i in starts)
             ):
                 raise ValueError("Cache residency must be three nonnegative token offsets")
+        layout = self.sconv_tp_layout
+        if layout is not None and (
+            not isinstance(layout, list) or len(layout) != 2 or any(type(i) is not int or i < 1 for i in layout)
+            or layout[1] not in (1, layout[0])
+        ):
+            raise ValueError("Invalid short-convolution tensor-parallel layout")
 
     def to_dict(self) -> dict[str, Any]:
         # All vector fields are flat lists of integers. Preserve snapshot
@@ -82,7 +100,7 @@ class MutationOp:
         result = {}
         for name in self.__dataclass_fields__:
             value = getattr(self, name)
-            if value is None and name in ("swa_starts", "sconv_starts"):
+            if value is None and name in ("swa_starts", "sconv_starts", "sconv_tp_layout"):
                 continue
             result[name] = value.copy() if isinstance(value, list) else value
         return result

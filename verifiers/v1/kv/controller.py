@@ -1059,12 +1059,7 @@ class KVSessionController:
                     if rec["op"].partition("(")[0] != op.op:
                         raise ValueError("Mismatched mutation record in KV batch")
                     details = rec.get("details") or {}
-                    for key in ("swa_starts", "sconv_starts"):
-                        if key in details:
-                            values = list(details[key])
-                            if len(values) != 3 or any(type(i) is not int or i < 0 for i in values):
-                                raise ValueError(f"Invalid live cache offsets: {key}")
-                            setattr(op, key, values)
+                    op.record_layout(details)
         except BaseException:
             # A timeout or failed rank can leave only part of the program
             # applied. Do not continue a trace against an uncertain cache.
