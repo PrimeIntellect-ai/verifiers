@@ -84,6 +84,15 @@ def _extract_relative_message_spans(
     return out
 
 
+def _checked_completion_logprobs(values: list[float | None] | None, count: int) -> list[float]:
+    """A missing sampled-token probability cannot be used in a policy ratio."""
+    if values is None:
+        values = []
+    if len(values) != count or any(lp is None or not math.isfinite(lp) for lp in values):
+        raise ProviderError("Incomplete or nonfinite sampled-token log probabilities from vLLM", status_code=502)
+    return [float(lp) for lp in values]
+
+
 def _slice_routed_experts_tail(
     wire: dict[str, Any] | None,
     *,
@@ -404,6 +413,7 @@ class KVTrainClient(TrainClient):
                 expected_turn_idx = len(ctrl.program.segments)
                 ctrl.state = "GENERATING"
             returned_ok = False
+            sent = False
             try:
                 try:
                     turn_payload: dict[str, Any] = {
@@ -418,9 +428,11 @@ class KVTrainClient(TrainClient):
                     if init_snapshot_id is not None:
                         turn_payload["init_snapshot_id"] = init_snapshot_id
                     kv_http = self._get_kv_http(ctrl.vllm_root)
+                    sent = True
                     http_resp = await kv_http.post("/kv_lab/session/turn", json=turn_payload)
                     if http_resp.status_code >= 400:
                         if http_resp.status_code == 400 and "maximum context length" in http_resp.text.lower():
+                            sent = False  # refused before the streaming request changed
                             ctrl.live_limit_exceeded = True
                         raise ProviderError(
                             f"vLLM /kv_lab/session/turn failed ({http_resp.status_code}): {http_resp.text}",
@@ -433,12 +445,9 @@ class KVTrainClient(TrainClient):
                     raise ProviderError(f"vLLM /kv_lab/session/turn error: {exc}", status_code=502) from exc
 
                 completion_ids = [int(t) for t in turn_data["completion_ids"]]
-                completion_logprobs = [
-                    float(lp) if lp is not None else -9999.0
-                    for lp in (turn_data.get("completion_logprobs") or [])
-                ]
-                if len(completion_logprobs) < len(completion_ids):
-                    completion_logprobs.extend([-9999.0] * (len(completion_ids) - len(completion_logprobs)))
+                completion_logprobs = _checked_completion_logprobs(
+                    turn_data.get("completion_logprobs"), len(completion_ids)
+                )
 
                 parsed = renderer.parse_response(
                     completion_ids,
@@ -519,6 +528,10 @@ class KVTrainClient(TrainClient):
                 returned_ok = True
             finally:
                 if not returned_ok:
+                    # A transport failure, malformed result, or renderer error
+                    # may leave the remote session one turn ahead of the trace.
+                    if sent:
+                        ctrl._needs_rotation = True
                     if defer_program_commit:
                         ctrl.discard_pending_turn()
                     elif not ctrl._closed:

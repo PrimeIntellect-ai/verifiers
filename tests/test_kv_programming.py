@@ -2012,3 +2012,13 @@ async def test_controller_rejects_unknown_scopes_and_unresolved_imports_before_s
         assert ctrl.staged_ops == []
     finally:
         await ctrl.close()
+
+
+@pytest.mark.parametrize("values", [None, [], [-0.2], [-0.2, None], [-0.2, float("nan")], [0, 0, 0]])
+def test_kv_client_never_invents_a_missing_policy_logprob(values):
+    from verifiers.v1.errors import ProviderError
+    from verifiers.v1.kv.client import _checked_completion_logprobs
+
+    with pytest.raises(ProviderError, match="sampled-token"):
+        _checked_completion_logprobs(values, 2)
+    assert _checked_completion_logprobs([-0.2, 0.0], 2) == [-0.2, 0.0]
