@@ -6,7 +6,7 @@ import asyncio
 import json
 import sys
 from pathlib import Path
-from typing import Any
+from typing import Any, ClassVar
 from unittest.mock import AsyncMock
 
 import pytest
@@ -15,7 +15,6 @@ from verifiers.v1.clients.client import ModelContext, ModelRoute, resolve_client
 from verifiers.v1.configs.client import TrainClientConfig
 from verifiers.v1.harnesses.rlm.harness import (
     KV_SYSTEM_PROMPT,
-    RLMHarness,
     RLMHarnessConfig,
 )
 from verifiers.v1.interception.server import InterceptionServer
@@ -37,7 +36,7 @@ _KV_SKILL_SRC = str(KV_SKILL_DIR / "src")
 if _KV_SKILL_SRC not in sys.path:
     sys.path.insert(0, _KV_SKILL_SRC)
 
-from kv.client import KVApiError, KVClient, Span  # noqa: E402
+from kv.client import KVApiError, KVClient, Span
 
 
 # ---------------------------------------------------------------------------
@@ -264,7 +263,7 @@ async def test_controller_span_remapping_and_interception_http_roundtrip():
             assert info1["live_tokens"] == 20
             # Needle tag [12..14) stays intact; Turn 0 gen span shifted from [24..28) -> [16..20)!
             turns_after = sdk.turns()
-            gen_span = [t for t in turns_after if t.id == "turn:0:gen"][0]
+            gen_span = next(t for t in turns_after if t.id == "turn:0:gen")
             assert gen_span.start == 16 and gen_span.end == 20
             assert "SECRET_CODE 9942" in sdk.read_text("needle")
             return receipt
@@ -350,7 +349,7 @@ async def test_multiagent_registry_modes_editable_snapshot_and_import_span():
     rpc_log: list[tuple[str, dict[str, Any]]] = []
 
     class _FakeResp:
-        headers = {}
+        headers: ClassVar[dict] = {}
 
         def __init__(self, data: dict[str, Any]):
             self.status_code = 200
@@ -543,7 +542,7 @@ async def test_text_compaction_controller_rotation_and_dag_pointer_rewrite():
 
     async def _fake_post(path: str, json: dict | None = None, **kwargs):
         class _Resp:
-            headers = {}
+            headers: ClassVar[dict] = {}
             status_code = 200
             text = "ok"
 
@@ -872,7 +871,7 @@ async def test_kv_client_rotates_on_rerender_token_divergence(monkeypatch: pytes
         assert resp1.tokens.routed_experts["start"] == 0
         assert resp1.tokens.routed_experts["shape"][0] == 9  # 8 input + (2 - 1) comp
         assert len(reg.agents) == 2  # root__seg0 + root
-        assert KV_MUTATION_PROGRAMS_INFO_KEY not in trace.info or True  # branch_index set by record_agent_leaf
+        assert KV_MUTATION_PROGRAMS_INFO_KEY not in trace.info  # branch_index set by record_agent_leaf
     finally:
         await client.close()
         await reg.close()
@@ -904,7 +903,7 @@ async def test_registry_propagates_discovered_unit_block_size() -> None:
 
     async def _fake_post(path: str, json: dict | None = None, **kwargs):
         class _Resp:
-            headers = {}
+            headers: ClassVar[dict] = {}
             status_code = 200
             text = "ok"
 
@@ -1526,7 +1525,6 @@ def test_ergonomic_commit_warnings_pinned_and_length_mismatch() -> None:
 async def test_scoped_find_within_and_span_getitem() -> None:
     """Verify `kv.find(..., within=...)`, `span.find(...)`, non-contiguous `within` gap
     safety, `Span[a:b]` / `Span[i]`, and `reduce` forwarding on stats/probe_attention."""
-    from types import SimpleNamespace
 
     from verifiers.v1.kv.controller import KVSessionController, SpanRecord
     from verifiers.v1.kv.skills.kv.src.kv.client import KVClient, Span
@@ -1911,7 +1909,7 @@ def test_routes_tail_preserves_byte_alignment_and_reuses_turn_data():
     for dtype in (np.uint8, np.uint16, np.int32):
         for width in (1, 2, 3, 7, 32):
             rows = np.arange(17 * width, dtype=dtype).reshape(17, 1, width)
-            wire = dict(data=base64.b64encode(rows).decode("ascii"), dtype=rows.dtype.name, shape=list(rows.shape))
+            wire = {"data": base64.b64encode(rows).decode("ascii"), "dtype": rows.dtype.name, "shape": list(rows.shape)}
             for n in range(1, len(rows) + 1):
                 result = _slice_routed_experts_tail(wire, tail_rows=n, logical_start=123)
                 assert result["start"] == 123 and result["shape"] == [n, 1, width]
@@ -2104,7 +2102,7 @@ async def test_measured_merge_restores_scales_in_order_and_rejects_cursor_drift(
             "new_num_computed_tokens": 33 if drift else 32,
         }
         if op == "apply_measured_batch":
-            norm = dict(layer_id=1, pass_idx=2, kind="swa_attn", k_norm_mean=1.0, v_norm_mean=1.0)
+            norm = {"layer_id": 1, "pass_idx": 2, "kind": "swa_attn", "k_norm_mean": 1.0, "v_norm_mean": 1.0}
             return {**result, "pre_norms": [norm], "post_norms": [norm | {"k_norm_mean": 0.5}]}
         assert op == "apply_batch"
         return result
@@ -2112,7 +2110,7 @@ async def test_measured_merge_restores_scales_in_order_and_rejects_cursor_drift(
     ctrl._rpc = rpc
     try:
         for start in (0, 16):
-            ctrl.stage(dict(kind="merge", positions=[start, start + 1], src_groups=[[8, 9]], evict_sources=False))
+            ctrl.stage({"kind": "merge", "positions": [start, start + 1], "src_groups": [[8, 9]], "evict_sources": False})
         await ctrl.commit()
         assert [op for op, _ in calls] == ["anatomy", "apply_measured_batch", "apply_measured_batch", "apply_batch"]
         assert [p["measure"]["offset"] for op, p in calls if op == "apply_measured_batch"] == [0, 1]
@@ -2121,7 +2119,7 @@ async def test_measured_merge_restores_scales_in_order_and_rejects_cursor_drift(
         assert all(op.swa_starts == [4, 4, 4] for op in recorded)
         assert recorded[1].k_scale == round(2**0.8, 6) and recorded[3].positions == [16, 17]
         drift = True
-        ctrl.stage(dict(kind="scale", positions=[0, 1], k_scale=0.5))
+        ctrl.stage({"kind": "scale", "positions": [0, 1], "k_scale": 0.5})
         with pytest.raises(ValueError, match="KV length"):
             await ctrl.commit()
         assert ctrl._needs_rotation and len(recorded) == 4
@@ -2145,10 +2143,10 @@ async def test_undiscovered_block_size_uses_token_eviction_and_is_retried():
 
     ctrl._rpc = rpc
     try:
-        ctrl.stage(dict(kind="evict", positions=list(range(8))))
+        ctrl.stage({"kind": "evict", "positions": list(range(8))})
         rec = await ctrl.commit()
         assert rec["ops"] == ["evict_and_compact_tokens"]
-        ctrl.stage(dict(kind="evict", positions=list(range(8))))
+        ctrl.stage({"kind": "evict", "positions": list(range(8))})
         rec = await ctrl.commit()
         assert rec["ops"] == ["evict_blocks"] and ctrl.unit_block_size == 8
     finally:
@@ -2336,7 +2334,12 @@ async def test_broken_trace_does_not_prevent_remote_cleanup():
 
 def test_journal_rechecks_earlier_tokens_edits_and_fork_rewrites():
     from verifiers.v1.kv.controller import _JournalEncoder
-    from verifiers.v1.kv.types import AgentTraceProgram, ForkSpec, MutationOp, TurnSegment
+    from verifiers.v1.kv.types import (
+        AgentTraceProgram,
+        ForkSpec,
+        MutationOp,
+        TurnSegment,
+    )
 
     edit = MutationOp("import_span_kv", src_agent_id="parent", src_turn_idx=0, src_positions=[0], positions=[1])
     first = TurnSegment(0, [10, 11], [12], [-1e-8], False, [edit])
