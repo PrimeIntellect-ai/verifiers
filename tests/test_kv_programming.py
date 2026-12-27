@@ -1831,3 +1831,22 @@ def test_mixed_eviction_remaps_partial_positions_after_whole_blocks(block_size):
     expected = sorted({p for p in drop if 0 <= p < 255} - {5, 35})
     assert compiled.evicted_positions == expected
     assert live == [p for p in range(258) if p not in expected]
+
+
+def test_affine_fusion_respects_overlapping_head_and_layer_selectors():
+    shift = StagedOp("affine", positions=[3], k_bias=1)
+    scale = StagedOp("scale", positions=[3], heads=[0], layer_ids=[4], k_scale=2)
+    ops = compile_staged_ops([shift, scale, shift], live_len=8).ops
+    # Head 0 on layer 4 sees (x + 1) * 2 + 1. Other heads see x + 2.
+    assert [(o.heads, o.k_bias, o.k_scale) for o in ops] == [
+        (None, 1, 1), ([0], 0, 2), (None, 1, 1)
+    ]
+    for disjoint in (
+        StagedOp("affine", positions=[3], heads=[1], k_bias=1),
+        StagedOp("affine", positions=[3], layer_ids=[2], k_bias=1),
+        StagedOp("affine", positions=[2], k_bias=1),
+    ):
+        result = compile_staged_ops([disjoint, scale, disjoint], live_len=8)
+        assert len(result.ops) == 2
+        assert result.ops[0].k_bias == 2
+        assert result.fused_affine_ops == 1

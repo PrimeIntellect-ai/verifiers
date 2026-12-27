@@ -9,8 +9,7 @@ deterministic sequence of vLLM / MVCC `MutationOp`s:
   2. Algebraic affine fusion: chains of `scale` / `affine` edits targeting the
      same `(scope, layer_ids, passes, heads)` group on overlapping positions
      compose into a single `(k_scale, k_bias, v_scale, v_bias)` per position,
-     emitting at most ONE shadow-column op per unique parameter tuple (<=1 MVCC
-     shadow column per touched token per turn!).
+     emitting one vectorized op per unique parameter tuple between barriers.
   3. Merge lowering: lowers `merge(src_groups, dst, weights)` into weighted
      `copy_span_kv` + optional `scale_kv` + source eviction.
   4. Dead-write elimination: strips pure value edits on positions that are
@@ -22,12 +21,16 @@ deterministic sequence of vLLM / MVCC `MutationOp`s:
 
 from __future__ import annotations
 
-from collections import defaultdict
-from dataclasses import dataclass, field
 import math
-from typing import Iterable
+from collections import defaultdict
+from collections.abc import Iterable
+from dataclasses import dataclass, field
 
 from verifiers.v1.kv.types import MutationOp, StagedOp
+
+_Selector = tuple[str, tuple[int, ...] | None, tuple[int, ...] | None, tuple[int, ...] | None]
+_Params = tuple[float, float, float, float]
+_IDENTITY: _Params = (1.0, 0.0, 1.0, 0.0)
 
 _EPS = 1e-7
 # Wide numerical-safety guardrails applied before both vLLM execution and MVCC
@@ -78,17 +81,17 @@ def _norm_key(
     layer_ids: list[int] | None,
     passes: list[int] | None,
     heads: list[int] | None,
-) -> tuple[str, tuple[int, ...] | None, tuple[int, ...] | None, tuple[int, ...] | None]:
+) -> _Selector:
     return (
         str(scope),
-        tuple(sorted(set(int(x) for x in layer_ids))) if layer_ids is not None else None,
-        tuple(sorted(set(int(x) for x in passes))) if passes is not None else None,
-        tuple(sorted(set(int(x) for x in heads))) if heads is not None else None,
+        tuple(sorted({int(x) for x in layer_ids})) if layer_ids is not None else None,
+        tuple(sorted({int(x) for x in passes})) if passes is not None else None,
+        tuple(sorted({int(x) for x in heads})) if heads is not None else None,
     )
 
 
 def _valid_pos(positions: Iterable[int], live_len: int) -> list[int]:
-    return [int(p) for p in positions if 0 <= int(p) < live_len]
+    return [p for p in map(int, positions) if 0 <= p < live_len]
 
 
 def _is_identity_affine(ka: float, kb: float, va: float, vb: float) -> bool:
@@ -100,10 +103,19 @@ def _is_identity_affine(ka: float, kb: float, va: float, vb: float) -> bool:
     )
 
 
+def _can_overlap(a: _Selector, b: _Selector) -> bool:
+    """Could two scopes modify the same channel? None selects all indices on that axis."""
+    if {a[0], b[0]} == {"full_attn", "swa_attn"}:
+        return False
+    if "sconv" in (a[0], b[0]) and a[0] != b[0] and "all" not in (a[0], b[0]):
+        return False
+    return all(x is None or y is None or not set(x).isdisjoint(y) for x, y in zip(a[1:], b[1:]))
+
+
 def _flush_affine_table(
     table: dict[
-        tuple[str, tuple[int, ...] | None, tuple[int, ...] | None, tuple[int, ...] | None],
-        dict[int, tuple[float, float, float, float]],
+        _Selector,
+        dict[int, _Params],
     ],
     out_ops: list[MutationOp],
     *,
@@ -111,16 +123,20 @@ def _flush_affine_table(
 ) -> None:
     """Emit minimal vectorized `scale_kv` / `affine_kv` ops from accumulated affine state."""
     for (scope, layer_ids, passes, heads), pos_map in table.items():
-        # Group positions sharing identical (ka, kb, va, vb) into one vectorized op
-        by_params: dict[tuple[float, float, float, float], list[int]] = defaultdict(list)
-        for pos, (ka, kb, va, vb) in sorted(pos_map.items()):
+        # Most edited spans share one transform. Quantize and classify it once.
+        by_params: dict[_Params, list[int]] = defaultdict(list)
+        buckets: dict[_Params, list[int] | None] = {}
+        for pos in sorted(pos_map):
             if pos in dead_positions:
                 continue
-            if _is_identity_affine(ka, kb, va, vb):
-                continue
-            # Quantize tiny fp noise to 1e-7 for grouping
-            pkey = (round(ka, 7), round(kb, 7), round(va, 7), round(vb, 7))
-            by_params[pkey].append(pos)
+            params = pos_map[pos]
+            if params not in buckets:
+                ka, kb, va, vb = params
+                rounded = (round(ka, 7), round(kb, 7), round(va, 7), round(vb, 7))
+                buckets[params] = None if _is_identity_affine(*params) else by_params[rounded]
+            bucket = buckets[params]
+            if bucket is not None:
+                bucket.append(pos)
 
         for (ka, kb, va, vb), positions in by_params.items():
             is_pure_scale = abs(kb) <= _EPS and abs(vb) <= _EPS
@@ -128,7 +144,7 @@ def _flush_affine_table(
                 MutationOp(
                     op="scale_kv" if is_pure_scale else "affine_kv",
                     scope=scope,
-                    positions=sorted(positions),
+                    positions=positions,
                     layer_ids=list(layer_ids) if layer_ids is not None else None,
                     passes=list(passes) if passes is not None else None,
                     heads=list(heads) if heads is not None else None,
@@ -271,8 +287,8 @@ def compile_staged_ops(
     out_ops: list[MutationOp] = []
     merge_norm_anchors: list[MergeNormAnchor] = []
     affine_table: dict[
-        tuple[str, tuple[int, ...] | None, tuple[int, ...] | None, tuple[int, ...] | None],
-        dict[int, tuple[float, float, float, float]],
+        _Selector,
+        dict[int, _Params],
     ] = defaultdict(dict)
     raw_affine_count = 0
     cur_live_len = live_len
@@ -288,17 +304,32 @@ def compile_staged_ops(
             av = float(op.v_scale)
             bk = float(op.k_bias) if op.kind == "affine" else 0.0
             bv = float(op.v_bias) if op.kind == "affine" else 0.0
+            positions = set(_valid_pos(op.positions, cur_live_len))
+            if not positions:
+                continue
+            # Insertion order is execution order. Moving a second write to A
+            # back across B can change (A, B, A) when B edits overlapping heads.
+            if key in affine_table:
+                for later, touched in reversed(affine_table.items()):
+                    if later == key:
+                        break
+                    if not positions.isdisjoint(touched) and _can_overlap(key, later):
+                        _flush_affine_table(affine_table, out_ops, dead_positions=dead_write_positions)
+                        break
             pos_map = affine_table[key]
             clamped_any = False
-            for p in sorted(set(_valid_pos(op.positions, cur_live_len))):
-                ka, kb, va, vb = pos_map.get(p, (1.0, 0.0, 1.0, 0.0))
-                nka, c1 = _clamp_finite(ak * ka, -_MAX_ABS_SCALE, _MAX_ABS_SCALE, 1.0)
-                nkb, c2 = _clamp_finite(ak * kb + bk, -_MAX_ABS_BIAS, _MAX_ABS_BIAS, 0.0)
-                nva, c3 = _clamp_finite(av * va, -_MAX_ABS_SCALE, _MAX_ABS_SCALE, 1.0)
-                nvb, c4 = _clamp_finite(av * vb + bv, -_MAX_ABS_BIAS, _MAX_ABS_BIAS, 0.0)
-                pos_map[p] = (nka, nkb, nva, nvb)
-                if c1 or c2 or c3 or c4:
-                    clamped_any = True
+            composed: dict[_Params, _Params] = {}
+            for p in positions:
+                prior = pos_map.get(p, _IDENTITY)
+                if prior not in composed:
+                    ka, kb, va, vb = prior
+                    nka, c1 = _clamp_finite(ak * ka, -_MAX_ABS_SCALE, _MAX_ABS_SCALE, 1.0)
+                    nkb, c2 = _clamp_finite(ak * kb + bk, -_MAX_ABS_BIAS, _MAX_ABS_BIAS, 0.0)
+                    nva, c3 = _clamp_finite(av * va, -_MAX_ABS_SCALE, _MAX_ABS_SCALE, 1.0)
+                    nvb, c4 = _clamp_finite(av * vb + bv, -_MAX_ABS_BIAS, _MAX_ABS_BIAS, 0.0)
+                    composed[prior] = (nka, nkb, nva, nvb)
+                    clamped_any |= c1 or c2 or c3 or c4
+                pos_map[p] = composed[prior]
             if clamped_any:
                 warnings.append(
                     f"Clamped extreme/non-finite scale/affine params into "
