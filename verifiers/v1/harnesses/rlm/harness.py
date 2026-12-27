@@ -74,7 +74,7 @@ class CompactionConfig(BaseConfig):
 class RLMHarnessConfig(HarnessConfig):
     dialect: Literal["chat_completions"] = "chat_completions"
     version: str = Field(
-        default="6befbd33a877f01193bbb1227f8346f811d1c13a", min_length=1
+        default="d536846044f5a7a3ee1f11f3d3046774124cef2b", min_length=1
     )
     """Git ref (branch, tag, or commit) of nano-rlm to install. Must know every
     field this harness puts on the wire, i.e. be at least the default ref."""
