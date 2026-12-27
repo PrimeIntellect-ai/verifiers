@@ -64,12 +64,26 @@ class MutationOp:
     src_snapshot_id: str | None = None
     append: bool = False
 
+    # First physically resident slot for (source before, destination
+    # before, destination after). Absent on pre-window-metadata journals.
+    swa_starts: list[int] | None = None
+    sconv_starts: list[int] | None = None
+
+    def __post_init__(self) -> None:
+        for starts in (self.swa_starts, self.sconv_starts):
+            if starts is not None and (
+                not isinstance(starts, list) or len(starts) != 3 or any(type(i) is not int or i < 0 for i in starts)
+            ):
+                raise ValueError("Cache residency must be three nonnegative token offsets")
+
     def to_dict(self) -> dict[str, Any]:
         # All vector fields are flat lists of integers. Preserve snapshot
         # semantics without walking every position through dataclasses.asdict.
         result = {}
         for name in self.__dataclass_fields__:
             value = getattr(self, name)
+            if value is None and name in ("swa_starts", "sconv_starts"):
+                continue
             result[name] = value.copy() if isinstance(value, list) else value
         return result
 

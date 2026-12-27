@@ -1040,6 +1040,37 @@ class KVSessionController:
         self._pending_append_count = 0
         return {"cleared": dropped}
 
+    async def _apply_batch(self, ops: list[MutationOp]) -> None:
+        """Record live cache residency with the exact ops handed to the trainer."""
+        if self._needs_rotation:
+            raise RuntimeError("Cannot edit a session whose last operation was interrupted")
+        try:
+            result = await self._rpc(
+                "apply_batch",
+                {"req_id": self.session_id, "mutation_ops": [op.to_dict() for op in ops]},
+            )
+            if not isinstance(result, dict):
+                raise RuntimeError("Missing KV mutation response")
+            if result.get("free_blocks") is not None:
+                self._free_blocks = int(result["free_blocks"])
+            records = result.get("records")
+            if records is not None:
+                for op, rec in zip(ops, records, strict=True):
+                    if rec["op"].partition("(")[0] != op.op:
+                        raise ValueError("Mismatched mutation record in KV batch")
+                    details = rec.get("details") or {}
+                    for key in ("swa_starts", "sconv_starts"):
+                        if key in details:
+                            values = list(details[key])
+                            if len(values) != 3 or any(type(i) is not int or i < 0 for i in values):
+                                raise ValueError(f"Invalid live cache offsets: {key}")
+                            setattr(op, key, values)
+        except BaseException:
+            # A timeout or failed rank can leave only part of the program
+            # applied. Do not continue a trace against an uncertain cache.
+            self._needs_rotation = True
+            raise
+
     async def commit(self) -> dict[str, Any]:
         """Coalesce, lower, and atomically execute all staged KV ops on the live vLLM session/snapshot."""
         async with self._lock:
@@ -1085,15 +1116,7 @@ class KVSessionController:
             executed_ops: list[MutationOp] = []
             if self._session_started:
                 if not compiled.merge_norm_anchors:
-                    rpc_res = await self._rpc(
-                        "apply_batch",
-                        {
-                            "req_id": self.session_id,
-                            "mutation_ops": [op.to_dict() for op in compiled.ops],
-                        },
-                    )
-                    if isinstance(rpc_res, dict) and rpc_res.get("free_blocks") is not None:
-                        self._free_blocks = int(rpc_res["free_blocks"])
+                    await self._apply_batch(compiled.ops)
                     executed_ops = list(compiled.ops)
                 else:
                     # Execute around each `preserve_norm=True` merge anchor so we restore
@@ -1103,15 +1126,7 @@ class KVSessionController:
                     for anchor in compiled.merge_norm_anchors:
                         pre_chunk = compiled.ops[cursor : anchor.op_start]
                         if pre_chunk:
-                            rpc_res = await self._rpc(
-                                "apply_batch",
-                                {
-                                    "req_id": self.session_id,
-                                    "mutation_ops": [op.to_dict() for op in pre_chunk],
-                                },
-                            )
-                            if isinstance(rpc_res, dict) and rpc_res.get("free_blocks") is not None:
-                                self._free_blocks = int(rpc_res["free_blocks"])
+                            await self._apply_batch(pre_chunk)
                             executed_ops.extend(pre_chunk)
 
                         pre_stats: dict[str, Any] | None = None
@@ -1133,15 +1148,7 @@ class KVSessionController:
 
                         merge_chunk = compiled.ops[anchor.op_start : anchor.op_end]
                         if merge_chunk:
-                            rpc_res = await self._rpc(
-                                "apply_batch",
-                                {
-                                    "req_id": self.session_id,
-                                    "mutation_ops": [op.to_dict() for op in merge_chunk],
-                                },
-                            )
-                            if isinstance(rpc_res, dict) and rpc_res.get("free_blocks") is not None:
-                                self._free_blocks = int(rpc_res["free_blocks"])
+                            await self._apply_batch(merge_chunk)
                             executed_ops.extend(merge_chunk)
 
                         if isinstance(pre_stats, dict) and pre_stats.get("layers"):
@@ -1207,29 +1214,13 @@ class KVSessionController:
                                             )
                                         )
                                 if renorm_ops:
-                                    rpc_res = await self._rpc(
-                                        "apply_batch",
-                                        {
-                                            "req_id": self.session_id,
-                                            "mutation_ops": [op.to_dict() for op in renorm_ops],
-                                        },
-                                    )
-                                    if isinstance(rpc_res, dict) and rpc_res.get("free_blocks") is not None:
-                                        self._free_blocks = int(rpc_res["free_blocks"])
+                                    await self._apply_batch(renorm_ops)
                                     executed_ops.extend(renorm_ops)
                         cursor = anchor.op_end
 
                     tail_chunk = compiled.ops[cursor:]
                     if tail_chunk:
-                        rpc_res = await self._rpc(
-                            "apply_batch",
-                            {
-                                "req_id": self.session_id,
-                                "mutation_ops": [op.to_dict() for op in tail_chunk],
-                            },
-                        )
-                        if isinstance(rpc_res, dict) and rpc_res.get("free_blocks") is not None:
-                            self._free_blocks = int(rpc_res["free_blocks"])
+                        await self._apply_batch(tail_chunk)
                         executed_ops.extend(tail_chunk)
             else:
                 executed_ops = list(compiled.ops)

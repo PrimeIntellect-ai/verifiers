@@ -194,7 +194,7 @@ async def test_controller_span_remapping_and_interception_http_roundtrip():
                 "mean_over_layers": [1.0 / max(n, 1)] * n,
             }
         if op == "apply_batch":
-            return {"records": [], "free_blocks": 241}
+            return {"records": [{"op": item["op"]} for item in payload["mutation_ops"]], "free_blocks": 241}
         raise AssertionError(f"Unexpected RPC {op}")
 
     ctrl._rpc = fake_rpc  # type: ignore[method-assign]
@@ -1915,3 +1915,30 @@ def test_routes_tail_preserves_byte_alignment_and_reuses_turn_data():
                 if n == len(rows):
                     assert result["data"] is wire["data"]
                 assert wire["shape"] == [17, 1, width]
+
+
+@pytest.mark.asyncio
+async def test_commit_journals_physical_windows_and_quarantines_interrupted_batches():
+    from verifiers.v1.kv.types import MutationOp
+
+    ctrl = KVSessionController(trace=_make_dummy_trace(), vllm_base_url="http://unused/v1")
+    cuts = [1024, 64, 64]
+    record = {"op": "copy_span_kv(alpha=1)", "details": {"swa_starts": cuts, "sconv_starts": [1088, 128, 128]}}
+    ctrl._rpc = AsyncMock(side_effect=[{"records": [record], "free_blocks": 52}, {"records": []}])
+    try:
+        op = MutationOp("copy_span_kv", scope="all", positions=[66], src_positions=[1027])
+        assert "swa_starts" not in op.to_dict()
+        await ctrl._apply_batch([op])
+        cuts[0] = 1
+        snapshot = MutationOp.from_dict(op.to_dict())
+        assert snapshot.swa_starts == [1024, 64, 64]
+        assert snapshot.sconv_starts == [1088, 128, 128]
+        assert ctrl._free_blocks == 52
+        with pytest.raises(ValueError):
+            await ctrl._apply_batch([op])
+        assert ctrl._needs_rotation
+        with pytest.raises(RuntimeError, match="interrupted"):
+            await ctrl._apply_batch([op])
+        assert ctrl._rpc.await_count == 2
+    finally:
+        await ctrl.close()
