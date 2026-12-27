@@ -1915,6 +1915,11 @@ def test_routes_tail_preserves_byte_alignment_and_reuses_turn_data():
                 if n == len(rows):
                     assert result["data"] is wire["data"]
                 assert wire["shape"] == [17, 1, width]
+                raw = {**wire, "encoding": "raw", "data": rows.tobytes()}
+                sliced = _slice_routed_experts_tail(raw, tail_rows=n, logical_start=123)
+                assert sliced == {**result, "encoding": "raw", "data": rows[-n:].tobytes()}
+                if n == len(rows):
+                    assert sliced["data"] is raw["data"]
 
 
 @pytest.mark.asyncio
@@ -2033,6 +2038,9 @@ def test_kv_client_never_invents_a_missing_policy_logprob(values):
     {"data": "AAAAAAE="},
     {"dtype": "object"},
     {"dtype": "float32"},
+    {"encoding": "raw", "data": b"short"},
+    {"encoding": "raw"},
+    {"encoding": "unknown"},
 ])
 def test_bad_route_sidecars_cannot_be_restamped_as_complete_turns(change):
     from verifiers.v1.errors import ProviderError

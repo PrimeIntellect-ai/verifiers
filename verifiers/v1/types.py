@@ -247,12 +247,13 @@ class Usage(BaseModel):
 
 
 class RoutedExperts(TypedDict):
-    """Base64 `[tokens, layers, top_k]` routing and its prompt offset."""
+    """Routing [tokens, layers, top_k] and its prompt offset. JSON carries base64."""
 
     data: Any
     shape: list[int]
     start: int
     dtype: NotRequired[str]  # Older sidecars omit dtype and carry uint8.
+    encoding: NotRequired[Literal["raw"]]  # KV turns negotiated over MessagePack.
 
 
 class WeightVersionSpan(BaseModel):

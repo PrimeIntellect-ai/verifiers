@@ -44,6 +44,13 @@ from verifiers.v1.kv.controller import (
 from verifiers.v1.types import Response
 from verifiers.v1.utils.logging import get_logger
 
+# Prime-RL provides msgspec. Standalone verifiers installations and older
+# vLLM endpoints continue to use the JSON response with base64 routing.
+try:
+    import msgspec
+except ImportError:
+    msgspec = None
+
 logger = get_logger(__name__)
 
 
@@ -99,7 +106,7 @@ def _slice_routed_experts_tail(
     tail_rows: int,
     logical_start: int,
 ) -> dict[str, Any] | None:
-    """Slice the last `tail_rows` from base64-encoded routed_experts and stamp logical `start`."""
+    """Slice the last `tail_rows` from raw or base64-encoded routed_experts and stamp logical `start`."""
     if wire is None or tail_rows == 0:
         return None
     try:
@@ -112,10 +119,18 @@ def _slice_routed_experts_tail(
             or not 0 < tail_rows <= shape[0]
             or dtype.kind not in ("i", "u")
             or not dtype.isnative
-            or not isinstance(data, str)
         ):
             raise ValueError("incomplete or invalid routing layout")
         size = math.prod(shape) * dtype.itemsize
+        if wire.get("encoding") == "raw":
+            if not isinstance(data, bytes) or len(data) != size:
+                raise ValueError("routing byte length does not match its layout")
+            if shape[0] != tail_rows:
+                data = data[-math.prod(shape[1:]) * dtype.itemsize * tail_rows :]
+                shape[0] = tail_rows
+            return {"data": data, "encoding": "raw", "shape": shape, "dtype": dtype.name, "start": int(logical_start)}
+        if not isinstance(data, str) or "encoding" in wire:
+            raise ValueError("unsupported routing encoding")
         padding = (-size) % 3
         if (
             len(data) != 4 * ((size + 2) // 3)
@@ -146,6 +161,8 @@ class KVTrainClient(TrainClient):
     def __init__(self, config: TrainClientConfig) -> None:
         super().__init__(config)
         self._kv_headers = dict(resolve_headers(config))
+        if msgspec is not None and not any(k.lower() == "accept" for k in self._kv_headers):
+            self._kv_headers["Accept"] = "application/msgpack, application/json"
         api_key = resolve_api_key(config)
         if api_key and api_key != "EMPTY":
             self._kv_headers.setdefault("Authorization", f"Bearer {api_key}")
@@ -452,7 +469,11 @@ class KVTrainClient(TrainClient):
                             f"vLLM /kv_lab/session/turn failed ({http_resp.status_code}): {http_resp.text}",
                             status_code=http_resp.status_code,
                         )
-                    turn_data = http_resp.json()["result"]
+                    content_type = http_resp.headers.get("content-type", "").partition(";")[0]
+                    if msgspec is not None and content_type == "application/msgpack":
+                        turn_data = msgspec.msgpack.decode(http_resp.content)["result"]
+                    else:
+                        turn_data = http_resp.json()["result"]
                 except ProviderError:
                     raise
                 except Exception as exc:

@@ -769,7 +769,8 @@ def _attribute_routed_experts(
     branch then reports no routing rather than misaligning."""
     if payload is None:
         return
-    raw = binascii.a2b_base64(payload["data"], strict_mode=True)
+    data = payload["data"]
+    raw = data if payload.get("encoding") == "raw" else binascii.a2b_base64(data, strict_mode=True)
     arr = np.frombuffer(raw, dtype=np.dtype(payload.get("dtype", "uint8"))).reshape(
         payload["shape"]
     )

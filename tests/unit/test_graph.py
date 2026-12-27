@@ -36,7 +36,8 @@ def _routed_payload(
     }
 
 
-def test_routed_experts_attributed_and_aligned_across_turns():
+@pytest.mark.parametrize("binary", [False, True])
+def test_routed_experts_attributed_and_aligned_across_turns(binary):
     """Each turn's full routing (start=0) is attributed to the nodes it created; the new turn's
     nodes get this turn's slice and reused nodes keep theirs, so `Branch.routed_experts`
     concatenates back to a `[tokens, layers, top_k]` array aligned 1:1 with `branch.token_ids` —
@@ -45,6 +46,9 @@ def test_routed_experts_attributed_and_aligned_across_turns():
         agent=vf.AgentInfo(config=vf.AgentConfig()),
         task=vf.TraceTask(type="Task", data=vf.TaskData(idx=0, prompt="x")),
     )
+    payload = _routed_payload(5, 0, 0)
+    if binary:
+        payload.update(encoding="raw", data=base64.b64decode(payload["data"]))
     user = vf.UserMessage(content="u1")
     graph.prepare_turn(trace, [user]).commit(
         vf.Response(
@@ -57,7 +61,7 @@ def test_routed_experts_attributed_and_aligned_across_turns():
                 prompt_ids=[10, 11, 12],
                 completion_ids=[20, 21],
                 message_spans=[(0, 2)],
-                routed_experts=_routed_payload(5, 0, 0),
+                routed_experts=payload,
             ),
         )
     )
