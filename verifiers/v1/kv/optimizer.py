@@ -142,49 +142,38 @@ def _flush_affine_table(
 
 
 def _lower_evictions(
-    evict_set: set[int],
+    positions: list[int],
     live_len: int,
     unit_block_size: int,
 ) -> tuple[list[MutationOp], int, int]:
-    """Lower a set of evicted physical positions into zero-copy `evict_blocks` + compaction.
-
-    Returns `(ops, zero_copy_blocks, compacted_tokens)`.
-    """
-    if not evict_set:
-        return [], 0, 0
-
-    sorted_evict = sorted(p for p in evict_set if 0 <= p < live_len)
-    if not sorted_evict:
-        return [], 0, 0
+    """Partition sorted, distinct live positions into whole blocks and remapped partial drops."""
+    bs = int(unit_block_size)
+    aligned_blocks: list[int] = []
+    remapped: list[int] = []
+    i = 0
+    while i < len(positions):
+        pos = positions[i]
+        # Distinct sorted positions fill an entire aligned block iff the last
+        # position is exactly bs - 1 away. vLLM reserves the final four slots.
+        if (
+            bs > 0
+            and pos % bs == 0
+            and pos + bs <= live_len - 4
+            and i + bs <= len(positions)
+            and positions[i + bs - 1] == pos + bs - 1
+        ):
+            aligned_blocks.append(pos // bs)
+            i += bs
+        else:
+            remapped.append(pos - len(aligned_blocks) * bs)
+            i += 1
 
     ops: list[MutationOp] = []
-    aligned_blocks: list[int] = []
-    aligned_positions: set[int] = set()
-
-    bs = int(unit_block_size)
-    if bs > 0:
-        # Match vLLM `evict_blocks`: keep the final block containing the sconv tail window intact.
-        num_full_blocks = max(0, (live_len - 4) // bs)
-        for b in range(num_full_blocks):
-            start = b * bs
-            end = start + bs
-            if all(p in evict_set for p in range(start, end)):
-                aligned_blocks.append(b)
-                aligned_positions.update(range(start, end))
-
     if aligned_blocks:
         ops.append(MutationOp(op="evict_blocks", blocks=aligned_blocks))
-
-    remaining = [p for p in sorted_evict if p not in aligned_positions]
-    if remaining:
-        # Remap remaining positions after zero-copy block eviction shifts trailing slots left.
-        remapped: list[int] = []
-        for p in remaining:
-            shifted_blocks = sum(1 for b in aligned_blocks if (b + 1) * bs <= p)
-            remapped.append(p - shifted_blocks * bs)
+    if remapped:
         ops.append(MutationOp(op="evict_and_compact_tokens", positions=remapped))
-
-    return ops, len(aligned_blocks), len(remaining)
+    return ops, len(aligned_blocks), len(remapped)
 
 
 def compile_staged_ops(
@@ -510,14 +499,15 @@ def compile_staged_ops(
     emitted_affine_count = sum(1 for o in out_ops if o.op in ("scale_kv", "affine_kv"))
     fused_saved = max(0, raw_affine_count - emitted_affine_count)
 
+    evicted_positions = sorted(evict_set)
     evict_ops, zc_blocks, compact_toks = _lower_evictions(
-        evict_set, live_len=cur_live_len, unit_block_size=unit_block_size
+        evicted_positions, live_len=cur_live_len, unit_block_size=unit_block_size
     )
     out_ops.extend(evict_ops)
 
     return CompileResult(
         ops=out_ops,
-        evicted_positions=sorted(evict_set),
+        evicted_positions=evicted_positions,
         appended_tokens=appended_tokens,
         protected_pinned_count=protected_pinned,
         fused_affine_ops=fused_saved,

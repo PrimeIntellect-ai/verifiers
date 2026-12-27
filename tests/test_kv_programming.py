@@ -1810,3 +1810,24 @@ async def test_merge_preserve_norm_emits_and_journals_scale_kv() -> None:
 
 
 
+
+
+@pytest.mark.parametrize("block_size", [0, 1, 3, 8, 17, 64])
+def test_mixed_eviction_remaps_partial_positions_after_whole_blocks(block_size):
+    live = list(range(258))
+    drop = [p for p in live if p % 64 < 32 or p % 3 == 0] + [254, 255, 256, 257, -1, 300]
+    compiled = compile_staged_ops(
+        [StagedOp("evict", positions=drop)],
+        live_len=len(live),
+        unit_block_size=block_size,
+        pinned_positions={5, 35},
+    )
+    for op in compiled.ops:
+        if op.op == "evict_blocks":
+            assert all((b + 1) * block_size <= len(live) - 4 for b in op.blocks)
+            live = [p for p in live if p // block_size not in op.blocks]
+        else:
+            live = [p for i, p in enumerate(live) if i not in op.positions]
+    expected = sorted({p for p in drop if 0 <= p < 255} - {5, 35})
+    assert compiled.evicted_positions == expected
+    assert live == [p for p in range(258) if p not in expected]
