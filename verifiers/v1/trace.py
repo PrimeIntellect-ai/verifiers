@@ -955,22 +955,13 @@ class Trace(BaseModel, Generic[DataT, StateT, AgentConfigT]):
     @computed_field
     @property
     def num_output_tokens(self) -> int:
-        """Generated tokens per branch, counting shared completions once per leaf."""
-        calls = self._calls_by_node()
-        if not calls:
-            return 0
-        # Propagate leaf counts back to each shared prefix without building branches.
-        leaves = [0] * len(self.nodes)
-        total = 0
-        for i in reversed(range(len(self.nodes))):
-            count = leaves[i] or 1
-            parent = self.nodes[i].parent
-            if parent is not None:
-                leaves[parent] += count
-            call = calls.get(i)
-            if call is not None and call.usage is not None:
-                total += count * call.usage.completion_tokens
-        return total
+        """Generated tokens counted once across all branches, like `num_input_tokens`.
+        Completions unlinked by a rewind are only in `num_total_tokens`."""
+        return sum(
+            call.usage.completion_tokens
+            for call in self._calls_by_node().values()
+            if call.usage is not None
+        )
 
     @computed_field
     @property

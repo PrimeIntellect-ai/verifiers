@@ -405,6 +405,21 @@ def test_branch_sampler_support_spans_every_token():
     assert Branch.model_construct(nodes=nodes[:1]).sampler_support is None
 
 
+def test_forked_trace_counts_shared_output_once(make_full_trace):
+    trace = make_full_trace()
+    # A retried request commits a second reply to the same prompt.
+    trace.nodes.append(trace.nodes[3].model_copy())
+    trace.calls = [
+        vf.ModelCall(node=1, usage=vf.Usage(prompt_tokens=10, completion_tokens=100)),
+        vf.ModelCall(node=3, usage=vf.Usage(prompt_tokens=120, completion_tokens=5)),
+        vf.ModelCall(node=4, usage=vf.Usage(prompt_tokens=120, completion_tokens=7)),
+    ]
+    assert trace.num_branches == 2
+    assert trace.num_output_tokens == 112
+    assert trace.num_total_tokens == trace.num_input_tokens + 112
+    assert RolloutLimits(max_output_tokens=200).reached(trace) is None
+
+
 def test_max_turn_tokens_limit():
     limits = RolloutLimits(max_turn_tokens=16)
     trace = vf.Trace(
