@@ -65,12 +65,17 @@ class MutationOp:
     append: bool = False
 
     def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
+        # All vector fields are flat lists of integers. Preserve snapshot
+        # semantics without walking every position through dataclasses.asdict.
+        result = {}
+        for name in self.__dataclass_fields__:
+            value = getattr(self, name)
+            result[name] = value.copy() if isinstance(value, list) else value
+        return result
 
     @classmethod
     def from_dict(cls, d: dict[str, Any]) -> "MutationOp":
-        known = {f.name for f in cls.__dataclass_fields__.values()}
-        return cls(**{k: v for k, v in d.items() if k in known})
+        return cls(**{k: v for k, v in d.items() if k in cls.__dataclass_fields__})
 
 
 @dataclass
@@ -115,9 +120,14 @@ class TurnSegment:
     edits_after_turn: list[MutationOp] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
-        d = asdict(self)
-        d["edits_after_turn"] = [e.to_dict() for e in self.edits_after_turn]
-        return d
+        return {
+            "turn_idx": self.turn_idx,
+            "input_token_ids": list(self.input_token_ids),
+            "generated_token_ids": list(self.generated_token_ids),
+            "rollout_logprobs": list(self.rollout_logprobs),
+            "dropped_trailing_token": self.dropped_trailing_token,
+            "edits_after_turn": [e.to_dict() for e in self.edits_after_turn],
+        }
 
     @classmethod
     def from_dict(cls, d: dict[str, Any]) -> "TurnSegment":
@@ -229,8 +239,7 @@ class StagedOp:
 
     @classmethod
     def from_dict(cls, d: dict[str, Any]) -> "StagedOp":
-        known = {f.name for f in cls.__dataclass_fields__.values()}
-        return cls(**{k: v for k, v in d.items() if k in known})
+        return cls(**{k: v for k, v in d.items() if k in cls.__dataclass_fields__})
 
 
 @dataclass
