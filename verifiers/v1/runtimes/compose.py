@@ -255,6 +255,7 @@ async def compose_services(
     setup_timeout: float | None = None,
     workspace_volume: str | None = None,
     harness_memory: int = 0,
+    tool_memory: int = 0,
 ) -> AsyncIterator[tuple[dict[str, DockerBackend], Callable[[], Awaitable[str]]]]:
     """Own one Compose attempt and lend its services until the context exits."""
     if not isinstance(config, DockerConfig):
@@ -331,7 +332,7 @@ async def compose_services(
                     reserve_memory(
                         workspace=sizes[workspace],
                         harness=harness_memory,
-                        services=sum(sizes.values()) - sizes[workspace],
+                        services=sum(sizes.values()) - sizes[workspace] + tool_memory,
                     )
                 )
                 for name in services:

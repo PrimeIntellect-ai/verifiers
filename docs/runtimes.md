@@ -290,7 +290,7 @@ type = "docker"
 memory = 2
 ```
 
-`memory` sets the workspace limit in GiB. The harness always gets 4 GiB. With no runtime override, the workspace uses its task limit, then its Compose limit, then 2 GiB. Local Compose sidecars count too, at their declared hard limits or 2 GiB each. `agent.provision()` and `provision_runtime()` reserve a workspace once for its lifetime. Each borrower adds only its own harness.
+`memory` sets the workspace limit in GiB. The harness always gets 4 GiB. With no runtime override, the workspace uses its task limit, then its Compose limit, then 2 GiB. Local Compose sidecars and Docker tool servers count too, at their declared hard limits or 2 GiB each. `agent.provision()` and `provision_runtime()` reserve a workspace once for its lifetime. Each borrower adds its own harness and task-scoped Docker tool servers.
 
 Verifiers checks the daemon's `docker info` memory total, less other Verifiers reservations across all processes and run IDs. If the request exceeds the remaining budget, setup fails with a `SandboxError` showing the requested and available GiB. Reduce workspace memory or concurrency, or give Docker more RAM. Leave room for the OS and unrelated workloads: Docker reports total RAM, not current free RAM or every enclosing cgroup limit. This check does not apply to Prime.
 

@@ -9,7 +9,7 @@ import pytest
 
 import verifiers.v1 as vf
 from verifiers.v1.errors import SandboxError
-from verifiers.v1.runtimes import DockerBackend, provision_runtime
+from verifiers.v1.runtimes import DockerBackend, provision_backend, provision_runtime
 from verifiers.v1.runtimes.backends.docker import cli
 from verifiers.v1.runtimes.deployment import HarnessSpec
 
@@ -176,3 +176,53 @@ async def test_docker_compose_accounts_for_service_limits(capacity, tmp_path):
         assert small.target("cache").info.memory == 0.125
     finally:
         await small.close()
+
+
+async def test_docker_tool_server_accounts_for_memory(capacity):
+    if capacity < 7:
+        pytest.skip("needs room for a pair and default tool server")
+
+    class EchoTools(vf.Toolset[vf.ToolsetConfig]):
+        @vf.tool
+        def ping(self) -> str:
+            return "pong"
+
+    class ToolTask(vf.Task):
+        def toolsets(self, config):
+            return [
+                EchoTools(
+                    vf.ToolsetConfig(runtime=vf.DockerConfig(image="invalid image"))
+                )
+            ]
+
+    workspace_gib = max(1, math.floor(capacity) - 5)
+    task = ToolTask(vf.TaskData(prompt="Do nothing", image="invalid image"))
+    config = vf.AgentConfig(
+        model="unused",
+        harness={"id": "bash"},
+        runtime=vf.DockerConfig(memory=workspace_gib),
+    )
+    async with vf.Agent(config) as agent:
+        trace = await agent.run(task)
+    assert trace.last_error and trace.last_error.type == "SandboxError"
+    assert "services 2" in trace.last_error.message
+    assert trace.agent.runtime is not None and trace.agent.runtime.id is None
+    assert trace.agent.harness_runtime is None
+
+    pair_cfg = vf.DockerConfig(memory=capacity - 5)
+    async with provision_backend(vf.DockerConfig()) as service:
+        assert isinstance(service, DockerBackend) and not service.filter_workspace
+        assert service.info.id and service.info.memory == 2
+        limit = await cli(
+            "docker", "inspect", "--format={{.HostConfig.Memory}}", service.info.id
+        )
+        assert int(limit.stdout) == 2 * 1024**3
+        blocked = DockerBackend(pair_cfg).deploy()
+        with pytest.raises(SandboxError, match="available on the daemon"):
+            await blocked.start()
+
+    allowed = DockerBackend(pair_cfg).deploy()
+    try:
+        await allowed.start()
+    finally:
+        await allowed.close()

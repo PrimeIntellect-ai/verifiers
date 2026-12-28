@@ -14,7 +14,7 @@ from verifiers.v1.runtimes import (
 )
 from verifiers.v1.runtimes.compose import ComposeSpec, compose_services
 from verifiers.v1.runtimes.deployment import Deployment, HarnessSpec, ServicesSpec
-from verifiers.v1.runtimes.docker_memory import GIB, reserve_workspace
+from verifiers.v1.runtimes.docker_memory import GIB, container_bytes, reserve_workspace
 from verifiers.v1.runtimes.private_network import keepalive, lan_host, private_network
 from verifiers.v1.utils.concurrency import gather_owned
 
@@ -98,7 +98,7 @@ class _DirectDeployment:
         pending = await self._workspace(d, harness)
         d.harness_backend = _prepare_harness_backend(d, harness)
         if isinstance(d.harness_backend, DockerBackend):
-            d.harness_backend.memory_label = self._memory_label
+            d.harness_backend.memory_label = d.memory_label
         if d.harness_backend is not None:
             pending.append(d.harness_backend)
         await gather_owned(d.own(backend) for backend in pending)
@@ -110,11 +110,13 @@ class _DirectDeployment:
         workspace = d.execution_backend
         docker = harness is not None and isinstance(workspace, DockerBackend)
         if docker:
+            services = sum(map(container_bytes, d.tool_containers.values()))
             # Reserve the whole pair before even the volume-seeding workspace starts.
-            self._memory_label = await d.resources.enter_async_context(
+            d.memory_label = await d.resources.enter_async_context(
                 reserve_workspace(
                     workspace,
                     harness=_HARNESS_MEMORY_GIB * GIB,
+                    services=services,
                     borrowed=d.borrowed_runtime is not None,
                 )
             )
@@ -154,6 +156,11 @@ class _ContainerDeployment(_DirectDeployment):
     async def _workspace(self, d, harness):
         needs_fs = harness is not None and harness.needs_workspace_fs
         ws_volume = f"vf-ws-{uuid.uuid4().hex[:16]}" if needs_fs else None
+        tool_memory = (
+            sum(map(container_bytes, d.tool_containers.values()))
+            if harness is not None
+            else 0
+        )
         services, self._stop_main = await d.resources.enter_async_context(
             compose_services(
                 d.execution_backend.config,
@@ -162,11 +169,12 @@ class _ContainerDeployment(_DirectDeployment):
                 trust_compose=d.config.trust_compose,
                 workspace_volume=ws_volume,
                 harness_memory=_HARNESS_MEMORY_GIB * GIB if harness is not None else 0,
+                tool_memory=tool_memory,
             )
         )
         d.target_backends = services
         d.execution_backend = services[d.spec.workspace]
-        self._memory_label = d.execution_backend.memory_label
+        d.memory_label = d.execution_backend.memory_label
         return []
 
     async def stop_execution(self, d):

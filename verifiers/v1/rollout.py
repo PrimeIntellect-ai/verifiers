@@ -50,6 +50,7 @@ from verifiers.v1.runtimes import (
 )
 from verifiers.v1.runtimes.backends import scoped_prime
 from verifiers.v1.runtimes.deployment import HarnessSpec
+from verifiers.v1.runtimes.docker_memory import tool_containers
 from verifiers.v1.runtimes.execution import ExecutionConnection
 from verifiers.v1.runtimes.private_network import tool_vms
 from verifiers.v1.session import MESSAGES_ADAPTER, RolloutLimits, RolloutSession
@@ -629,6 +630,9 @@ class Rollout:
         self.deployment = runtime.backend.deploy(
             spec=spec,
             tool_vms=vms,
+            tool_containers=tool_containers(
+                toolsets, runtime.config, exclude=self._shared_tools
+            ),
             tool_services={
                 service
                 for t in toolsets

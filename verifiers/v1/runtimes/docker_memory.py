@@ -7,6 +7,7 @@ import uuid
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
+from verifiers.v1.configs.runtime import DockerConfig
 from verifiers.v1.errors import SandboxError
 from verifiers.v1.runtimes.backends.docker import DockerBackend, _checked
 from verifiers.v1.utils.aio import run_shielded
@@ -26,6 +27,44 @@ def workspace_bytes(memory: float) -> int:
     if not math.isfinite(memory) or memory <= 0:
         raise SandboxError("Set Docker runtime.memory to a positive limit in GiB")
     return math.ceil(memory * GIB)
+
+
+def container_bytes(config: DockerConfig) -> int:
+    memory = DEFAULT_WORKSPACE_GIB if config.memory is None else config.memory
+    return workspace_bytes(memory)
+
+
+def apply_default_memory(backend: DockerBackend) -> int:
+    if backend.config.memory is None:
+        backend.config = backend.config.model_copy(
+            update={"memory": DEFAULT_WORKSPACE_GIB}
+        )
+        backend.info.memory = DEFAULT_WORKSPACE_GIB
+    assert backend.config.memory is not None
+    return workspace_bytes(backend.config.memory)
+
+
+def tool_containers(toolsets, workspace, *, exclude=()) -> dict[str, DockerConfig]:
+    """Per-task Docker tool servers budgeted upfront with a Docker deployment."""
+    from verifiers.v1.mcp.toolset import Toolset, ToolsetConfig
+
+    if not isinstance(workspace, DockerConfig):
+        return {}
+    containers: dict[str, DockerConfig] = {}
+    for toolset in toolsets:
+        cfg = toolset.config
+        if (
+            type(toolset).serve is Toolset.serve
+            and isinstance(cfg, ToolsetConfig)
+            and isinstance(cfg.runtime, DockerConfig)
+            and not cfg.url
+            and cfg.service is None
+            and not cfg.runtime.network_restricted
+            and toolset.server_name not in exclude
+            and toolset.server_name not in containers
+        ):
+            containers[toolset.server_name] = cfg.runtime
+    return containers
 
 
 async def _docker(*args: str) -> str:
@@ -141,30 +180,51 @@ async def reserve_memory(
 
 @asynccontextmanager
 async def reserve_workspace(
-    backend: DockerBackend, *, harness: int = 0, borrowed: bool = False
+    backend: DockerBackend,
+    *,
+    harness: int = 0,
+    services: int = 0,
+    borrowed: bool = False,
 ) -> AsyncIterator[str]:
-    """The workspace owner pays once. Each borrower adds only its own harness."""
+    """The workspace owner pays once. Each borrower adds its harness and services."""
     if borrowed:
         if not backend.memory_label or not backend._restricted:
             raise SandboxError(
                 "borrowed Docker workspace requires memory admission and network enforcement; "
                 "provision it with agent.provision() or provision_runtime()"
             )
-        async with reserve_memory(harness=harness) as label:
+        async with reserve_memory(harness=harness, services=services) as label:
             yield label
         return
 
     backend.filter_workspace = True
-    memory = backend.config.memory
-    if memory is None:
-        memory = DEFAULT_WORKSPACE_GIB
-        backend.config = backend.config.model_copy(update={"memory": memory})
-        backend.info.memory = memory
+    size = apply_default_memory(backend)
     async with reserve_memory(
-        workspace=workspace_bytes(memory), harness=harness
+        workspace=size, harness=harness, services=services
     ) as label:
         backend.memory_label = label
         try:
             yield label
+        finally:
+            backend.memory_label = None
+
+
+@asynccontextmanager
+async def reserve_service(
+    backend: DockerBackend, *, label: str | None = None
+) -> AsyncIterator[str]:
+    """Cap a standalone Docker service container and reserve it unless pre-budgeted."""
+    size = apply_default_memory(backend)
+    if label is not None:
+        backend.memory_label = label
+        try:
+            yield label
+        finally:
+            backend.memory_label = None
+        return
+    async with reserve_memory(services=size) as lease:
+        backend.memory_label = lease
+        try:
+            yield lease
         finally:
             backend.memory_label = None

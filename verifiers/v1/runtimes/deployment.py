@@ -19,6 +19,7 @@ from verifiers.v1.configs.deployment import DeploymentConfig, harness_image
 from verifiers.v1.errors import SandboxError
 from verifiers.v1.runtimes import (
     DockerBackend,
+    DockerConfig,
     PrimeBackend,
     PrimeConfig,
     Runtime,
@@ -137,6 +138,7 @@ class Deployment:
         *,
         spec: ComposeSpec | ServicesSpec | None = None,
         tool_vms: Mapping[str, PrimeConfig] | None = None,
+        tool_containers: Mapping[str, DockerConfig] | None = None,
         tool_services: Collection[str] = (),
         env: dict[str, str] | None = None,
         config: DeploymentConfig | None = None,
@@ -149,12 +151,15 @@ class Deployment:
         self.tool_vms = dict(tool_vms or {})
         """Tool servers on Prime runtimes of their own, by server name, which join the
         workspace over the rollout's private network."""
+        self.tool_containers = dict(tool_containers or {})
+        """Per-task Docker tool servers budgeted upfront with this deployment."""
         self.tool_services = frozenset(tool_services)
         """Task services that host tool servers, which the harness connects to."""
         self.env = dict(env or {})
         self.config = config or DeploymentConfig()
         self.borrowed_runtime = borrowed_runtime
         self.workspace_root: str | None = None
+        self.memory_label: str | None = None
         from verifiers.v1.runtimes.strategies import _deployment_strategy
 
         self._strategy = _deployment_strategy(self)

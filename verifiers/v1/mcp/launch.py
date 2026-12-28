@@ -531,7 +531,14 @@ async def _serve(
                     f"{cfg.runtime.type} runtime has no host-local service URL; use an "
                     "owned Prime workspace with a Prime tool VM, or a local tool runtime"
                 )
-            backend = await stack.enter_async_context(provision_backend(cfg.runtime))
+            label = (
+                deployment.memory_label
+                if deployment is not None and name in deployment.tool_containers
+                else None
+            )
+            backend = await stack.enter_async_context(
+                provision_backend(cfg.runtime, memory_label=label)
+            )
             runtime = backend.bind()
 
         state_url = f"{slot.url(runtime)}/state" if slot else None

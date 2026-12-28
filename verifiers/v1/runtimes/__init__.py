@@ -33,7 +33,7 @@ from verifiers.v1.runtimes.base import (
     Snapshot,
     register,
 )
-from verifiers.v1.runtimes.docker_memory import reserve_workspace
+from verifiers.v1.runtimes.docker_memory import reserve_service, reserve_workspace
 from verifiers.v1.runtimes.runtime import Runtime
 
 RuntimeInfo = Annotated[
@@ -66,15 +66,21 @@ async def provision_backend(
     env: dict[str, str] | None = None,
     *,
     workspace: bool = False,
+    memory_label: str | None = None,
 ) -> AsyncIterator[RuntimeBackend]:
     """Provision a box from `config` and tear it down on exit.
 
     Register `stop()` before `start()`: a failed start may already hold a paid sandbox."""
     backend = make_backend(config, name)
     async with AsyncExitStack() as stack:
-        if workspace and isinstance(backend, DockerBackend):
-            await stack.enter_async_context(reserve_workspace(backend))
-            backend.ensure_workspace_volume()
+        if isinstance(backend, DockerBackend):
+            if workspace:
+                await stack.enter_async_context(reserve_workspace(backend))
+                backend.ensure_workspace_volume()
+            else:
+                await stack.enter_async_context(
+                    reserve_service(backend, label=memory_label)
+                )
         backend.env = dict(env or {})
         stack.push_async_callback(backend.stop)
         await backend.start()
