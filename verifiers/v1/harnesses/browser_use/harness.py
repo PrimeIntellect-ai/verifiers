@@ -62,6 +62,9 @@ class BrowserUseHarness(Harness[BrowserUseHarnessConfig]):
     async def setup(self, runtime: Runtime) -> None:
         await runtime.prepare_uv_script(PROGRAM_SOURCE, self.config.resolved_env)
 
+    def _launch_system_prompt(self, system: str | None) -> str:
+        return "\n\n".join(p for p in (BROWSER_SYSTEM_PROMPT, system) if p)
+
     async def launch(
         self,
         ctx: ModelContext,
@@ -73,20 +76,7 @@ class BrowserUseHarness(Harness[BrowserUseHarnessConfig]):
         data: TaskData,
     ) -> ProgramResult:
         system_prompt, prompt = self.resolve_prompt(data)
-        system_prompt = "\n\n".join(
-            p for p in (BROWSER_SYSTEM_PROMPT, system_prompt) if p
-        )
-        # Default resume replays the transcript. If there was no task system
-        # prompt, that transcript already contains this harness prompt.
-        replaying_browser_prompt = (
-            data.system_prompt is None
-            and prompt is not None
-            and not isinstance(prompt, str)
-            and any(
-                message.role == "system" and message.content == BROWSER_SYSTEM_PROMPT
-                for message in prompt
-            )
-        )
+        system_prompt = self._launch_system_prompt(system_prompt)
         env = {**self.config.resolved_env}
         state = f".vf-browser-{trace.id}"
         args = [
@@ -116,7 +106,7 @@ class BrowserUseHarness(Harness[BrowserUseHarnessConfig]):
             endpoint,
             secret,
             mcp_urls,
-            None if replaying_browser_prompt else system_prompt,
+            system_prompt,
             prompt,
             extra_args=args,
             env=env,

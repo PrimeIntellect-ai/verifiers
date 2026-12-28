@@ -70,7 +70,10 @@ class KuhnPokerData(vf.TaskData):
 
 
 class KuhnPokerTask(vf.Task[KuhnPokerData]):
-    pass
+    def passed(self, trace: vf.Trace) -> bool:
+        # A seat wins the hand when it ends up with chips.
+        reward = trace.rewards.get("payoff")
+        return reward is not None and reward.score > 0
 
 
 class KuhnPokerConfig(vf.TasksetConfig):
@@ -89,9 +92,10 @@ class KuhnPokerEnv(vf.Env[KuhnPokerEnvConfig]):
         rng = random.Random(task.data.info["seed"])
         cards = rng.sample(list(RANKS), 2)
         seat_tasks = [
-            vf.Task(
-                vf.TaskData(
+            KuhnPokerTask(
+                KuhnPokerData(
                     idx=task.data.idx,
+                    info=task.data.info,
                     prompt=None,  # each seat converses through its interaction
                     system_prompt=RULES.replace("{seat}", f"Player {i}").replace(
                         "{card}", cards[i]

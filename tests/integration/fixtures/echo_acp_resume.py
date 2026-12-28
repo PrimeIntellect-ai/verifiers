@@ -1,9 +1,12 @@
 """Two-segment ACP continuation with an MCP call after resume."""
 
+from typing import Literal
+
 import verifiers.v1 as vf
 
 CODEWORD = "violet-cascade-731"
 TOOL_STAMP = "resume-ok-9d2"
+FinishTool = Literal[False, True, "finish", "final_answer"]
 
 
 def _key(text: str) -> str:
@@ -25,12 +28,12 @@ class ACPResumeTaskConfig(vf.TaskConfig):
 
 class ACPResumeConfig(vf.TasksetConfig):
     task: ACPResumeTaskConfig = ACPResumeTaskConfig()
-    finish_tool: bool = False
-    """Request replies through finish for harnesses that require it."""
+    finish_tool: FinishTool = False
+    """Request replies through finish/final_answer for harnesses that require it."""
 
 
 class ACPResumeData(vf.TaskData):
-    finish_tool: bool = False
+    finish_tool: FinishTool = False
 
 
 class ACPResumeTask(vf.Task[ACPResumeData, vf.State, ACPResumeTaskConfig]):
@@ -57,11 +60,15 @@ class ACPResumeTask(vf.Task[ACPResumeData, vf.State, ACPResumeTaskConfig]):
 
 class ACPResumeEnv(vf.SingleAgentEnv):
     async def run(self, task, agents):
-        reply = (
-            "call your finish tool with paths=[] and reason exactly {}"
-            if task.data.finish_tool
-            else "reply with exactly {}"
-        )
+        if task.data.finish_tool == "final_answer":
+            reply = (
+                "call your final_answer tool with status='completed' "
+                "and answer exactly {}"
+            )
+        elif task.data.finish_tool:
+            reply = "call your finish tool with paths=[] and reason exactly {}"
+        else:
+            reply = "reply with exactly {}"
         async with agents.agent.interaction(task) as interaction:
             # No "without tools" constraint here: models treat passing the codeword
             # to a tool in the next turn as exfiltrating a secret and refuse.

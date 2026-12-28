@@ -315,7 +315,7 @@ async def test_legacy_codex_exec_requires_a_denied_nested_call(namespace):
     assert rewritten.messages[-1].content == "Blocked by policy."
 
 
-@pytest.mark.parametrize("version", ["0.170.0", "0.171.0", "0.172.0"])
+@pytest.mark.parametrize("version", ["0.170.0", "0.172.0", "0.176.1", "0.179.0"])
 async def test_legacy_codex_stops_before_delivering_ambiguous_wrappers(version):
     session = code_mode_session(version)
     blocked = vf.ToolCall(
@@ -572,7 +572,8 @@ async def test_native_codex_requires_original_id_and_allows_nested_tools_of_sibl
         ("0.172.0", None, "function", "wait", None),
         ("0.172.0", "responses", "custom", "exec", "another"),
         ("0.172.0", "responses", "function", "wait", "another"),
-        ("0.173.0", "responses", "custom", "exec", "functions"),
+        ("0.180.0", "responses", "custom", "exec", "functions"),
+        ("0.179.0-custom", "responses", "custom", "exec", "functions"),
         ("0.172.0", "responses", "function", "Bash", None),
     ],
 )

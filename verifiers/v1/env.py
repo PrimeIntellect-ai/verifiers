@@ -23,7 +23,7 @@ from verifiers.v1.configs.agent import (
 )
 from verifiers.v1.configs.env import EnvConfig, default_agent_harness
 from verifiers.v1.episode import EnvInfo, Episode
-from verifiers.v1.errors import EnvError, boundary
+from verifiers.v1.errors import EnvError, TaskError, boundary
 from verifiers.v1.harness import Harness, HarnessConfig
 from verifiers.v1.interception import (
     Interception,
@@ -304,6 +304,18 @@ class Env(ABC, Generic[ConfigT]):
                 episode.is_timeout = True
             episode.errors.append(_as_error(e))
             return episode
+        # Rewards are final only after `finalize()`; a verdict the env set stands.
+        # Only the task a trace ran judges it: a replayed scoring call's task is not
+        # saved, so its verdict stays unknown rather than come from another seat's task.
+        try:
+            for trace in episode.traces:
+                judge = trace._task
+                if trace.ok and trace.passed is None and judge is not None:
+                    async with boundary(TaskError, f"{type(judge).__name__}.passed()"):
+                        trace.passed = judge.passed(trace)
+        except Exception as e:  # noqa: BLE001 - a verdict hook that raises fails the episode
+            episode.errors.append(_as_error(e))
+            return episode
         # Both hooks and every trace concluded — stamp the attempt's verdict
         # (retry history merges into `errors` later without touching it).
         episode.ok = all(t.ok for t in episode.traces)
@@ -344,9 +356,12 @@ class Env(ABC, Generic[ConfigT]):
                     on_trace(trace)
 
             def discard(trace: Trace) -> None:
-                # A retried agent attempt abandons its trace; drop it from the view.
-                with contextlib.suppress(ValueError):
-                    live.remove(trace)
+                # Retries replace the exact trace. Comparing two different
+                # traces can also try to compare their NumPy token streams.
+                for i, other in enumerate(live):
+                    if other is trace:
+                        del live[i]
+                        break
 
             async with semaphore or contextlib.nullcontext():
                 if started is None:
@@ -392,7 +407,13 @@ class Env(ABC, Generic[ConfigT]):
             elapsed = format_time(
                 time.perf_counter() - (started or time.perf_counter())
             )
-            failed = sum(not trace.ok for trace in episode.traces)
+            failed = 0
+            error = None
+            for trace in episode.traces:
+                if not trace.ok:
+                    failed += 1
+                    if error is None:
+                        error = trace.last_error
             if episode.ok:
                 logger.info(
                     "Finished episode in %s rollouts=%d failed=%d",
@@ -401,11 +422,10 @@ class Env(ABC, Generic[ConfigT]):
                     failed,
                 )
             else:
-                # Name a failed rollout's error first: ok traces keep recovered
-                # retry errors, and `episode.errors` starts with earlier attempts'.
-                errors = [t.last_error for t in episode.traces if not t.ok]
-                errors += episode.errors[-1:]
-                error = next((e for e in errors if e is not None), None)
+                # Prefer a failed rollout's error. Earlier episode attempts
+                # can also have errors, so only use the latest as a fallback.
+                if error is None and episode.errors:
+                    error = episode.errors[-1]
                 reason = f" - {error.type}: {clip(error.message)}" if error else ""
                 logger.warning(
                     "Failed episode in %s rollouts=%d failed=%d%s",
