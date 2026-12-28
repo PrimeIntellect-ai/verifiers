@@ -292,6 +292,17 @@ def test_responses_stream_error_without_terminal_response(nested):
     assert raised.value.status_code == 429
 
 
+@pytest.mark.parametrize(
+    "status,reason", [("completed", "stop"), ("incomplete", "length")]
+)
+def test_responses_ignores_error_after_terminal_event(status, reason):
+    parser = ResponsesDialect().stream_parser()
+    response = {"status": status, "output": []}
+    parser.feed(sse({"type": f"response.{status}", "response": response}))
+    parser.feed(sse({"type": "error", "message": "late relay failure"}))
+    assert parser.finish().finish_reason == reason
+
+
 def test_gemini_interactions_request_response_and_stream():
     """Gemini Interactions parses stateless multi-turn requests (system_instruction,
     thought/model_output/function_call/function_result steps, multimodal parts, tools),
