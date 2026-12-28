@@ -10,7 +10,7 @@ relay forwards every request to the configured upstream and swaps the box's bear
 tokens for the upstream's. The upstream can change while the harness runs: the host
 replaces a lost tunnel with a new URL. On SIGHUP the relay re-reads its config, aborts
 every in-flight upstream request and retries each one against the new upstream, as
-long as its client has seen nothing but the status, headers and SSE comments: a model
+long as its client has seen nothing beyond status, headers, and keepalives: a model
 call still waiting for its first event.
 
 While the upstream cannot be reached (a connect fails, a request breaks before its
@@ -44,6 +44,7 @@ so the host can tell a failure of the relay from one of the harness.
 import argparse
 import contextlib
 import http.client
+import io
 import json
 import os
 import signal
@@ -69,9 +70,9 @@ EDGE_STATUSES = frozenset({404, 502, 503, 504})
 """Statuses a tunnel edge answers with its own page when it cannot reach the upstream
 ("404 Tunnel Not Found", a bad gateway)."""
 SERVER_HEADER = "x-vf-interception"
-IDEMPOTENCY_KEY_HEADER = "Idempotency-Key"
 """Header on every response of the interception server, its own 404 for an unknown path
 included. A response with an edge status and without it never reached the server."""
+IDEMPOTENCY_KEY_HEADER = "Idempotency-Key"
 BACKOFF_SECONDS = 0.5
 BACKOFF_CAP_SECONDS = 10.0
 CONNECT_TIMEOUT_SECONDS = 10.0
@@ -153,7 +154,7 @@ class Config:
         )
 
     def swap(self, name: str, value: str) -> str:
-        if name == "x-api-key":
+        if name in ("x-api-key", "x-goog-api-key"):
             return self.tokens.get(value, value)
         scheme, _, token = value.partition(" ")
         token = token.strip()
@@ -344,14 +345,18 @@ class Scanner:
         if not self.sse:
             self.sent_data = True
             return
-        for byte in chunk:
-            if byte != ord("\n"):
-                self.line.append(byte)
-                continue
-            self.end_line(bytes(self.line).rstrip(b"\r"))
-            self.line.clear()
+        start = 0
+        while (end := chunk.find(b"\n", start)) != -1:
+            line = chunk[start:end]
+            if self.line:
+                self.line.extend(line)
+                line = bytes(self.line)
+                self.line.clear()
+            self.end_line(line.rstrip(b"\r"))
             if self.sent_data:
                 return
+            start = end + 1
+        self.line.extend(chunk[start:])
 
     def end_line(self, line: bytes) -> None:
         if not line:
@@ -382,6 +387,7 @@ class Scanner:
 
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
+    disable_nagle_algorithm = True
     server: "Server"
 
     def __getattr__(self, name: str):
@@ -438,7 +444,6 @@ class Handler(BaseHTTPRequestHandler):
         self.gave_up = False
         """Whether the relay gave up on this request (`fail`, `abandon`): it then never
         counts as one that went through."""
-        self.write_lock = threading.Lock()
         relay = self.server.relay
         try:
             while True:
@@ -505,14 +510,14 @@ class Handler(BaseHTTPRequestHandler):
 
     def read_body(self) -> bytes:
         if "chunked" in self.headers.get("Transfer-Encoding", "").lower():
-            chunks = []
+            body = io.BytesIO()
             while True:
                 size = int(self.rfile.readline(65537).split(b";")[0], 16)
                 if size == 0:
                     while self.rfile.readline(65537) not in (b"\r\n", b"\n", b""):
                         pass
-                    return b"".join(chunks)
-                chunks.append(self.rfile.read(size))
+                    return body.getvalue()
+                body.write(self.rfile.read(size))
                 self.rfile.readline(65537)
         length = int(self.headers.get("Content-Length") or 0)
         return self.rfile.read(length) if length else b""
@@ -521,7 +526,7 @@ class Handler(BaseHTTPRequestHandler):
         headers: dict[str, str] = {}
         for name, value in self.forwarded:
             lower = name.lower()
-            if lower in ("authorization", "x-api-key"):
+            if lower in ("authorization", "x-api-key", "x-goog-api-key"):
                 value = config.swap(lower, value)
             elif lower == RETRY_COUNT_HEADER and self.sent:
                 continue
@@ -626,7 +631,7 @@ class Handler(BaseHTTPRequestHandler):
             thread.join()
 
     def stream(self, upstream: Upstream, response: http.client.HTTPResponse) -> bool:
-        """Forward one upstream response; False when a reload aborted it."""
+        """Forward one upstream response; False when retryable before any payload bytes were forwarded."""
         if self.sent_status is None:
             self.start(response)
         elif response.status != self.sent_status:
@@ -710,24 +715,22 @@ class Handler(BaseHTTPRequestHandler):
     def send(self, data: bytes) -> None:
         if not data:
             return
-        with self.write_lock:
-            self.scanner.feed(data)
-            if self.chunked:
-                data = b"%x\r\n%s\r\n" % (len(data), data)
-            try:
-                self.wfile.write(data)
-                self.wfile.flush()
-            except OSError as error:
-                raise ClientGone from error
+        self.scanner.feed(data)
+        if self.chunked:
+            data = b"%x\r\n%s\r\n" % (len(data), data)
+        try:
+            self.wfile.write(data)
+            self.wfile.flush()
+        except OSError as error:
+            raise ClientGone from error
 
     def finish_body(self) -> None:
         if self.chunked:
-            with self.write_lock:
-                try:
-                    self.wfile.write(b"0\r\n\r\n")
-                    self.wfile.flush()
-                except OSError as error:
-                    raise ClientGone from error
+            try:
+                self.wfile.write(b"0\r\n\r\n")
+                self.wfile.flush()
+            except OSError as error:
+                raise ClientGone from error
 
     def fail(self, message: str) -> None:
         self.gave_up = True

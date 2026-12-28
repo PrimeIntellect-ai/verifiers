@@ -6,7 +6,7 @@ from typing import Literal
 from verifiers.v1.acp import ACPConfig, ACPHarness
 from verifiers.v1.clients import ModelContext
 from verifiers.v1.configs.harness import HarnessConfig, PinnedVersion
-from verifiers.v1.harnesses.utils.install import ensure_installed, remove_dir
+from verifiers.v1.harnesses.utils.install import DOWNLOAD, ensure_installed, remove_dir
 from verifiers.v1.runtimes import Runtime
 from verifiers.v1.task import TaskData
 from verifiers.v1.trace import Trace
@@ -17,14 +17,16 @@ logger = get_logger(__name__)
 # OpenClaw and its bundled Node runtime exceed the small /tmp tmpfs in some VMs.
 OPENCLAW_DIR = "/var/tmp/vf-openclaw-{version}"
 OPENCLAW_BIN = f"{OPENCLAW_DIR}/bin/openclaw"
-SETUP = r"""
+SETUP = (
+    DOWNLOAD
+    + r"""
 set -e
 if [ ! -x "$VF_OPENCLAW_BIN" ]; then
-    command -v curl >/dev/null || (apt-get update -qq && apt-get install -y -qq curl ca-certificates >/dev/null)
-    curl -fsSL --proto '=https' --tlsv1.2 https://openclaw.ai/install-cli.sh \
-        | bash -s -- --prefix "$AGENT_OPENCLAW_DIR" --version "$AGENT_OPENCLAW_VERSION" --no-onboard
+    download_release "$AGENT_OPENCLAW_DIR" install.sh --retry-max-time 60 \
+        --proto '=https' --tlsv1.2 https://openclaw.ai/install-cli.sh
+    bash -s -- --prefix "$AGENT_OPENCLAW_DIR" --version "$AGENT_OPENCLAW_VERSION" --no-onboard < "$download"
 fi
-set -- $(find "$AGENT_OPENCLAW_DIR/tools" -type f -path '*/openclaw/dist/session-accessor.sqlite-transcript-store-*.mjs')
+set -- $(find "$AGENT_OPENCLAW_DIR/tools" -type f -path '*/openclaw/dist/transcript-sanitize-*.mjs')
 [ "$#" -eq 1 ] || { echo "could not locate OpenClaw's transcript sanitizer for replay patch" >&2; exit 1; }
 "$AGENT_OPENCLAW_DIR/tools/node/bin/node" - "$1" <<'NODE'
 const fs = require("node:fs");
@@ -35,14 +37,14 @@ if (stat.size > 1_000_000) {
 }
 const source = fs.readFileSync(file, "utf8");
 // The published bundle can rename the local that holds the validated reasoning item.
-const item = source.match(/(\w+)\.summary !== void 0 && !Array\.isArray\(\1\.summary\)/)?.[1];
+const item = source.match(/(\w+)\.summary!==void 0&&!Array\.isArray\(\1\.summary\)/)?.[1];
 if (!item) throw new Error("could not locate OpenClaw's reasoning summary validation");
 const patches = [
     [
-        "const OPAQUE_REPLAY_TOKEN_RE = /^[A-Za-z0-9+/_-]+={0,2}$/;",
-        "const OPAQUE_REPLAY_TOKEN_RE = /^[A-Za-z0-9+/_-]+={0,2}(?:[.][A-Za-z0-9+/_-]+={0,2})*$/;",
+        "const OPAQUE_REPLAY_TOKEN_RE=/^[A-Za-z0-9+/_-]+={0,2}$/;",
+        "const OPAQUE_REPLAY_TOKEN_RE=/^[A-Za-z0-9+/_-]+={0,2}(?:[.][A-Za-z0-9+/_-]+={0,2})*$/;",
     ],
-    ['type: "reasoning",\n\t\tsummary: [],', `type: "reasoning",\n\t\tsummary: ${item}.summary ?? [],`],
+    ["type:`reasoning`,summary:[],", "type:`reasoning`,summary:" + item + ".summary??[],"],
 ];
 let patched = source;
 for (const [before, after] of patches) {
@@ -63,6 +65,7 @@ if (patched !== source) {
 }
 NODE
 """
+)
 
 # OpenClaw rejects a model it cannot resolve as the primary model, which makes setting
 # it in a scratch config a check for whether its catalog knows the model.
@@ -128,10 +131,9 @@ wait "$acp_pid"
 
 
 class OpenClawHarnessConfig(HarnessConfig):
-    version: PinnedVersion = "2026.11.5"
+    version: PinnedVersion = "2026.12.17"
     """OpenClaw release to install, pinned for reproducibility."""
     dialect: Literal["auto"] = "auto"
-    """OpenClaw takes the transport from its model catalog."""
     use_bundled_skill: bool = True
     """Enable OpenClaw's bundled skill catalog in addition to uploaded harness skills."""
 
@@ -140,10 +142,6 @@ class OpenClawHarness(ACPHarness[OpenClawHarnessConfig]):
     APPENDS_SYSTEM_PROMPT = True
     SUPPORTS_MCP = True
     SUPPORTS_SKILLS = True
-
-    def __init__(self, config: OpenClawHarnessConfig) -> None:
-        super().__init__(config)
-        self._cataloged: dict[str, bool] = {}
 
     async def setup(self, runtime: Runtime) -> None:
         directory = OPENCLAW_DIR.format(version=self.config.version)
@@ -168,7 +166,10 @@ class OpenClawHarness(ACPHarness[OpenClawHarnessConfig]):
 
     async def _in_catalog(self, runtime: Runtime, model: str, state_dir: str) -> bool:
         """Whether OpenClaw's model catalog knows `model`, checked once per model."""
-        if model not in self._cataloged:
+        cataloged = getattr(self, "_cataloged", None)
+        if cataloged is None:
+            cataloged = self._cataloged = {}
+        if model not in cataloged:
             check_dir = f"{state_dir}/catalog-check"
             result = await runtime.run(
                 ["sh", "-c", CATALOG_CHECK],
@@ -180,8 +181,8 @@ class OpenClawHarness(ACPHarness[OpenClawHarnessConfig]):
                     "VF_OPENCLAW_MODEL": json.dumps(model),
                 },
             )
-            self._cataloged[model] = result.exit_code == 0
-        return self._cataloged[model]
+            cataloged[model] = result.exit_code == 0
+        return cataloged[model]
 
     async def prepare_acp(
         self,
@@ -208,6 +209,7 @@ class OpenClawHarness(ACPHarness[OpenClawHarnessConfig]):
             # OpenClaw's chat completions default for them rewrites replayed turns.
             provider_config["api"] = "openai-responses"
             provider_config["models"] = [{"id": model_id, "name": model_id}]
+        mcp_headers = self.config.resolve_mcp_headers(mcp_urls)
         config = {
             "gateway": {
                 "mode": "local",
@@ -240,6 +242,7 @@ class OpenClawHarness(ACPHarness[OpenClawHarnessConfig]):
                 "servers": {
                     name: {
                         "url": url,
+                        "headers": mcp_headers.get(name, {}),
                         "transport": "streamable-http",
                         "connectionTimeoutMs": 60_000,
                         "requestTimeoutMs": int(self.config.tool_timeout * 1000),

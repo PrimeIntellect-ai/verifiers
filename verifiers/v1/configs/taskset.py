@@ -23,7 +23,7 @@ class SharedTasksetConfig(BaseConfig):
 class TasksetConfig(SharedTasksetConfig):
     id: ID = ""
     """Installed taskset package, set with `--env.taskset.id` (or the
-    positional `eval <taskset-id>`)."""
+    positional `vf-run <taskset-id>`)."""
 
     @property
     def name(self) -> str:

@@ -1,8 +1,10 @@
 """Which of a taskset's tasks a run uses: `Taskset.select(SelectConfig)`, under
 `--select.*` on the run, debug and validate CLIs (`SelectCLIConfig`)."""
 
+import math
 import re
 import sys
+from collections.abc import Iterator
 from pathlib import Path
 
 from pydantic import AliasChoices, Field, field_validator, model_validator
@@ -47,8 +49,10 @@ class TaskMatchConfig(BaseConfig):
             value = [value]
         items: list[int | str] = []
         for item in value:
-            parts = item.split(",") if isinstance(item, str) else [item]
-            items.extend(_parse_idx_item(part) for part in parts)
+            if isinstance(item, str) and "," in item:
+                items.extend(_parse_idx_item(part) for part in item.split(","))
+            else:
+                items.append(_parse_idx_item(item))
         return items
 
     @model_validator(mode="after")
@@ -56,11 +60,11 @@ class TaskMatchConfig(BaseConfig):
         for field, path in self.files:
             if path is None:
                 continue
-            lines = [line.strip() for line in path.read_text().splitlines()]
-            entries = [line for line in lines if line]
+            entries = filter(None, map(str.strip, path.read_text().splitlines()))
             if field == "idx":
-                entries = [_parse_idx_item(entry) for entry in entries]
-            getattr(self, field).extend(entries)
+                self.idx.extend(_parse_idx_item(entry) for entry in entries)
+            else:
+                getattr(self, field).extend(entries)
         self.files = TaskMatchFilesConfig()
         return self
 
@@ -70,31 +74,82 @@ class TaskMatchConfig(BaseConfig):
 
     def idx_ranges(self) -> list[range]:
         """`idx` as ranges; an open-ended slice stops at `sys.maxsize`."""
-        ranges: list[range] = []
+        return [
+            range(item, item + 1) if isinstance(item, int) else _slice_range(item)
+            for item in self.idx
+        ]
+
+    def idx_slices(self) -> Iterator[tuple[str, range]]:
+        """Yield just the slices, leaving individual positions as integers."""
         for item in self.idx:
-            if isinstance(item, int):
-                ranges.append(range(item, item + 1))
+            if isinstance(item, str):
+                yield item, _slice_range(item)
+
+    def filter_tail(self, previous: bytes, *, keep: bool) -> bytes:
+        """Possible positions in one repeating period, beyond all finite endpoints.
+
+        Ignore identities and finite starts. An empty mask proves an unbounded
+        stream would eventually have no matches, even after several filters.
+        """
+        classes = {
+            (span.step, span.start % span.step)
+            for item, span in self.idx_slices()
+            if not item.split(":")[1]
+        }
+        # Include copies eligible positions. Exclude clears the matching ones.
+        permitted = previous.translate(b"\x00" + b"\x01" * 255)
+        if not classes:
+            return bytes(len(previous)) if keep else permitted
+        selected = bytearray(len(previous)) if keep else bytearray(permitted)
+        for step, offset in sorted(classes):
+            combined = math.lcm(len(selected), step)
+            if combined > 65536:
+                # Never allocate a mask proportional to arbitrary user strides.
+                # Overestimate possible matches rather than reject a valid view.
+                if keep:
+                    return previous
                 continue
-            start, stop, step = (item.split(":") + [""])[:3]
-            ranges.append(
-                range(int(start or 0), int(stop or sys.maxsize), int(step or 1))
+            if combined != len(selected):
+                copies = combined // len(selected)
+                selected *= copies
+                if keep:
+                    permitted *= copies
+            selected[offset::step] = (
+                permitted[offset::step] if keep else bytes(combined // step)
             )
-        return ranges
+        del permitted  # Release the expanded input before copying the output.
+        return bytes(selected)
 
     @property
     def idx_tail(self) -> bool:
-        """Whether an `idx` slice names every position from some start on."""
-        return any(r.stop == sys.maxsize and r.step == 1 for r in self.idx_ranges())
+        """Whether open slices provably name every position from some start on."""
+        return 1 not in self.filter_tail(b"\x01", keep=False)
+
+    def idx_bound(self, *, tight: bool) -> int | None:
+        """Exclusive endpoint for a closed, position-only match."""
+        if not self.idx or self.ids or self.keys or self.names:
+            return None
+        stop = 0
+        for item in self.idx:
+            if isinstance(item, int):
+                end = item + 1
+            else:
+                if not item.split(":")[1]:
+                    return None
+                span = _slice_range(item)
+                end = span[-1] + 1 if tight else span.stop
+            stop = max(stop, end)
+        return stop
 
     @property
     def idx_stop(self) -> int | None:
-        """One past the last position this can match, when it names only closed `idx`
-        ranges; None when a match could lie anywhere in the stream."""
-        ranges = self.idx_ranges()
-        if not ranges or self.ids or self.keys or self.names:
-            return None
-        stop = max(r.stop for r in ranges)
-        return None if stop == sys.maxsize else stop
+        """Largest configured exclusive endpoint for a closed, position-only match."""
+        return self.idx_bound(tight=False)
+
+
+def _slice_range(item: str) -> range:
+    start, stop, step = (item.split(":") + [""])[:3]
+    return range(int(start or 0), int(stop or sys.maxsize), int(step or 1))
 
 
 def _parse_idx_item(item: int | str) -> int | str:

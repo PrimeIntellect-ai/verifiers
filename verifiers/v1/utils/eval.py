@@ -28,9 +28,16 @@ def plan_rollouts(
             key = Task(episode.task.data).hash
         saved[key].append(episode)
 
+    if not saved:
+        return [(task, [], num_rollouts) for task in tasks]
+
     plan = []
     for task in tasks:
-        episodes = saved[task.hash]
-        kept = [episodes.popleft() for _ in range(min(num_rollouts, len(episodes)))]
+        episodes = saved.get(task.hash)
+        kept = (
+            [episodes.popleft() for _ in range(min(num_rollouts, len(episodes)))]
+            if episodes
+            else []
+        )
         plan.append((task, kept, num_rollouts - len(kept)))
     return plan

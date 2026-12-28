@@ -22,7 +22,7 @@ from pydantic_config import BaseConfig
 
 from verifiers.v1.configs.runtime import NetworkPolicyConfig
 from verifiers.v1.errors import SandboxError
-from verifiers.v1.utils.aio import run_shielded
+from verifiers.v1.utils.aio import loop_lock, loop_resource, run_shielded
 from verifiers.v1.utils.format import format_time
 from verifiers.v1.utils.logging import get_logger
 
@@ -62,9 +62,9 @@ _ENSURE_UV = (
     f"|| {{ {{ {_INSTALL_CURL}; {_DOWNLOAD_UV}; }} && hash -r && uv_supports_scripts; }}"
 )
 
-# The single port a sandbox runtime forwards out for a server hosted in it, e.g. a host
-# loopback port on Docker. A server placed in such
-# a runtime binds this (on 0.0.0.0) and is reached at the URL `expose` returns.
+# The single port a local sandbox runtime forwards to host loopback for a server
+# hosted in it, e.g. Docker's published port. A server placed in such a runtime
+# binds this (on 0.0.0.0) and is reached at the URL `local_service_url` returns.
 SERVICE_PORT = 8000
 
 
@@ -117,11 +117,8 @@ def parse_gpu(gpu: str | None) -> tuple[str | None, int]:
 
 
 # `stop()` frees a runtime's external resource on the normal path (the rollout's `finally`),
-# shielded so a Ctrl-C / SIGTERM task cancellation can't cut it short. A second Ctrl-C
-# raises KeyboardInterrupt out of the event loop itself — no task-level shield survives
-# that — so runtimes are also tracked in `_LIVE` and freed by a *synchronous* `atexit`
-# hook (`cleanup`), sync because the loop is gone at interpreter shutdown. SIGKILL runs
-# none of this.
+# shielded against cancellation. If the loop exits before teardown finishes, a
+# synchronous atexit hook cleans up any runtimes still tracked in `_LIVE`.
 _LIVE: weakref.WeakSet[RuntimeBackend] = weakref.WeakSet()
 _atexit_armed = False
 
@@ -184,30 +181,41 @@ class RuntimeCache:
     prepared uv scripts and the tool-server sources installed into it."""
 
     uv_interpreters: dict[str, str] = field(default_factory=dict)
-    uv_locks: dict[str, asyncio.Lock] = field(default_factory=dict)
+    uv_locks: dict[asyncio.AbstractEventLoop, dict[str, asyncio.Lock]] = field(
+        default_factory=dict
+    )
     uv_ready: set[str] = field(default_factory=set)
     """Users (`""` for the runtime's own) whose uv bootstrap succeeded."""
-    uv_bootstrap_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    uv_bootstrap_locks: dict[asyncio.AbstractEventLoop, asyncio.Lock] = field(
+        default_factory=dict
+    )
     """Held by a script preparation that may bootstrap uv: two bootstraps at once race
     (concurrent `pip install --user`, downloads to one path, apt's lock)."""
     curl_ready: bool = False
+    mcp_workdir: str | None = None
     mcp_sources: set[str] = field(default_factory=set)
+    mcp_shared: bool = False
     mcp_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+
+    def uv_lock(self, path: str) -> asyncio.Lock:
+        return loop_lock(self.uv_locks, path)
+
+    def uv_bootstrap_lock(self) -> asyncio.Lock:
+        return loop_resource(self.uv_bootstrap_locks, asyncio.Lock)
 
 
 class RuntimeBackend(ABC):
     """Provider implementation for one container, VM, or local execution environment.
 
     A backend implements `start`, `exec`, `write`, and `cleanup` or `teardown`, and
-    may override `run`, `read`, `expose`, `prepare_execution`, and `host_url`. Its
+    may override `run`, `read`, `local_service_url`, `prepare_execution`, and `host_url`. Its
     `SUPPORTS_*` flags declare optional features. Tasks and harnesses use it through
     `Runtime` views (`bind`), which add user and environment bindings.
     """
 
     is_local: bool = False
     """Whether this runtime exchanges host-local URLs without a public tunnel, as
-    subprocess and docker do. Remote runtimes use a host `Tunnel` inward plus `expose`
-    outward."""
+    subprocess and docker do. Remote runtimes use a host `Tunnel` inward."""
 
     SUPPORTS_TASK_IMAGES: ClassVar[bool] = False
     """Whether the runtime boots a task image in its own filesystem. Tasks with an image,
@@ -225,10 +233,6 @@ class RuntimeBackend(ABC):
     SUPPORTS_DISK_LIMIT: ClassVar[bool] = False
     """Whether a positive `config.disk` enforces a runtime-wide storage ceiling."""
 
-    SUPPORTS_PORT_EXPOSURE: ClassVar[bool] = False
-    """Whether `expose` can publish a port inside this runtime to the outside, so a
-    server here is reachable from another runtime."""
-
     SUPPORTS_COMPOSE: ClassVar[bool] = False
     """Whether the runtime can run a task's Docker Compose services."""
 
@@ -238,9 +242,7 @@ class RuntimeBackend(ABC):
 
     SUPPORTS_MEMORY_SNAPSHOTS: ClassVar[bool] = False
     """Whether `snapshot` captures the box's memory with its files, so a new box
-    continues the processes of the old one (`restore_config`, `attach`). Rollout
-    checkpointing (`AgentConfig.checkpoint`) takes one at model turns, so a retry
-    continues from there instead of starting over."""
+    continues the processes of the old one (`restore_config`, `attach`)."""
 
     info: BaseRuntimeInfo
 
@@ -495,19 +497,13 @@ class RuntimeBackend(ABC):
 
     @property
     def published_port(self) -> int | None:
-        """A fixed port this runtime exposes to the outside at startup, declared up front to the
-        provider (some forward only ports named at creation). When set, a server placed
-        here binds it instead of a host-chosen free port, and `expose` returns its public URL.
-        `None` for runtimes whose services already sit on host loopback (subprocess),
-        which pick a free port."""
+        """A fixed service port published to host loopback at startup, if any."""
         return None
 
-    async def expose(self, port: int) -> str:
-        """Publish a port running *inside this runtime* to a URL reachable from the host/outside.
-        A runtime on the host network is reached at host loopback as is; a sandbox overrides
-        this with its port exposure (e.g. a container engine's published port), torn
-        down with the sandbox in `stop()`. The reverse of a
-        host `Tunnel` (interception.tunnel, which reaches a host port from inside a runtime)."""
+    def local_service_url(self, port: int) -> str:
+        """Host-loopback URL for a service in a local runtime."""
+        if not self.is_local:
+            raise ValueError(f"{self.type} runtime has no host-local service URL")
         return f"http://127.0.0.1:{port}"
 
 

@@ -59,6 +59,14 @@ class BashHarness(Harness[BashHarnessConfig]):
     async def setup(self, runtime: Runtime) -> None:
         await runtime.prepare_uv_script(CHAT_PROGRAM_SOURCE, self.config.resolved_env)
 
+    def _launch_system_prompt(self, system: str | None) -> str:
+        fragments = [BASH_SYSTEM_PROMPT]
+        if self.config.edit:
+            fragments.append(EDIT_SYSTEM_PROMPT)
+        if self.config.search:
+            fragments.append(SEARCH_PROMPT)
+        return "\n\n".join(p for p in (" ".join(fragments), system) if p)
+
     async def launch(
         self,
         ctx: ModelContext,
@@ -71,25 +79,7 @@ class BashHarness(Harness[BashHarnessConfig]):
         tool_interception_url: str | None = None,
     ) -> ProgramResult:
         system_prompt, prompt = self.resolve_prompt(data)
-        fragments = [BASH_SYSTEM_PROMPT]
-        if self.config.edit:
-            fragments.append(EDIT_SYSTEM_PROMPT)
-        if self.config.search:
-            fragments.append(SEARCH_PROMPT)
-        harness_prompt = " ".join(fragments)
-        system_prompt = "\n\n".join(p for p in (harness_prompt, system_prompt) if p)
-        # Default resume replays the transcript. If there was no task system
-        # prompt, that transcript already contains this harness prompt.
-        if (
-            data.system_prompt is None
-            and prompt is not None
-            and not isinstance(prompt, str)
-            and any(
-                message.role == "system" and message.content == harness_prompt
-                for message in prompt
-            )
-        ):
-            system_prompt = None
+        system_prompt = self._launch_system_prompt(system_prompt)
         env = {**self.config.resolved_env}
         args = ["--bash"]
         if tool_interception_url:

@@ -24,7 +24,8 @@ from verifiers.v1.clients import ModelContext
 from verifiers.v1.configs.cli.run import RunnerConfig
 from verifiers.v1.episode import Episode
 from verifiers.v1.trace import EvalRunInfo
-from verifiers.v1.utils.interrupt import install_interrupt
+from verifiers.v1.utils.concurrency import gather_owned
+from verifiers.v1.utils.interrupt import preparing_taskset, run_interruptible
 from verifiers.v1.utils.loaders import load_environment
 from verifiers.v1.utils.logging import get_logger, setup_logging
 from verifiers.v1.utils.trace_store import TRACES_FILE, append_episode
@@ -61,8 +62,9 @@ async def run_episodes(
     """Run `num_rollouts` episodes per selected task and append each to `traces.jsonl`
     as it completes. With `collect=False`, stream-aggregate `(ok, episodes, mean_reward)`
     and drop each finished episode immediately instead of keeping them all in memory."""
-    env = load_environment(config.env)
-    taskset = env.taskset.select(config.select)
+    with preparing_taskset():
+        env = load_environment(config.env)
+        taskset = env.taskset.select(config.select)
     if not taskset.bounded:
         raise ValueError(
             f"{type(taskset).__name__} is infinite - bound the run with -n"
@@ -97,20 +99,23 @@ async def run_episodes(
         slot.traces.clear()
         return None
 
+    def slots():
+        for task in taskset:
+            yield from env.slots(task, config.num_rollouts)
+
+    def rollouts():
+        pending = slots()
+        while True:
+            # Keep the synchronous interrupt scope out of create_task and the
+            # handoff to gather_owned. A generator keeps its context across yield.
+            with preparing_taskset():
+                slot = next(pending, None)
+            if slot is None:
+                return
+            yield run_one(slot)
+
     async with env.serving():
-        rollouts: list[asyncio.Future[Episode | None]] = []
-        try:
-            # Scheduled inside the try: a lazy taskset can raise after earlier tasks started.
-            for task in taskset:
-                for slot in env.slots(task, config.num_rollouts):
-                    rollouts.append(asyncio.ensure_future(run_one(slot)))
-            results = await asyncio.gather(*rollouts)
-        except BaseException:
-            # Unwind every sibling before `serving()` tears down the resources they use.
-            for rollout in rollouts:
-                rollout.cancel()
-            await asyncio.gather(*rollouts, return_exceptions=True)
-            raise
+        results = await gather_owned(rollouts())
     if collect:
         return [episode for episode in results if episode is not None]
     return ok, episodes, reward_sum / traces if traces else 0.0
@@ -147,10 +152,8 @@ def main(argv: list[str] | None = None) -> None:
 
     # The run identity: every process this run spawns inherits it.
     os.environ.setdefault("VF_RUN_ID", config.run.id)
-    # A first Ctrl-C raises KeyboardInterrupt so each rollout's teardown still runs.
-    install_interrupt()
     try:
-        ok, total, reward = asyncio.run(run_episodes(config, collect=False))
+        ok, total, reward = run_interruptible(run_episodes(config, collect=False))
     except KeyboardInterrupt:
         raise SystemExit(130)
     print(f"{ok}/{total} episodes ok, mean reward {reward:.3f}: {out}")

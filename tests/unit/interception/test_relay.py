@@ -258,11 +258,12 @@ def test_forwards_with_swapped_tokens(upstreams, make_relay):
     relay = make_relay(f"{upstream.url}/base/", {"box": "real", "key": "real-key"})
     connection = relay.connect()
     for headers, expected in (
-        ({"Authorization": "Bearer box"}, ("Bearer real", None)),
-        ({"x-api-key": "key"}, (None, "real-key")),
+        ({"Authorization": "Bearer box"}, ("Bearer real", None, None)),
+        ({"x-api-key": "key"}, (None, "real-key", None)),
+        ({"x-goog-api-key": "key"}, (None, None, "real-key")),
         (
             {"Authorization": "Bearer other", "x-api-key": "other"},
-            ("Bearer other", "other"),
+            ("Bearer other", "other", None),
         ),
     ):
         connection.request("POST", "/v1/messages?beta=true", b'{"a": 1}', headers)
@@ -275,7 +276,11 @@ def test_forwards_with_swapped_tokens(upstreams, make_relay):
         assert seen["path"] == "/base/v1/messages?beta=true"
         assert seen["body"] == b'{"a": 1}'
         assert seen["headers"]["host"] == upstream.url.removeprefix("http://")
-        auth = (seen["headers"].get("authorization"), seen["headers"].get("x-api-key"))
+        auth = (
+            seen["headers"].get("authorization"),
+            seen["headers"].get("x-api-key"),
+            seen["headers"].get("x-goog-api-key"),
+        )
         assert auth == expected
 
 

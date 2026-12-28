@@ -16,7 +16,6 @@ agent commits.
 from __future__ import annotations
 
 import uuid
-from pathlib import PurePosixPath
 from typing import TYPE_CHECKING
 
 from verifiers.v1.errors import SandboxError
@@ -28,45 +27,33 @@ if TYPE_CHECKING:
 PATCH_CAP_BYTES = 2_000_000
 """Truncate captured patches beyond this size; `info["patch_truncated"]` marks it."""
 
-# Temp paths are suffixed per invocation with a host-generated nonce: fixed names
-# would let concurrent rollouts on a shared-filesystem runtime (subprocess) read
-# each other's patches between the write and the read, and would let an agent
-# pre-create the predictable path as a FIFO so the shell's redirect blocks the
-# rollout forever.
-_FULL = "/tmp/vf_agent_patch_full"
-_CAPPED = "/tmp/vf_agent_patch"
+# Keep the first byte past the cap to detect truncation. Drain the rest so Git
+# can finish and report errors even for patches larger than the pipe buffer.
+_DIFF = r"""
+patch=$1
+limit=$2
+shift 2
+rm -f "$patch"
+git add -A
+add_rc=$?
+# With no pathspec this would unstage everything. Exclusions are best effort.
+if [ "$#" -gt 0 ]; then git reset -q -- "$@"; fi
 
-# `git reset -q` must run even when staging or diffing fails, or the error path
-# leaves the tree staged and can break scoring's later checkouts. Every step
-# reports: a failure in add, diff, reset, or head fails the capture. A failed
-# add (e.g. a stale index.lock from a killed agent git command) leaves a stale
-# index, so letting the diff's clean exit stand would record a silently
-# incomplete patch; a failed reset (e.g. ENOSPC rewriting .git/index) leaves the
-# tree staged, so reporting success would hide a state later scoring may trip
-# on; a failed head leaves an empty {capped} (the redirect truncates it before
-# head runs), which would read back as a silently empty patch.
-#
-# The unstage step is deliberately outside that accounting: if it fails the patch is
-# merely as wide as it used to be, which is a worse patch, not a broken rollout. The
-# `$#` test is load-bearing — `git reset -q --` with no pathspec unstages everything.
-_DIFF = (
-    "rm -f {full} {capped}; "
-    "git add -A; "
-    "add_rc=$?; "
-    '[ "$#" -gt 0 ] && git reset -q -- "$@"; '
-    'git -c core.quotepath=off diff --cached --binary "$VF_DIFF_BASE" > {full}; '
-    "diff_rc=$?; "
-    "git reset -q; "
-    "reset_rc=$?; "
-    "head -c {cap} {full} > {capped}; "
-    "head_rc=$?; "
-    "rm -f {full}; "
-    "rc=$head_rc; "
-    '[ "$diff_rc" -ne 0 ] && rc=$diff_rc; '
-    '[ "$reset_rc" -ne 0 ] && rc=$reset_rc; '
-    '[ "$add_rc" -ne 0 ] && rc=$add_rc; '
-    'exit "$rc"'
+# POSIX sh reports only the last pipeline status. Return Git's status on fd 3.
+diff_rc=$(
+    exec 3>&1
+    { git -c core.quotepath=off diff --cached --binary "$VF_DIFF_BASE"; echo "$?" >&3; } |
+    { head -c "$limit" > "$patch"; rc=$?; cat >/dev/null; exit "$rc"; }
 )
+head_rc=$?
+# Always unstage, including when add or diff failed, before another checkout.
+git reset -q
+reset_rc=$?
+[ "$add_rc" -eq 0 ] || exit "$add_rc"
+[ "$reset_rc" -eq 0 ] || exit "$reset_rc"
+[ "$diff_rc" = 0 ] || exit "${diff_rc:-1}"
+exit "$head_rc"
+"""
 
 
 async def resolve_head(runtime: Runtime, env: dict | None = None) -> str:
@@ -90,10 +77,6 @@ async def snapshot_untracked(runtime: Runtime, env: dict | None = None) -> list[
     memory beside `resolve_head`'s SHA. Whatever it lists came with the image, so the
     agent cannot be credited with it, and a patch that carries it fails `git apply` in
     a fresh container of that same image — which is what an isolated grading box is.
-
-    Sandbox snapshotting will make this free: once runtimes can snapshot and diff a
-    filesystem, the pre-agent untracked set falls out of the diff with no setup-side
-    bookkeeping in any taskset. Drop this then.
     """
     result = await runtime.run(
         ["sh", "-c", "git ls-files --others --exclude-standard -z"], env or {}
@@ -139,12 +122,19 @@ async def capture_patch(
     path is collected strictly, which would turn an agent-broken repo into a rollout
     error instead of the low score it should earn.
     """
-    nonce = uuid.uuid4().hex
-    full, capped = f"{_FULL}_{nonce}", f"{_CAPPED}_{nonce}"
-    cmd = _DIFF.format(full=full, capped=capped, cap=PATCH_CAP_BYTES + 1)
+    # Concurrent rollouts can share /tmp. Give each one an unpredictable path.
+    capped = f"/tmp/vf_agent_patch_{uuid.uuid4().hex}"
     try:
         result = await runtime.run(
-            ["sh", "-c", cmd, "capture-patch", *(ignore or [])],
+            [
+                "sh",
+                "-c",
+                _DIFF,
+                "capture-patch",
+                capped,
+                str(PATCH_CAP_BYTES + 1),
+                *(ignore or []),
+            ],
             {**(env or {}), "VF_DIFF_BASE": base_commit or "HEAD"},
         )
         if result.exit_code != 0:
@@ -165,7 +155,7 @@ async def capture_patch(
         # Unique names don't overwrite each other, so leftovers would accumulate
         # on shared-filesystem runtimes; removal is best-effort by design.
         try:
-            await runtime.run(["rm", "-f", full, capped], env or {})
+            await runtime.run(["rm", "-f", capped], env or {})
         except Exception:  # noqa: BLE001, S110 - cleanup must never fail the rollout
             pass
     if len(raw) > PATCH_CAP_BYTES:
@@ -173,6 +163,4 @@ async def capture_patch(
         trace.info["patch_truncated"] = True
     trace.info["patch"] = raw.decode("utf-8", errors="replace")
     if write_path is not None:
-        parent = str(PurePosixPath(write_path).parent)
-        await runtime.run(["mkdir", "-p", parent], env or {})
         await runtime.write(write_path, raw)

@@ -62,9 +62,6 @@ def staged_task_state(trace: Trace) -> dict[str, Any]:
     return changed
 
 
-"""Accounting and diagnostics survive failed scoring attempts, unlike partial scores."""
-
-
 @contextmanager
 def scoring_transaction(trace: Trace):
     """Discard partial shared scores when a required scoring callback fails."""

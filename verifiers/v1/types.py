@@ -247,7 +247,7 @@ class Usage(BaseModel):
 
 
 class RoutedExperts(TypedDict):
-    """Base64 uint8 `[tokens, layers, top_k]` routing and its prompt offset."""
+    """Base64 `[tokens, layers, top_k]` routing and its prompt offset."""
 
     data: Any
     shape: list[int]

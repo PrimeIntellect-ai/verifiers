@@ -10,16 +10,18 @@ from collections.abc import Callable, Iterable, Iterator, Mapping
 from typing import TYPE_CHECKING, Annotated, Any, Generic, Literal, Self, get_args
 
 import numpy as np
-import orjson
 from pydantic import (
     BaseModel,
     Field,
+    PlainSerializer,
     PrivateAttr,
+    SerializationInfo,
     TypeAdapter,
     computed_field,
     field_serializer,
     model_validator,
 )
+from pydantic_core import to_json as pydantic_to_json
 from typing_extensions import TypeVar
 
 if TYPE_CHECKING:
@@ -52,21 +54,15 @@ TRACE_VERSION = 1
 """Current version of the trace schema."""
 
 
-EXCLUDE_FIELDS: dict = {
-    "nodes": {
-        "__all__": {
-            "routed_experts",
-            "sampler_support",
-        }
-    }
-}
+TRAINING_ARRAY_FIELDS = frozenset({"routed_experts", "sampler_support"})
+EXCLUDE_FIELDS: dict = {"nodes": {"__all__": set(TRAINING_ARRAY_FIELDS)}}
 """Raw tensor fields kept by `model_dump` but excluded from disk serialization."""
 
 RECORD_DUMP_EXCLUDE: dict = {
-    "nodes": {"__all__": EXCLUDE_FIELDS["nodes"]["__all__"] | set(graph.RECORD_STREAMS)}
+    "nodes": {"__all__": set(graph.RECORD_STREAMS) | TRAINING_ARRAY_FIELDS}
 }
 """What `to_record` leaves out of its pydantic dump: the wire-only tensors, and the per-token
-streams, which `add_record_streams` adds as numpy arrays. Pydantic's JSON mode cannot emit
+streams, which the record encoder adds as numpy arrays. Pydantic's JSON mode cannot emit
 numpy arrays, and building the streams as lists of Python numbers would be most of the cost
 of a record."""
 
@@ -88,20 +84,23 @@ def merge_exclude(*excludes: dict | set | None) -> dict:
     return merged
 
 
-def add_record_streams(
-    record: dict[str, Any],
-    trace: Trace,
-    float_decimals: int | None,
-    exclude_none: bool,
-) -> None:
-    """Join a trace's record (dumped with `RECORD_DUMP_EXCLUDE`) with its node streams."""
-    for node_record, node in zip(record["nodes"], trace.nodes, strict=True):
-        node_record.update(node.record_streams(float_decimals, exclude_none))
+def _json_fallback(value: Any) -> Any:
+    if isinstance(value, np.ndarray):
+        return value.tolist()
+    if isinstance(value, np.generic):
+        return value.item()
+    raise TypeError(f"Object of type {type(value).__name__} is not JSON serializable")
+
+
+def encode_record_json(value: Any) -> bytes:
+    """Compact UTF-8 JSON bytes for a trace/episode record, converting numpy arrays
+    and mapping NaN/infinity to `null`."""
+    return pydantic_to_json(value, inf_nan_mode="null", fallback=_json_fallback)
 
 
 _SPLICE = f"\x00splice-{uuid.uuid4().hex}"
 """Holds a list field's place in a record head until its encoded items replace it."""
-_SPLICE_JSON = orjson.dumps(_SPLICE)
+_SPLICE_JSON = encode_record_json(_SPLICE)
 YIELD_INTERVAL_S = 0.001
 """How long `to_json` encodes before it releases the GIL to other threads."""
 
@@ -113,21 +112,77 @@ def item_adapter(model: type[BaseModel], field: str) -> TypeAdapter:
     return TypeAdapter(get_args(model.model_fields[field].annotation)[0])
 
 
-def item_exclude(exclude: dict, field: str, index: int) -> dict | None:
-    """The part of the pydantic `exclude` spec that applies to item `index` of `field`."""
-    spec = exclude.get(field)
-    if not isinstance(spec, dict):
-        return None
-    return merge_exclude(spec.get("__all__"), spec.get(index)) or None
+def _item_mask(index: int, info: SerializationInfo) -> tuple[int, Any]:
+    return index, info.exclude
+
+
+_Item = TypeVar("_Item")
+_Position = Annotated[int, PlainSerializer(_item_mask)]
+_INDEX_MASKS = TypeAdapter(list[_Position])
+_FIELD_MASKS = TypeAdapter(dict[str, _Position])
+
+
+def record_exclude(model: BaseModel, exclude: dict) -> dict:
+    """Resolve a model-wide wildcard before splitting out its list field."""
+    if "__all__" not in exclude:
+        return exclude
+    cls = type(model)
+    fields = dict.fromkeys(
+        [*cls.model_fields, *cls.model_computed_fields, *(model.model_extra or {})], 0
+    )
+    selected = _FIELD_MASKS.dump_python(fields, exclude=exclude)
+    return {
+        key: (selected[key][1] or {}) if key in selected else True for key in fields
+    }
+
+
+def record_items(
+    items: list[_Item], exclude: dict, field: str
+) -> Iterator[tuple[_Item, dict]]:
+    """Pair each surviving item with its own exclusion mask.
+
+    Stream uniform and unambiguous positional masks directly. Let Pydantic
+    resolve wildcards and overlapping or out-of-range indices on positions only.
+    """
+    spec = exclude.get(field, {})
+    if spec is True:
+        return
+    if spec.keys() <= {"__all__"}:
+        mask = spec.get("__all__", {})
+        if mask is not True:
+            for item in items:
+                yield item, mask
+        return
+    size = len(items)
+    # Each item can be addressed from either end. Avoid choosing a precedence
+    # when the same item appears under both keys.
+    if all(
+        type(i) is int and -size <= i < size and (i >= 0 or size + i not in spec)
+        for i in spec
+    ):
+        for index, item in enumerate(items):
+            mask = spec.get(index) or spec.get(index - size)
+            if mask is not True:
+                yield item, mask or {}
+        return
+    for index, mask in _INDEX_MASKS.dump_python(list(range(size)), exclude=spec):
+        yield items[index], mask or {}
+
+
+def head_exclude(exclude: dict, field: str) -> dict:
+    """Leave an empty list to splice into, unless the field itself was removed."""
+    if exclude.get(field) is True:
+        return exclude
+    return {**exclude, field: {"__all__": True}}
 
 
 def splice_json(head: dict, field: str, items: Iterable[list[bytes]]) -> list[bytes]:
     """`head` as JSON parts, with the encoded `items` as the array at its `field`. A head
     without `field` (excluded whole) is encoded alone."""
     if field not in head:
-        return [orjson.dumps(head)]
+        return [encode_record_json(head)]
     head[field] = _SPLICE
-    before, after = orjson.dumps(head).split(_SPLICE_JSON, 1)
+    before, after = encode_record_json(head).split(_SPLICE_JSON, 1)
     parts = [before, b"["]
     for index, item in enumerate(items):
         if index:
@@ -137,41 +192,88 @@ def splice_json(head: dict, field: str, items: Iterable[list[bytes]]) -> list[by
     return parts
 
 
+def trace_record_parts(
+    trace: Trace[Any, Any, Any],
+    dump: Callable[..., dict[str, Any]],
+    exclude: dict,
+    float_decimals: int | None,
+    exclude_none: bool,
+) -> tuple[dict, Iterator[dict]]:
+    """Dump the record head and encode the selected nodes in source order."""
+    head = dump(
+        mode="json",
+        exclude=head_exclude(exclude, "nodes"),
+        exclude_none=exclude_none,
+    )
+
+    def nodes() -> Iterator[dict]:
+        adapter = item_adapter(type(trace), "nodes")
+        skipped = dict.fromkeys(RECORD_DUMP_EXCLUDE["nodes"]["__all__"], True)
+        for node, mask in record_items(trace.nodes, exclude, "nodes"):
+            record = adapter.dump_python(
+                node,
+                mode="json",
+                exclude=mask | skipped if mask else skipped,
+                exclude_none=exclude_none,
+            )
+            record.update(node.record_streams(float_decimals, exclude_none))
+            yield record
+
+    return head, nodes()
+
+
+def trace_record(
+    trace: Trace[Any, Any, Any],
+    dump: Callable[..., dict[str, Any]],
+    exclude: dict,
+    float_decimals: int | None,
+    exclude_none: bool,
+) -> dict:
+    exclude = record_exclude(trace, exclude)
+    # Dump together when all nodes survive and no indexed rule overrides
+    # the array exclusions. The streams are attached in source order below.
+    spec = exclude.get("nodes", {})
+    arrays = RECORD_DUMP_EXCLUDE["nodes"]["__all__"]
+    if spec is not True and all(
+        mask is not True and (key == "__all__" or arrays.isdisjoint(mask))
+        for key, mask in spec.items()
+    ):
+        record = dump(
+            mode="json",
+            exclude=merge_exclude(RECORD_DUMP_EXCLUDE, exclude),
+            exclude_none=exclude_none,
+        )
+        for fields, node in zip(record["nodes"], trace.nodes, strict=True):
+            fields.update(node.record_streams(float_decimals, exclude_none))
+        return record
+
+    head, nodes = trace_record_parts(trace, dump, exclude, float_decimals, exclude_none)
+    if "nodes" in head:
+        head["nodes"] = list(nodes)
+    return head
+
+
 def trace_json_parts(
-    trace: Trace,
+    trace: Trace[Any, Any, Any],
     dump: Callable[..., dict[str, Any]],
     exclude: dict,
     float_decimals: int | None,
     exclude_none: bool,
 ) -> list[bytes]:
-    """A trace's record as JSON parts, one per node: `dump` (the trace's pydantic dump
-    with `exclude`) gives the head."""
-    head = dump(
-        mode="json",
-        exclude=merge_exclude(exclude, {"nodes": {"__all__": True}}),
-        exclude_none=exclude_none,
-    )
-    adapter = item_adapter(type(trace), "nodes")
+    exclude = record_exclude(trace, exclude)
+    head, nodes = trace_record_parts(trace, dump, exclude, float_decimals, exclude_none)
 
-    def nodes() -> Iterator[list[bytes]]:
+    def encoded_nodes() -> Iterator[list[bytes]]:
         last_yield = time.perf_counter()
-        for index, node in enumerate(trace.nodes):
-            # A busy thread keeps the GIL until CPython's switch interval forces a
-            # handoff, so another thread (an event loop) waits that long each time it
-            # wakes. Releasing the GIL every millisecond lets it run at once.
+        for record in nodes:
+            # Release the GIL periodically so a waking event loop needn't wait for
+            # CPython's full switch interval on each turn.
             if time.perf_counter() - last_yield > YIELD_INTERVAL_S:
                 time.sleep(0)
                 last_yield = time.perf_counter()
-            record = adapter.dump_python(
-                node,
-                mode="json",
-                exclude=item_exclude(exclude, "nodes", index),
-                exclude_none=exclude_none,
-            )
-            record.update(node.record_streams(float_decimals, exclude_none))
-            yield [orjson.dumps(record, option=orjson.OPT_SERIALIZE_NUMPY)]
+            yield [encode_record_json(record)]
 
-    return splice_json(head, "nodes", nodes())
+    return splice_json(head, "nodes", encoded_nodes())
 
 
 class PolicySpan(BaseModel):
@@ -271,7 +373,6 @@ class Error(BaseModel):
     status_code: int | None = None
     traceback: str | None = None
     attempt: int = 0
-    """The run attempt that captured it: 0 for the first, then one per retry."""
     stage: str | None = None
     """The rollout stage that failed (`setup`, `agent`, `finalize`, `scoring`), when known."""
 
@@ -612,7 +713,6 @@ class Branch(BaseModel):
 
     @property
     def routed_experts(self) -> np.ndarray | None:
-        """uint8 `[tokens, layers, top_k]` routing; partial data returns None."""
         nodes = [n for n in self.nodes if len(n.token_ids)]
         if not nodes or any(n.routed_experts is None for n in nodes):
             return None
@@ -669,8 +769,7 @@ class Branch(BaseModel):
     @computed_field
     @property
     def num_output_tokens(self) -> int:
-        usage = self.usage
-        return usage.completion_tokens if usage is not None else 0
+        return sum(c.usage.completion_tokens for c in self.calls if c.usage is not None)
 
     @computed_field
     @property
@@ -712,14 +811,16 @@ class Trace(BaseModel, Generic[DataT, StateT, AgentConfigT]):
     response_rewrites: list[InterceptRecord] = Field(default_factory=list)
     """Response changes made by `@intercept`, in execution order."""
     checkpoints: list[Checkpoint] = Field(default_factory=list)
-    """Snapshots of the run's box, oldest first — one per model turn on a runtime that
-    supports them; a retry restores the newest."""
+    """Snapshots of the run's box, oldest first; a retry restores the newest."""
 
     rewards: dict[str, Reward | None] = Field(default_factory=dict)
     """Named, weighted rewards; `None` means scoring didn't run (e.g. because of a
     preceding error)."""
     metrics: dict[str, float | None] = Field(default_factory=dict)
     """Unweighted, named metrics; `None` as in `rewards`."""
+    passed: bool | None = None
+    """Whether the trace solved its task (`Task.passed`), stamped once the episode
+    is scored; `None` when the task gives no verdict or the episode failed first."""
     info: dict[str, Any] = Field(default_factory=dict)
     """Scratch space for task-specific metadata."""
     root_reply: str | None = None
@@ -747,12 +848,19 @@ class Trace(BaseModel, Generic[DataT, StateT, AgentConfigT]):
     keeps it. Independent of `ok`: a trace that completed cleanly can be dropped."""
     timing: Timing = Field(default_factory=Timing)
 
+    _retry_usage: dict[str, int] | None = PrivateAttr(default=None)
+    """Spent rollout retries, transferred with running checkpoints only."""
+    _earlier_errors: tuple[Error, ...] = PrivateAttr(default=())
+    """Errors of earlier fresh attempts until the owner joins them to this trace."""
     _head_index: dict = PrivateAttr(default_factory=dict)
-    """Dialect -> physical node key -> node id for the graph builder."""
+    """Dialect -> replay key -> physical node ids in commit order."""
     _replay_view: Any = PrivateAttr(default=None)
     """The harness's `replay_view`, applied to both sides when the graph builder matches
     a replayed message against a stored node, with the request's dialect."""
     _on_change: Any = PrivateAttr(default=None)
+    _task: Any = PrivateAttr(default=None)
+    """The `Task` this trace ran, which judges it (`Task.passed`): in a multi-agent
+    episode, each seat may run a task other than the episode's."""
     _pending: dict[int, list[Message]] = PrivateAttr(default_factory=dict)
     """The messages of the request in flight that no node holds yet (the harness's tool
     results and user turns): a preview for live watchers until the turn commits."""
@@ -820,35 +928,58 @@ class Trace(BaseModel, Generic[DataT, StateT, AgentConfigT]):
     def is_dropped(self) -> bool:
         return self.dropped is not None
 
+    def _calls_by_node(self) -> dict[int, ModelCall]:
+        return {c.node: c for c in self.calls if c.node is not None}
+
     @computed_field
     @property
     def num_input_tokens(self) -> int:
         """Fed-in tokens (system + user + tool), counted once across all branches —
         calls on shared branch prefixes contribute once, not once per branch."""
-        seen: set[int] = set()
+        calls = self._calls_by_node()
+        if not calls:
+            return 0
+        # Parents precede children. Carry the last reported sequence length
+        # through prompt nodes and calls without usage, including across forks.
+        lengths: list[int] = []
         total = 0
-        for branch in self.branches:
-            # A call's predecessors are fixed by the graph, so its increment is the
-            # same in every branch containing it; keep the first occurrence.
-            for call, increment in min_new_input_tokens(branch.calls):
-                if id(call) not in seen:
-                    seen.add(id(call))
-                    total += increment
+        for i, node in enumerate(self.nodes):
+            previous = lengths[node.parent] if node.parent is not None else 0
+            call = calls.get(i)
+            if call is not None and call.usage is not None:
+                total += max(0, call.usage.input_tokens - previous)
+                previous = call.usage.total_tokens
+            lengths.append(previous)
         return total
 
     @computed_field
     @property
     def num_output_tokens(self) -> int:
-        """Model-generated tokens across all turns, summed across branches."""
-        return sum(branch.num_output_tokens for branch in self.branches)
+        """Generated tokens per branch, counting shared completions once per leaf."""
+        calls = self._calls_by_node()
+        if not calls:
+            return 0
+        # Propagate leaf counts back to each shared prefix without building branches.
+        leaves = [0] * len(self.nodes)
+        total = 0
+        for i in reversed(range(len(self.nodes))):
+            count = leaves[i] or 1
+            parent = self.nodes[i].parent
+            if parent is not None:
+                leaves[parent] += count
+            call = calls.get(i)
+            if call is not None and call.usage is not None:
+                total += count * call.usage.completion_tokens
+        return total
 
     @computed_field
     @property
     def num_total_tokens(self) -> int:
-        """New input plus generated tokens, counted once per call across branches.
-        Input is a lower bound when the engine drops tokens between calls."""
-        usage = self.usage
-        return self.num_input_tokens + (usage.completion_tokens if usage else 0)
+        """New input on the graph plus all generated tokens, including completions
+        unlinked by a rewind. Input is a lower bound when the engine drops tokens."""
+        return self.num_input_tokens + sum(
+            c.usage.completion_tokens for c in self.calls if c.usage is not None
+        )
 
     @computed_field
     @property
@@ -863,7 +994,7 @@ class Trace(BaseModel, Generic[DataT, StateT, AgentConfigT]):
         A compaction attempt is a dangling physical leaf. It is trainable only when
         the harness resumed from it or declared it a terminal format violation.
         """
-        by_node = {c.node: c for c in self.calls if c.node is not None}
+        by_node = self._calls_by_node()
         accepted_compaction_attempts = {
             link.node
             for node in self.nodes
@@ -942,8 +1073,7 @@ class Trace(BaseModel, Generic[DataT, StateT, AgentConfigT]):
     @property
     def messages(self) -> Messages:
         """Messages on the final branch."""
-        branches = self.branches
-        return branches[-1].messages if branches else []
+        return graph.path(self, len(self.nodes) - 1) if self.nodes else []
 
     @property
     def last_message(self) -> Message:
@@ -999,8 +1129,10 @@ class Trace(BaseModel, Generic[DataT, StateT, AgentConfigT]):
         """The root agent's response, falling back to the last assistant message."""
         if self.root_reply is not None:
             return self.root_reply.strip()
-        msgs = self.assistant_messages
-        return (msgs[-1].content or "").strip() if msgs else ""
+        for node in reversed(self.nodes):
+            if node.sampled and isinstance(node.message, AssistantMessage):
+                return (node.message.content or "").strip()
+        return ""
 
     @property
     def last_error(self) -> Error | None:
@@ -1014,10 +1146,9 @@ class Trace(BaseModel, Generic[DataT, StateT, AgentConfigT]):
 
     @property
     def transcript(self) -> str:
-        """Text transcript of the last branch's messages; tool outputs are omitted."""
-        branches = self.branches
+        """Text transcript of the last branch's messages."""
         blocks: list[str] = []
-        for message in branches[-1].messages if branches else []:
+        for message in self.messages:
             lines = [f"[{message.role}]"]
             if isinstance(message, AssistantMessage):
                 if message.content:
@@ -1138,8 +1269,11 @@ class Trace(BaseModel, Generic[DataT, StateT, AgentConfigT]):
         keep = 0 if checkpoint.node is None else checkpoint.node + 1
         if keep > len(self.nodes):
             raise ValueError(f"checkpoint {checkpoint.id!r} is past this trace's graph")
-        ids = [c.id for c in self.checkpoints]
-        if checkpoint.id not in ids:
+        position = next(
+            (i for i, c in enumerate(self.checkpoints, 1) if c.id == checkpoint.id),
+            None,
+        )
+        if position is None:
             raise ValueError(f"checkpoint {checkpoint.id!r} is not on this trace")
         del self.nodes[keep:]
         for node in self.nodes:
@@ -1163,7 +1297,6 @@ class Trace(BaseModel, Generic[DataT, StateT, AgentConfigT]):
         self.timing = Timing(start=self.timing.start)
         # Checkpoints are in the order they were taken: the ones after `checkpoint` hold
         # the future it rewinds past, including those at its own node.
-        position = ids.index(checkpoint.id) + 1
         rewound = self.checkpoints[position:]
         del self.checkpoints[position:]
         dropped = [s for c in rewound if not c.pinned for s in c.snapshots.values()]
@@ -1194,14 +1327,16 @@ class Trace(BaseModel, Generic[DataT, StateT, AgentConfigT]):
     ) -> dict[str, Any]:
         """JSON record without raw tensors, which a python-mode `model_dump` keeps.
         Per-token node streams are numpy arrays (`graph.RECORD_STREAMS`): encode it with
-        `to_json`, or with orjson and `OPT_SERIALIZE_NUMPY`. Per-token float streams are
+        `to_json` or `encode_record_json`. Per-token float streams are
         rounded to `float_decimals` (`None` keeps every digit). `exclude` is a pydantic
         exclude spec for the other fields; the streams are always included."""
-        record = self.model_dump(
-            mode="json", exclude=merge_exclude(RECORD_DUMP_EXCLUDE, exclude)
+        return trace_record(
+            self,
+            self.model_dump,
+            merge_exclude(exclude),
+            float_decimals,
+            exclude_none=False,
         )
-        add_record_streams(record, self, float_decimals, exclude_none=False)
-        return record
 
     def to_json(
         self,
@@ -1214,7 +1349,7 @@ class Trace(BaseModel, Generic[DataT, StateT, AgentConfigT]):
         parts = trace_json_parts(
             self,
             self.model_dump,
-            merge_exclude(RECORD_DUMP_EXCLUDE, exclude),
+            merge_exclude(exclude),
             float_decimals,
             exclude_none=False,
         )
@@ -1223,6 +1358,6 @@ class Trace(BaseModel, Generic[DataT, StateT, AgentConfigT]):
 
 WireTrace = Trace[WireTaskData, State, WireAgentConfig]
 """Record loader for consumers without the run's packages (e.g. a trainer):
-task fields survive in `task.model_extra`, and the agent config parses loose
+task fields survive in `task.data.model_extra`, and the agent config parses loose
 (`WireAgentConfig` — no harness plugin resolution). A bare `Trace` is the
 strict read: the harness narrows by id, so its package must be importable."""

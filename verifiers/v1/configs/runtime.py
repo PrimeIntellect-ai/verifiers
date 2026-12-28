@@ -160,7 +160,7 @@ class DockerConfig(NetworkPolicyConfig):
     type: Literal["docker"] = "docker"
     image: str = "python:3.11-slim"
     workdir: str | None = None
-    """Working directory override; None uses the task's workdir, or /app."""
+    """Working directory override; None uses the task's workdir, the image's WORKDIR, or /app."""
     # TaskData.resources uses these units; non-default runtime config values take precedence.
     cpu: float | None = None
     """Pin the container to this many CPU cores. None = unlimited."""

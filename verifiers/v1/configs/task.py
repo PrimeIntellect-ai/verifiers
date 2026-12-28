@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
-from pydantic import Field, FiniteFloat, model_validator
+from pathlib import Path
+
+from pydantic import Field, FiniteFloat, field_validator, model_validator
 from pydantic_config import BaseConfig
 
 from verifiers.v1.configs.judge import Judges, check_judges, resolve_judges
@@ -13,12 +15,22 @@ class DecoratedFunctionConfig(BaseConfig):
 
     fn: str | None = None
     """Import path to the function: `pkg.module:function` or
-    `path/to/file.py:function`. Unset keeps the task's decorated method with the
+    `path/to/file.py:function`. Relative file paths are anchored at the working
+    directory when the config is loaded. Unset keeps the task's decorated method with the
     entry's name and only overrides its metadata (priority, weight, skip_scoring)."""
 
     priority: int | None = None
     """Execution order, like the decorator's — higher runs first, ties break by name.
     Unset keeps the replaced method's priority (0 for a fresh function)."""
+
+    @field_validator("fn")
+    @classmethod
+    def _pin_file(cls, value: str | None) -> str | None:
+        if value:
+            path, _, name = value.rpartition(":")
+            if name and path.endswith(".py"):
+                return f"{Path(path).absolute()}:{name}"
+        return value
 
 
 class StopFunctionConfig(DecoratedFunctionConfig):
