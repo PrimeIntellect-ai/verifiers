@@ -102,6 +102,13 @@ def _engine(requests: list[dict]) -> AsyncOpenAI:
     )
 
 
+def _trace() -> vf.Trace:
+    return vf.Trace(
+        agent=vf.AgentInfo(config=vf.AgentConfig()),
+        task=vf.TraceTask(type="Task", data=vf.TaskData(idx=0, prompt="Look.")),
+    )
+
+
 def _user(url: str) -> UserMessage:
     part = ImageUrlContentPart.model_validate({"image_url": {"url": url}})
     return UserMessage(content=[part])
@@ -114,10 +121,7 @@ async def test_every_turn_sends_all_images_and_renders_in_the_slot(
     client = TrainClient(vf.TrainClientConfig(api_key_var="SCRIPTED_KEY"))
     requests: list[dict] = []
     client.client = _engine(requests)
-    trace = vf.Trace(
-        agent=vf.AgentInfo(config=vf.AgentConfig()),
-        task=vf.TraceTask(type="Task", data=vf.TaskData(idx=0, prompt="Look.")),
-    )
+    trace = _trace()
     prompt, urls = [], []
     for turn in range(3):
         urls.append(f"https://a.invalid/{turn}.png")
@@ -134,4 +138,19 @@ async def test_every_turn_sends_all_images_and_renders_in_the_slot(
         assert response.tokens.bridged is (turn > 0)
     # A bridge knows only the new images, so the whole prompt is rendered for the others.
     assert renderer.calls == ["render", *["bridge", "render"] * 2]
+    await client.close()
+
+
+async def test_images_for_a_text_model_are_not_sent(monkeypatch, renderer):
+    monkeypatch.setenv("SCRIPTED_KEY", "scripted")
+    monkeypatch.setattr(renderer, "is_multimodal", False, raising=False)
+    client = TrainClient(vf.TrainClientConfig(api_key_var="SCRIPTED_KEY"))
+    requests: list[dict] = []
+    client.client = _engine(requests)
+    turn = graph.prepare_turn(_trace(), [_user("https://a.invalid/0.png")])
+    with pytest.raises(NotImplementedError, match="does not support images"):
+        await client.get_response(
+            ChatDialect(), {"model": MODEL}, SamplingConfig(), turn=turn
+        )
+    assert (requests, renderer.calls) == ([], [])
     await client.close()

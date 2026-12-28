@@ -116,11 +116,13 @@ def serialize_completion(response: Response, model: str) -> dict:
 def response_from_generate(
     result: dict,
     model: str,
+    attribution: RenderedTokens,
     bridged_turn: PendingTurn | None = None,
     mm_token_type_id_map: dict[int, int] | None = None,
 ) -> Response:
     """Parse a `generate` result dict into a typed `Response`,
-    mirroring `dialects.chat.response_from_wire` (plus the token encoding)."""
+    mirroring `dialects.chat.response_from_wire` (plus the token encoding).
+    `attribution` is the rendered or bridged prompt that was sent."""
     finish: FinishReason = (
         result["finish_reason"]
         if result.get("finish_reason") in FINISH_REASONS
@@ -146,10 +148,7 @@ def response_from_generate(
     completion_logprobs = result.get("completion_logprobs")
     # Per-message token spans (the renderer's attribution) let the trace graph store each
     # message's tokens once; carried transiently on TurnTokens and consumed by turn.commit().
-    attribution = result.get("prompt_attribution")
-    if attribution is None:
-        message_spans = None
-    elif bridged_turn is not None:
+    if bridged_turn is not None:
         message_spans = bridged_turn.prompt_message_spans(attribution)
     else:
         message_spans = attribution.message_token_spans()
@@ -188,9 +187,7 @@ def response_from_generate(
                 dtype=np.float32,
             ),
             message_spans=message_spans,
-            is_content=np.asarray(attribution.is_content, dtype=np.bool_)
-            if attribution is not None and attribution.is_content is not None
-            else None,
+            is_content=np.asarray(attribution.is_content, dtype=np.bool_),
             mm_placeholders=mm_placeholders,
             mm_token_type_id_map=mm_token_type_id_map,
             routed_experts=result.get("routed_experts"),
@@ -440,7 +437,6 @@ class TrainClient(Client):
         wire_tools = [tool_to_wire(t) for t in tools] if tools else None
         wire_messages = [message_to_wire(m) for m in prompt]
         wire_tail = [message_to_wire(m) for m in turn.tail] if turn is not None else []
-        prompt_ids: list[int] | None = None
         prompt_attribution: RenderedTokens | None = None
         model = body["model"]
         # Neutral defaults stop vLLM from applying the model's generation_config
@@ -487,27 +483,21 @@ class TrainClient(Client):
                         **bridge_kwargs,
                     )
 
-                bridged = await slot.run(bridge)
-                if bridged is not None:
-                    prompt_ids = bridged.token_ids
-                    prompt_attribution = bridged
+                prompt_attribution = await slot.run(bridge)
+                if prompt_attribution is not None:
                     bridged_turn = turn
                     sampling_params["routed_experts_prompt_start"] = max(
                         turn.path_len - 1, 0
                     )
 
-            # Render here (encode-side, so through the slot) rather than inside `generate`:
-            # handed prebuilt prompt_ids and media, generate's own renderer touches are
-            # decode-side and stop-id reads, safe on a bare renderer without lock or thread hop.
             def render() -> RenderedTokens:
                 return renderer.render(
                     wire_messages, tools=wire_tools, add_generation_prompt=True
                 )
 
             media: list[MediaPlaceholder] = []
-            if prompt_ids is None:
+            if prompt_attribution is None:
                 prompt_attribution = await slot.run(render)
-                prompt_ids = prompt_attribution.token_ids
                 media = prompt_attribution.media
             elif has_images:
                 # A bridge lists only the images of the tail; the engine needs all of them.
@@ -517,10 +507,8 @@ class TrainClient(Client):
                 result = await generate(
                     client=self.client,
                     renderer=renderer,
-                    messages=wire_messages,
                     model=model,
-                    prompt_ids=prompt_ids,
-                    prompt_attribution=prompt_attribution,
+                    prompt_ids=prompt_attribution.token_ids,
                     media=media,
                     tools=wire_tools,
                     sampling_params=sampling_params,
@@ -536,7 +524,7 @@ class TrainClient(Client):
             except OpenAIError as e:
                 raise model_error(e) from e
         response = response_from_generate(
-            result, model, bridged_turn, mm_token_type_id_map
+            result, model, prompt_attribution, bridged_turn, mm_token_type_id_map
         )
         # No provider response to relay (we generated), so serialize one for the program; the
         # interception server hands `Response.raw` back regardless of client.
