@@ -32,7 +32,7 @@ dependencies = [
     "numpy>=2.1.0",
     "math-verify>=0.8.0",
     "openai>=2.54.0,<3.0.0",
-    "prime-tunnel>=0.1.17",
+    "prime-tunnel>=0.1.19",
     "prime-sandboxes>=0.5.20",
     "pydantic>=2.12.3",
     "tenacity>=8.5.0",
@@ -44,7 +44,7 @@ dependencies = [
     "prime-pydantic-config[toml]>=0.4.3",
     "loguru>=0.7.0",
     "tomli-w>=1.0.0",
-    "renderers[multimodal]>=0.4.2.dev26",
+    "renderers[multimodal]>=0.4.2.dev38",
     "typing_extensions>=4.12.2",
     "mcp==2.2.0",
 ]

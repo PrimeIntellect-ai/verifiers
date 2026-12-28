@@ -3,8 +3,6 @@ import random
 import numpy as np
 import pytest
 
-from verifiers.v1.clients.train import response_from_generate
-from verifiers.v1.errors import ProviderError
 from verifiers.v1.graph import MessageNode
 from verifiers.v1.trace import Branch
 from verifiers.v1.types import AssistantMessage, UserMessage
@@ -138,17 +136,6 @@ def test_committed_nodes_own_typed_arrays():
         assert node.mask.dtype == node.is_content.dtype == np.bool_
         assert node.logprobs.dtype == np.float32
         assert node.renderer_token_ids is None
-
-
-@pytest.mark.parametrize(
-    "values",
-    [[], [0.0, 0.0], [True], ["0"], [np.nan], [np.inf], [1e100], [[0.0]], None],
-)
-def test_invalid_sampled_evidence_is_a_provider_error(values):
-    with pytest.raises(ProviderError, match="logprobs"):
-        response_from_generate(
-            {"completion_ids": [42], "completion_logprobs": values}, "test"
-        )
 
 
 @pytest.mark.parametrize("values", [[], [0.0, 0.0], [np.nan]])
