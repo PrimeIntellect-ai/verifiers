@@ -44,6 +44,7 @@ so the host can tell a failure of the relay from one of the harness.
 import argparse
 import contextlib
 import http.client
+import io
 import json
 import os
 import signal
@@ -344,14 +345,18 @@ class Scanner:
         if not self.sse:
             self.sent_data = True
             return
-        for byte in chunk:
-            if byte != ord("\n"):
-                self.line.append(byte)
-                continue
-            self.end_line(bytes(self.line).rstrip(b"\r"))
-            self.line.clear()
+        start = 0
+        while (end := chunk.find(b"\n", start)) != -1:
+            line = chunk[start:end]
+            if self.line:
+                self.line.extend(line)
+                line = bytes(self.line)
+                self.line.clear()
+            self.end_line(line.rstrip(b"\r"))
             if self.sent_data:
                 return
+            start = end + 1
+        self.line.extend(chunk[start:])
 
     def end_line(self, line: bytes) -> None:
         if not line:
@@ -505,14 +510,14 @@ class Handler(BaseHTTPRequestHandler):
 
     def read_body(self) -> bytes:
         if "chunked" in self.headers.get("Transfer-Encoding", "").lower():
-            chunks = []
+            body = io.BytesIO()
             while True:
                 size = int(self.rfile.readline(65537).split(b";")[0], 16)
                 if size == 0:
                     while self.rfile.readline(65537) not in (b"\r\n", b"\n", b""):
                         pass
-                    return b"".join(chunks)
-                chunks.append(self.rfile.read(size))
+                    return body.getvalue()
+                body.write(self.rfile.read(size))
                 self.rfile.readline(65537)
         length = int(self.headers.get("Content-Length") or 0)
         return self.rfile.read(length) if length else b""

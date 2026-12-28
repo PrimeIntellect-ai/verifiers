@@ -17,7 +17,7 @@ PROGRAM_SOURCE = (Path(__file__).resolve().parent / "program.py").read_text()
 
 class StirrupHarnessConfig(HarnessConfig):
     dialect: Literal["chat_completions"] = "chat_completions"
-    version: PinnedVersion = "c092cee80ce09cd1dfb93aef053296a9ecd9dbb6"
+    version: PinnedVersion = "1a5d5e282a5a7e993f53382bb27da283ab39d6cf"
     """Stirrup Git revision to install, pinned for reproducibility."""
     context_window_tokens: PositiveInt = 128_000
     """Model context capacity used by Stirrup's native history summarization."""

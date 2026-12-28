@@ -111,12 +111,31 @@ async def _release_client(client: Any) -> None:
 
 
 async def _wait_durable(client: Any, checkpoint_id: str) -> Any:
-    try:
-        return await client.wait_for_checkpoint(
-            checkpoint_id, timeout_seconds=_CHECKPOINT_DURABLE_SECONDS
-        )
-    except Exception as e:
-        raise SandboxError(f"prime checkpoint {checkpoint_id}: {e}") from e
+    """Wait for an upload to finish before teardown or a cross-node restore."""
+    remaining = float(_CHECKPOINT_DURABLE_SECONDS)
+    deadline = time.monotonic() + remaining
+    for delay in (0.5, 1.0, None):
+        try:
+            return await client.wait_for_checkpoint(
+                checkpoint_id, timeout_seconds=remaining
+            )
+        except Exception as error:
+            from prime_sandboxes import APIError
+
+            # The SDK retries 502–504, but a 500 on a status read can end the
+            # wait while a snapshot is still uploading. Keep retries of the
+            # same failed batch together so the SDK can combine them again.
+            if (
+                delay is not None
+                and isinstance(error, APIError)
+                and str(error).startswith("HTTP 500:")
+                and time.monotonic() + delay < deadline
+            ):
+                await asyncio.sleep(delay)
+                remaining = deadline - time.monotonic()
+                if remaining > 0:
+                    continue
+            raise SandboxError(f"prime checkpoint {checkpoint_id}: {error}") from error
 
 
 @asynccontextmanager
@@ -278,6 +297,16 @@ class PrimeBackend(RuntimeBackend):
             options["lan_network_id"], options["lan_tags"] = self.lan
         if self.boot_offline:
             options["network_allowlist"] = []
+        elif memory and self.network_restricted:
+            # A memory restore resumes the paused processes immediately, and the platform
+            # otherwise inherits the source sandbox's current persisted egress policy,
+            # which may have changed after the snapshot (for example, opened during
+            # shared scoring). Enforce this config's egress policy from boot before
+            # `prepare_execution()` adds this rollout's framework routes.
+            if self.config.allow == ["*"]:
+                options["network_denylist"] = list(self.config.block)
+            else:
+                options["network_allowlist"] = list(self.config.allow)
         labels = [*BASE_LABELS, *self.config.labels, scope]
         return CreateSandboxRequest(
             name=self.name,
@@ -287,17 +316,34 @@ class PrimeBackend(RuntimeBackend):
             **{k: v for k, v in options.items() if v is not None},
         )
 
-    async def _ensure_volumes(self) -> None:
+    @staticmethod
+    async def _prepare_creation(backends: list[PrimeBackend], scope: str) -> None:
         from prime_sandboxes import APIError
 
-        for name in dict.fromkeys(m.name for m in self.config.mounts.values()):
+        # Members of a gang share a client and volume namespace. Each VM keeps
+        # its own mounts, but creating the same volume again only yields a 409.
+        client = backends[0]._client
+        names = (
+            mount.name
+            for backend in backends
+            for mount in backend.config.mounts.values()
+        )
+        for name in dict.fromkeys(names):
             try:
-                await self._client.volumes.create(name)
+                await client.volumes.create(name)
             except APIError as error:
-                # Create returns 409 when this scoped name already exists,
-                # including when another runtime creates it concurrently.
+                # Another runtime can create the same volume concurrently.
                 if not str(error).startswith("HTTP 409:"):
                     raise
+
+        # Volume setup can block. Reserve one slot per VM after it finishes,
+        # even when one create_gang request starts the entire group.
+        for backend in backends:
+            limiter = creation_limiter(
+                (backend.config.creates_per_min or 0) / 60, "prime-sandbox", scope
+            )
+            if limiter is not None:
+                await limiter.wait()
 
     def _record_created(self, sandbox: Any) -> None:
         # The create response says whether the platform already has the image:
@@ -342,27 +388,18 @@ class PrimeBackend(RuntimeBackend):
                 # node restores only a durable one. One that never gets there fails
                 # this boot, and the rollout starts over.
                 await self._wait_durable(self.config.checkpoint)
+
+            # Capture the id even if the caller is cancelled during the POST,
+            # so teardown can delete the sandbox.
+            async def create_and_capture_id():
+                sandbox = await self._client.create(request)
+                self.info.id = sandbox.id
+                return sandbox
+
             attempts = _FORK_ATTEMPTS if memory else 1
             for attempt in range(attempts):
-                async with (
-                    creation_limiter(
-                        (self.config.creates_per_min or 0) / 60,
-                        "prime-sandbox",
-                        scope,
-                    )
-                    or contextlib.nullcontext()
-                ):
-                    await self._ensure_volumes()
-
-                    # Shielded through the id capture: a cancel that aborts the POST
-                    # mid-flight leaves the platform creating a sandbox this side
-                    # never learned the id of — teardown() then cannot delete it
-                    async def create_and_capture_id():
-                        sandbox = await self._client.create(request)
-                        self.info.id = sandbox.id
-                        return sandbox
-
-                    sandbox = await run_shielded(create_and_capture_id())
+                await self._prepare_creation([self], scope)
+                sandbox = await run_shielded(create_and_capture_id())
                 self._record_created(sandbox)
                 try:
                     await self._client.wait_for_creation(self.info.id, max_attempts=900)
@@ -417,19 +454,7 @@ class PrimeBackend(RuntimeBackend):
         client = backends[0]._client
         try:
             requests = [backend._create_request(scope) for backend in backends]
-            # Reserve one creation slot per VM before the single `create_gang` call
-            # so aggregate sandbox creation rate still respects `creates_per_min`
-            # (same leaky-bucket pattern as `snapshot_pace(vms=...)`).
-            for backend in backends:
-                async with (
-                    creation_limiter(
-                        (backend.config.creates_per_min or 0) / 60,
-                        "prime-sandbox",
-                        scope,
-                    )
-                    or contextlib.nullcontext()
-                ):
-                    await backend._ensure_volumes()
+            await cls._prepare_creation(backends, scope)
 
             # Shielded through the id capture: a cancel that aborts the POST
             # mid-flight leaves the platform creating sandboxes this side never

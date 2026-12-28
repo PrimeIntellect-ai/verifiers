@@ -63,8 +63,8 @@ _BLOCKED_REQUEST_HEADERS = (
 )
 
 
-# Atomic so one CRLF cannot backtrack into two line endings and split an event mid-field.
-_SSE_EVENT_END = re.compile(rb"(?>\r\n|\r|\n){2}")
+# Let the regex skip to CR/LF. The possessive optional LF keeps a CRLF together.
+_SSE_EVENT_END = re.compile(rb"(?:\r\n?+|\n)" * 2)
 
 
 class EvalClient(Client):
@@ -198,16 +198,25 @@ class EvalClient(Client):
         )
 
         async def chunks():
-            buffer = bytearray()
-            search_from = 0
+            buffer = None
             async for chunk in resp.aiter_bytes():
-                buffer += chunk
-                while match := _SSE_EVENT_END.search(buffer, search_from):
-                    yield bytes(buffer[: match.end()])
-                    del buffer[: match.end()]
-                    search_from = 0
-                # A delimiter is at most four bytes and can straddle chunks.
-                search_from = max(0, len(buffer) - 3)
+                start = 0
+                if buffer:
+                    # Only the first event can straddle the previous chunk. A
+                    # four-byte delimiter may already have three bytes buffered.
+                    previous = len(buffer)
+                    buffer.extend(chunk)
+                    match = _SSE_EVENT_END.search(buffer, max(0, previous - 3))
+                    if match is None:
+                        continue
+                    yield bytes(memoryview(buffer)[: match.end()])
+                    start = match.end() - previous
+                    buffer = None
+                while match := _SSE_EVENT_END.search(chunk, start):
+                    yield chunk[start : match.end()]
+                    start = match.end()
+                if start < len(chunk):
+                    buffer = bytearray(chunk[start:])
             if buffer:
                 yield bytes(buffer)
 

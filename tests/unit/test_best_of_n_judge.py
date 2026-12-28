@@ -147,6 +147,21 @@ async def test_run_averages_the_ensemble_and_weighs_the_task(make_trace):
     assert all(t.metrics["pass_at_n"] == 1.0 for t in attempts)
 
 
+async def test_passed_comes_from_the_task_not_the_rank(make_trace):
+    env = make_env(score={"task_weight": 0.5, "judge_weight": 2.0})
+    attempts = [attempt(make_trace, r) for r in (1.0, 0.0, 0.0)]
+    agents = SimpleNamespace(agent=ReplayAgent(attempts), judge=OracleJudge())
+
+    class CorrectTask(vf.Task):
+        def passed(self, trace: vf.Trace) -> bool:
+            return trace.rewards["correct"].score == 1.0
+
+    await env.run(CorrectTask(vf.TaskData(prompt="go")), agents)
+    # judged after ranking, a tied loser's 0.5 rank reward would pass on any total-reward rule
+    assert [t.reward for t in attempts] == [2.5, 0.5, 0.5]
+    assert [t.passed for t in attempts] == [True, False, False]
+
+
 async def test_a_failed_attempt_skips_judging(make_trace):
     env = make_env()
     attempts = [

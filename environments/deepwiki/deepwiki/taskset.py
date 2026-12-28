@@ -30,6 +30,10 @@ class DeepWikiTask(vf.Task[DeepWikiTaskData, vf.State, DeepWikiTaskConfig]):
     def toolsets(cls, config: DeepWikiTaskConfig) -> list[vf.Toolset]:
         return [DeepWikiToolset(config.tools)]
 
+    def passed(self, trace: vf.Trace) -> bool:
+        reward = trace.rewards.get("answered")
+        return reward is not None and reward.score == 1.0
+
     @vf.reward(weight=1.0)
     async def answered(self, trace: vf.Trace) -> float:
         return float(self.data.answer.lower() in trace.last_reply.lower())

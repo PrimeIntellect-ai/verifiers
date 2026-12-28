@@ -32,7 +32,7 @@ dependencies = [
     "numpy>=2.1.0",
     "math-verify>=0.8.0",
     "openai>=2.54.0,<3.0.0",
-    "prime-tunnel>=0.1.17",
+    "prime-tunnel>=0.1.19",
     "prime-sandboxes>=0.5.20",
     "pydantic>=2.12.3",
     "tenacity>=8.5.0",
@@ -44,7 +44,7 @@ dependencies = [
     "prime-pydantic-config[toml]>=0.4.3",
     "loguru>=0.7.0",
     "tomli-w>=1.0.0",
-    "renderers[multimodal]>=0.3.0",
+    "renderers[multimodal]>=0.4.2.dev38",
     "typing_extensions>=4.12.2",
     "mcp==2.2.0",
 ]
@@ -93,7 +93,7 @@ openenv = [
     "openenv>=0.4.1",
 ]
 [tool.uv]
-constraint-dependencies = ["brotli>=1.2.1", "brotlicffi>=1.2.1.0"]
+constraint-dependencies = ["brotli>=1.2.1", "brotlicffi>=1.2.1.0", "transformers>=5.22.2"]
 # gradio (via the openenv extra) caps pillow<13, which has unfixed advisories.
 override-dependencies = ["pillow>=13.0.0"]
 preview = true
@@ -238,6 +238,7 @@ markers = [
     "opencode: integration cells on the OpenCode harness",
     "hermes_agent: integration cells on the hermes-agent harness",
     "stirrup: integration cells on the Stirrup harness",
+    "archipelago: integration cells on the Archipelago harness",
     "deepseek: integration cells on the DeepSeek minimal harness",
     "rlm: integration cells on the rlm harness",
     "kimi_code: integration cells on the kimi-code harness",
@@ -265,4 +266,6 @@ unknown-argument = "warn"
 redundant-cast = "ignore"
 
 [tool.ty.src]
+# Style checks v1 separately against the PR base with scripts/check_v1_types.py.
 exclude = ["environments", "verifiers/v1"]
+
