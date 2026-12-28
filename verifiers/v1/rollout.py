@@ -353,6 +353,7 @@ class Rollout:
         self._remote_session: HarnessSessionHandle | None = None
         """Harness-side split `InterceptionServer` daemon running inside a Prime harness VM."""
         self._harness_routes: list[str] = []
+        self._external_routes: list[str] = []
         self._gateway_url = ""
         self._routing = asyncio.Lock()
         self._tool_endpoints: dict[str, MCPEndpoint] = {}
@@ -790,6 +791,7 @@ class Rollout:
             # Serialize initial policy installation with tunnel replacements.
             async with self._routing:
                 self._harness_routes = framework_routes
+                self._external_routes = external
                 await deployment.prepare_execution(
                     self._execution_routes(),
                     state_route=f"{self._gateway_url}/state",
@@ -917,7 +919,10 @@ class Rollout:
                 return
             self._gateway_url = base_url.rstrip("/")
             if self._harness_routes:
-                await self.deployment.update_harness_routes(self._execution_routes())
+                await self.deployment.update_harness_routes(
+                    self._execution_routes(),
+                    control_routes=[self._gateway_url, *self._external_routes],
+                )
             await self._remote_session.configure(gateway_url=self._gateway_url)
 
     async def _setup_harness(

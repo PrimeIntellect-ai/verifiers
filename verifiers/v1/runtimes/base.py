@@ -380,7 +380,10 @@ class RuntimeBackend(ABC):
         """Snapshots this box took that never became restorable (a failed or cancelled
         durability wait), so no trace records them; freed after the box is gone."""
         self._setup_claimed = False
-        self._workspace_routes: dict[object, tuple[str, ...]] = {}
+        self._workspace_routes: dict[
+            object, tuple[NetworkPolicyConfig, tuple[str, ...]]
+        ] = {}
+        self._borrowed_base_policy: NetworkPolicyConfig | None = None
         self._workspace_network_lock = asyncio.Lock()
         self._started_restricted: bool | None = None
         self._background: list[RuntimeProcess] = []
@@ -599,32 +602,52 @@ class RuntimeBackend(ABC):
         if not routes:
             raise SandboxError("workspace has no control-plane routes")
         key = object()
-        previous_policy: NetworkPolicyConfig | None = None
+
+        async def update_routes(new_routes: list[str]) -> None:
+            async with self._workspace_network_lock:
+                if key not in self._workspace_routes or self.stopped:
+                    return
+                current_policy, _ = self._workspace_routes[key]
+                self._workspace_routes[key] = (current_policy, tuple(new_routes))
+                active_policy, _ = next(reversed(self._workspace_routes.values()))
+                await self._apply_workspace_network(active_policy)
+
         try:
             async with self._workspace_network_lock:
-                if borrowed:
-                    previous_policy = NetworkPolicyConfig(**network_fields(self.config))
-                self._workspace_routes[key] = tuple(routes)
+                if borrowed and not self._workspace_routes:
+                    self._borrowed_base_policy = NetworkPolicyConfig(
+                        **network_fields(self.config)
+                    )
+                self._workspace_routes[key] = (policy, tuple(routes))
                 await self._apply_workspace_network(policy)
-            yield
+            yield update_routes
         finally:
             async with self._workspace_network_lock:
                 self._workspace_routes.pop(key, None)
-                if previous_policy is not None and not self.stopped:
-                    try:
-                        await self._apply_workspace_network(previous_policy)
-                    except Exception:
-                        logger.warning(
-                            "Failed to restore borrowed workspace egress",
-                            exc_info=logger.isEnabledFor(logging.DEBUG),
+                if not self.stopped:
+                    restore: NetworkPolicyConfig | None = None
+                    if self._workspace_routes:
+                        restore, _ = next(reversed(self._workspace_routes.values()))
+                    elif self._borrowed_base_policy is not None:
+                        restore, self._borrowed_base_policy = (
+                            self._borrowed_base_policy,
+                            None,
                         )
+                    if restore is not None:
+                        try:
+                            await self._apply_workspace_network(restore)
+                        except Exception:
+                            logger.warning(
+                                "Failed to restore borrowed workspace egress",
+                                exc_info=logger.isEnabledFor(logging.DEBUG),
+                            )
 
     async def _apply_workspace_network(self, policy: NetworkPolicyConfig) -> None:
         # The caller holds the lock across the provider update. Multiple borrows,
         # including a nested judge, must retain every live evaluator endpoint.
         hosts = set()
         fields = network_fields(policy)
-        for routes in self._workspace_routes.values():
+        for _, routes in self._workspace_routes.values():
             for route in routes:
                 parsed = urlsplit(route)
                 scheme, host = parsed.scheme, parsed.hostname

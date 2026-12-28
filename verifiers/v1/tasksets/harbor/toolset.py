@@ -136,7 +136,13 @@ class HarborMCPAdapter(Toolset[HarborMCPConfig]):
             raise ToolError(
                 f"MCP tool {name!r} is not listed by server {self.server_name!r}"
             )
-        return await self.upstream.run(lambda client: client.call_tool(name, arguments))
+        # Retry connection acquisition, never an already-dispatched tool mutation.
+        client = await self.upstream.run(lambda c: asyncio.sleep(0, result=c))
+        try:
+            return await client.call_tool(name, arguments)
+        except BaseException as error:
+            await self.upstream.aclose(abort=isinstance(error, asyncio.CancelledError))
+            raise
 
 
 def _harbor_client(spec: dict) -> Client:

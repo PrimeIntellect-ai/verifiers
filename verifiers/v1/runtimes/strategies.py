@@ -140,7 +140,7 @@ async def _prepare_split_workspace(d, control_routes):
     network = workspace.workspace_network(
         workspace.config, control_routes or [], borrowed=d.borrowed_runtime is not None
     )
-    await d.resources.enter_async_context(network)
+    d._update_workspace_routes = await d.resources.enter_async_context(network)
 
 
 class _ContainerDeployment(_DirectDeployment):

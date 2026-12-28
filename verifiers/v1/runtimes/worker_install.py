@@ -201,7 +201,9 @@ async def harness_worker(runtime: Runtime) -> str:
 # complete workers, even if two agents share a borrowed workspace.
 _STAGE = r"""
 target=$1; scratch=$2; prefix=$3; url=$4; shift 4
-trap 'rm -rf "$scratch"' EXIT
+own_lock=0
+lock="${target}.lock"
+trap '[ "$own_lock" = 1 ] && rmdir "$lock" 2>/dev/null || true; rm -rf "$scratch"' EXIT
 ready() {
     for file do [ -x "$target/$file" ] || return 1; done
 }
@@ -218,9 +220,21 @@ publish() {
     mv "$scratch/unpack/$prefix" "$stage"
     for file do chmod 755 "$stage/$file"; done
     chmod -R a+rX "$stage"
+    n=0
+    while ! mkdir "$lock" 2>/dev/null; do
+        ready "$@" && return 0
+        n=$((n + 1))
+        [ "$n" -ge 300 ] && break
+        sleep 0.1
+    done
+    [ -d "$lock" ] && [ "$n" -lt 300 ] && own_lock=1
     if ! ready "$@"; then
         if [ -e "$target" ]; then mv "$target" "$scratch/stale"; fi
         mv "$stage" "$(dirname "$target")/" || ready "$@"
+    fi
+    if [ "$own_lock" = 1 ]; then
+        rmdir "$lock" 2>/dev/null || true
+        own_lock=0
     fi
 }
 """

@@ -241,6 +241,8 @@ async def _stop_process(proc: asyncio.subprocess.Process) -> None:
 
 async def run_bash(command: str, workdir: str, timeout: float = BASH_TIMEOUT) -> str:
     """Run a command through the supervised workspace process relay."""
+    if "\x00" in command:
+        return "error: command contains a NUL byte"
     # A missing workdir should fail the tool, not the worker.
     script = f"cd -- {shlex.quote(workdir)} || exit 1\n{command}"
     argv = ["bash", "-c", script]

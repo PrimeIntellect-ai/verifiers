@@ -203,16 +203,27 @@ async def _lan_group(
         for vm, tags in members.items():
             register(vm)
             vm.lan = network_id, tags
-        if _can_gang(vms):
-            await PrimeBackend.start_gang(vms)
-            for vm in vms:
-                await stack.enter_async_context(keepalive(vm))
-        else:
-            stack_lock = asyncio.Lock()
+        stack_lock = asyncio.Lock()
+        registered: set[PrimeBackend] = set()
 
-            async def enter_keepalive(vm: PrimeBackend) -> None:
-                async with stack_lock:
-                    await stack.enter_async_context(keepalive(vm))
+        async def enter_keepalive(vm: PrimeBackend) -> None:
+            async with stack_lock:
+                if vm in registered:
+                    return
+                registered.add(vm)
+                await stack.enter_async_context(keepalive(vm))
+
+        if _can_gang(vms):
+            for vm in vms:
+                vm._on_booted = lambda v=vm: run_shielded(enter_keepalive(v))
+            try:
+                await PrimeBackend.start_gang(vms)
+            finally:
+                for vm in vms:
+                    vm._on_booted = None
+            for vm in vms:
+                await enter_keepalive(vm)
+        else:
 
             async def start_and_keepalive(vm: PrimeBackend) -> None:
                 await vm.start()

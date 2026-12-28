@@ -449,6 +449,7 @@ class PrimeBackend(RuntimeBackend):
         self.boot_offline: bool = False
         self._lan_has_peers = False
         self._gang_scheduled: bool = False
+        self._on_booted: Callable[[], Awaitable[None]] | None = None
         self._egress_enforced: bool = False
         self._applied_egress: dict[str, list[str]] | None = None
         self._egress_lock = asyncio.Lock()
@@ -599,6 +600,9 @@ class PrimeBackend(RuntimeBackend):
             )
             if not restore:
                 await vm._prepare_booted()
+            if vm._on_booted is not None:
+                on_booted, vm._on_booted = vm._on_booted, None
+                await on_booted()
 
         try:
             requests = [vm._create_request(scope) for vm in vms]

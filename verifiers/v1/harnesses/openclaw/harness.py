@@ -170,20 +170,24 @@ class OpenClawHarness(MountedACPHarness[OpenClawHarnessConfig]):
         }
         if self.config.skills:
             config["skills"] = {"load": {"extraDirs": [f"{env.agent_dir}/skills"]}}
+        bundled = None
         if self.config.use_bundled_skill:
             # OpenClaw's npm install resolves bundled skills at <package>/skills.
-            # The host gate permits reads here, just as for uploaded skills.
+            # Stage them into the workspace too so bundled helper scripts resolve.
             package = OPENCLAW_PACKAGE.format(version=self.config.version)
-            self.readable_roots = (*self.readable_roots, f"{package}/skills")
+            bundled = f"{package}/skills"
         else:
             config.setdefault("skills", {})["allowBundled"] = []
         plugin = Path(__file__).with_name("gate.mjs")
-        await asyncio.gather(
+        tasks = [
             stage_node_gate(env, gate_dir, plugin),
             env.write_agent_file("execution-gate/openclaw.plugin.json", GATE_MANIFEST),
             env.write_agent_file("openclaw.json", config),
             self.install_skills(env),
-        )
+        ]
+        if bundled is not None:
+            tasks.append(self.mirror_harness_skills(env, bundled))
+        await asyncio.gather(*tasks)
 
         process_env = {
             **self._state(env.agent_dir),

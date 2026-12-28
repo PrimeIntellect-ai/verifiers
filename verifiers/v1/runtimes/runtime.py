@@ -218,6 +218,10 @@ class Runtime:
         backend = self.backend
         async with backend._workspace_network_lock:
             if backend._workspace_routes and not routes:
+                active_key, (_, active_routes) = next(
+                    reversed(backend._workspace_routes.items())
+                )
+                backend._workspace_routes[active_key] = (network, active_routes)
                 await backend._apply_workspace_network(network)
             elif not network.network_restricted:
                 await backend.prepare_execution(None)

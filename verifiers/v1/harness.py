@@ -92,7 +92,11 @@ def _read_skill(
 
 
 async def _skill_files(
-    workspace: Runtime, source: SkillSource, dest: str
+    workspace: Runtime,
+    source: SkillSource,
+    dest: str,
+    *,
+    from_harness: bool = False,
 ) -> tuple[deque[tuple[str, bytes]], list[str], list[str], bool]:
     """Read a skill once, preserving executable files and empty folders across sandboxes."""
     if not isinstance(source, dict):
@@ -101,9 +105,11 @@ async def _skill_files(
         )
         return uploads, scripts, empty_dirs, False
 
-    from verifiers.v1.runtimes.worker_install import workspace_worker
+    from verifiers.v1.runtimes.worker_install import harness_worker, workspace_worker
 
-    worker = await workspace_worker(workspace)
+    worker = await (
+        harness_worker(workspace) if from_harness else workspace_worker(workspace)
+    )
     # Prime's run() keeps only the last 10 MiB. Stream every JSONL record with a cap.
     process = await workspace.exec([worker, "skills", source["runtime"], dest], {})
     root = PurePosixPath(dest)
@@ -378,6 +384,80 @@ class Harness(ABC, Generic[ConfigT]):
     def check_tool_call(self, call: ToolCall, *, intercepted: bool) -> None:
         """Refuse native modes whose execution cannot satisfy the active policy."""
 
+    async def _write_skill_entries(
+        self,
+        targets: list[Runtime],
+        uploads: deque[tuple[str, bytes]],
+        scripts: list[str],
+        empty_dirs: list[str],
+    ) -> None:
+        uploaded_paths = [path for path, _ in uploads]
+        if empty_dirs and targets:
+            for runtime in targets:
+                result = await runtime.run(["mkdir", "-p", "--", *empty_dirs], {})
+                if result.exit_code:
+                    raise HarnessError(
+                        f"cannot create skill directories: {result.stderr}"
+                    )
+        # Bound writes across both sandboxes (one process per file on Docker).
+        # Finish this source before the next one overwrites matching files.
+        failure = None
+        while targets and uploads:
+            count = min(len(uploads), _UPLOAD_BATCH // len(targets))
+            batch = (uploads.popleft() for _ in range(count))
+            results = await asyncio.gather(
+                *(
+                    runtime.write(path, data)
+                    for path, data in batch
+                    for runtime in targets
+                ),
+                return_exceptions=True,
+            )
+            for result in results:
+                if failure is None and isinstance(result, BaseException):
+                    failure = result
+        if failure is not None:
+            raise failure
+        if uploaded_paths and targets:
+            for runtime in targets:
+                for offset in range(0, len(uploaded_paths), _UPLOAD_BATCH):
+                    chunk = uploaded_paths[offset : offset + _UPLOAD_BATCH]
+                    result = await runtime.run(["chmod", "a-x", "--", *chunk], {})
+                    if result.exit_code:
+                        raise HarnessError(
+                            f"cannot reset skill file permissions: {result.stderr}"
+                        )
+        if scripts and targets:
+            for runtime in targets:
+                for offset in range(0, len(scripts), _UPLOAD_BATCH):
+                    chunk = scripts[offset : offset + _UPLOAD_BATCH]
+                    result = await runtime.run(["chmod", "+x", "--", *chunk], {})
+                    if result.exit_code:
+                        raise HarnessError(
+                            f"cannot mark skill files executable: {result.stderr}"
+                        )
+
+    async def mirror_harness_skills(self, env: ExecutionEnv, path: str) -> None:
+        """Stage a harness-bundled skill directory into the workspace at `path`."""
+        self.readable_roots = (*self.readable_roots, path)
+        if not hasattr(env.harness, "exec"):
+            return
+        uploads, scripts, empty_dirs, _ = await _skill_files(
+            env.harness, {"runtime": path}, path, from_harness=True
+        )
+        target = (
+            env.workspace.with_user("root")
+            if getattr(env.workspace.backend, "SUPPORTS_USER_SWITCHING", False)
+            else env.workspace
+        )
+        await self._write_skill_entries([target], uploads, scripts, empty_dirs)
+        if uploads or empty_dirs:
+            chmod = await target.run(["chmod", "-R", "a+rX", "--", path], {})
+            if chmod.exit_code:
+                raise HarnessError(
+                    f"cannot expose bundled skills at {path!r}: {chmod.stderr}"
+                )
+
     async def install_skills(self, env: ExecutionEnv, dest: str | None = None) -> str:
         """Expose the same skill paths to the agent and workspace commands."""
         dest = dest or f"{env.agent_dir}/skills"
@@ -394,51 +474,7 @@ class Harness(ABC, Generic[ConfigT]):
             targets = [] if mounted else [env.harness]
             if not same_workspace_dir:
                 targets.append(env.workspace)
-            uploaded_paths = [path for path, _ in uploads]
-            if empty_dirs and targets:
-                for runtime in targets:
-                    result = await runtime.run(["mkdir", "-p", "--", *empty_dirs], {})
-                    if result.exit_code:
-                        raise HarnessError(
-                            f"cannot create skill directories: {result.stderr}"
-                        )
-            # Bound writes across both sandboxes (one process per file on Docker).
-            # Finish this source before the next one overwrites matching files.
-            failure = None
-            while targets and uploads:
-                count = min(len(uploads), _UPLOAD_BATCH // len(targets))
-                batch = (uploads.popleft() for _ in range(count))
-                results = await asyncio.gather(
-                    *(
-                        runtime.write(path, data)
-                        for path, data in batch
-                        for runtime in targets
-                    ),
-                    return_exceptions=True,
-                )
-                for result in results:
-                    if failure is None and isinstance(result, BaseException):
-                        failure = result
-            if failure is not None:
-                raise failure
-            if uploaded_paths and targets:
-                for runtime in targets:
-                    for offset in range(0, len(uploaded_paths), _UPLOAD_BATCH):
-                        chunk = uploaded_paths[offset : offset + _UPLOAD_BATCH]
-                        result = await runtime.run(["chmod", "a-x", "--", *chunk], {})
-                        if result.exit_code:
-                            raise HarnessError(
-                                f"cannot reset skill file permissions: {result.stderr}"
-                            )
-            if scripts and targets:
-                for runtime in targets:
-                    for offset in range(0, len(scripts), _UPLOAD_BATCH):
-                        chunk = scripts[offset : offset + _UPLOAD_BATCH]
-                        result = await runtime.run(["chmod", "+x", "--", *chunk], {})
-                        if result.exit_code:
-                            raise HarnessError(
-                                f"cannot mark skill files executable: {result.stderr}"
-                            )
+            await self._write_skill_entries(targets, uploads, scripts, empty_dirs)
         return dest
 
     async def _check_result(

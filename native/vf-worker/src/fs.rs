@@ -329,7 +329,7 @@ impl Worker {
                 let fd = openat(
                     dir,
                     base,
-                    flags | OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK,
+                    (flags & !OFlag::O_APPEND) | OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK,
                     mode,
                 )?;
                 if fstat(&fd)?.st_mode & libc::S_IFMT != libc::S_IFREG {

@@ -160,6 +160,7 @@ class ACPHarnessSession(HarnessSession):
         runner = await stage_program(
             env.harness, ACP_PROGRAM, settings, prefix=f"{self._dir}/runner"
         )
+        self._running = True
         await start_control(
             env.harness,
             [*runner, self._socket],
@@ -167,7 +168,6 @@ class ACPHarnessSession(HarnessSession):
             log=self._log,
             ready=self._socket,
         )
-        self._running = True
 
     async def _request(
         self, operation: str, *, attached: dict | None = None, **payload: Any

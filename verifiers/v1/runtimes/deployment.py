@@ -3,7 +3,14 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncIterator, Callable, Collection, Mapping, Sequence
+from collections.abc import (
+    AsyncIterator,
+    Awaitable,
+    Callable,
+    Collection,
+    Mapping,
+    Sequence,
+)
 from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass, field
 from typing import cast
@@ -155,6 +162,9 @@ class Deployment:
         self.hosts: dict[str, str] = {}
         """LAN hostnames of native services or tool servers on their own VMs."""
         self.harness_backend: RuntimeBackend | None = None
+        self._update_workspace_routes: Callable[[list[str]], Awaitable[None]] | None = (
+            None
+        )
         self.resources = AsyncExitStack()
         self._close_task: asyncio.Task[None] | None = None
 
@@ -277,9 +287,13 @@ class Deployment:
             self, routes, state_route, control_routes
         )
 
-    async def update_harness_routes(self, routes: list[str]) -> None:
-        """Update only the harness runtime's egress routes (e.g. after tunnel reroute)."""
+    async def update_harness_routes(
+        self, routes: list[str], *, control_routes: list[str] | None = None
+    ) -> None:
+        """Update harness egress routes and reserved workspace control routes."""
         assert self.harness_backend is not None
+        if control_routes is not None and self._update_workspace_routes is not None:
+            await self._update_workspace_routes(control_routes)
         await self.harness_backend.prepare_execution(routes)
 
     @property
