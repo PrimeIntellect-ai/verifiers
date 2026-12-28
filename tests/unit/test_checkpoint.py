@@ -6,7 +6,7 @@ import contextlib
 import pickle
 import time
 from types import SimpleNamespace
-from typing import Literal
+from typing import Any, Literal
 
 import verifiers.v1 as vf
 import verifiers.v1.agent as agent_module
@@ -76,6 +76,46 @@ def test_rewind_restores_info_with_state():
     trace.info = {"setup": "nonce", "scoring_skipped": "stale"}
     trace.rewind(checkpoint)
     assert trace.info == {"setup": "nonce"}
+
+
+class HistoryState(vf.State):
+    history: dict[str, Any]
+
+
+class HistoryTask(vf.Task[vf.TaskData, HistoryState]):
+    pass
+
+
+def history_checkpoint() -> tuple[vf.Trace, Checkpoint]:
+    trace = make_trace()
+    trace.state = HistoryState(history={"moves": [1]})
+    checkpoint = Checkpoint(
+        id="ck",
+        node=1,
+        snapshots={"workspace": vf.Snapshot(id="ck")},
+        session=held(trace),
+    )
+    trace.checkpoints.append(checkpoint)
+    return trace, checkpoint
+
+
+def test_rewind_isolates_nested_task_state_across_retries():
+    trace, checkpoint = history_checkpoint()
+    trace.rewind(checkpoint)
+    trace.state.history["moves"].append(2)
+    trace.rewind(checkpoint)
+    assert trace.state.history == {"moves": [1]}
+
+
+def test_open_restore_does_not_share_nested_state_with_saved_rollout():
+    trace, checkpoint = history_checkpoint()
+    saved = restorable(trace, checkpoint)
+    task = HistoryTask(vf.TaskData(idx=0, prompt="q"))
+    resumed, point = open_restore(saved, task)
+    resumed.state.history["moves"].append(2)
+    assert restore_entry(saved)["session"]["state"]["history"] == {"moves": [1]}
+    resumed.rewind(point)
+    assert resumed.state.history == {"moves": [1]}
 
 
 def test_rewind_keeps_the_dropped_turns_calls():

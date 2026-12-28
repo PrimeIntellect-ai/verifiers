@@ -641,7 +641,10 @@ def open_restore(data: dict[str, Any], task: Task) -> tuple[Trace, Checkpoint]:
     trace = Trace.model_validate(data)
     checkpoint = next(c for c in trace.checkpoints if c.id == saved["id"])
     assert checkpoint.session is not None
-    trace.state = state_cls(type(task)).model_validate(checkpoint.session["state"])
+    # A resumed attempt must not mutate the saved state via nested Any fields.
+    trace.state = state_cls(type(task)).model_validate(
+        copy.deepcopy(checkpoint.session["state"])
+    )
     # The owner saved it and offers it: it is restorable, also for a later retry.
     checkpoint.time.end = checkpoint.time.end or checkpoint.captured
     return trace, checkpoint
