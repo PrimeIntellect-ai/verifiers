@@ -19,7 +19,6 @@ from renderers.base import (
     MediaPlaceholder,
     ParsedResponse,
     ParsedToolCall,
-    RenderedTokens,
     ToolCallParseStatus,
 )
 
@@ -27,7 +26,6 @@ from verifiers.v1.clients.generate import (
     MalformedGenerateResponseError,
     OverlongPromptError,
     _content_part,
-    _has_media,
     _max_prompt_len_cache,
     _parse_compact_logprobs,
     _parse_completion_top_logprobs,
@@ -319,25 +317,6 @@ def test_top_logprobs_preserve_filtered_candidates(compact):
 
 
 class _FakeRenderer:
-    def render(self, messages, *, tools=None, add_generation_prompt=False):
-        assert messages == [{"role": "user", "content": "hi"}]
-        assert tools == [{"type": "function", "function": {"name": "echo"}}]
-        assert add_generation_prompt is True
-        # Populate the full attribution surface so the test can verify
-        # ``generate`` threads it through to the result dict unchanged.
-        return RenderedTokens(
-            token_ids=[1, 2, 3],
-            message_indices=[0, 0, -1],
-            sampled_mask=[False, False, False],
-            is_content=[False, True, False],
-            message_roles=["user"],
-        )
-
-    def render_ids(self, messages, *, tools=None, add_generation_prompt=False):
-        return self.render(
-            messages, tools=tools, add_generation_prompt=add_generation_prompt
-        ).token_ids
-
     def get_stop_token_ids(self):
         return [99]
 
@@ -408,8 +387,9 @@ class _FakeClient:
 
 def _run_generate(client, renderer=None, **kwargs):
     kwargs = {
-        "messages": [{"role": "user", "content": "hi"}],
         "model": "test-model",
+        "prompt_ids": [1, 2, 3],
+        "media": [],
         "tools": [{"type": "function", "function": {"name": "echo"}}],
         **kwargs,
     }
@@ -525,17 +505,6 @@ def test_generate_builds_request_body_and_parses_response(
     # Without engine usage, the counts come from the token ids.
     token_usage = {"prompt_tokens": 3, "completion_tokens": 2, "total_tokens": 5}
     assert result["usage"] == (usage or token_usage)
-    # Per-token attribution from the renderer surfaces on the result so
-    # downstream consumers (TrainClient → prime-rl) can
-    # build selective loss masks without a second render pass.
-    attr = result["prompt_attribution"]
-    assert attr is not None
-    assert isinstance(attr, RenderedTokens)
-    assert attr.token_ids == [1, 2, 3]
-    assert attr.is_content == [False, True, False]
-    assert attr.sampled_mask == [False, False, False]
-    assert attr.message_indices == [0, 0, -1]
-    assert attr.message_roles == ["user"]
     assert len(result["tool_calls"]) == 1
     tc = result["tool_calls"][0]
     assert tc.name == "echo"
@@ -543,104 +512,23 @@ def test_generate_builds_request_body_and_parses_response(
     assert tc.status == ToolCallParseStatus.OK
 
 
-class _ImageRenderer(_FakeRenderer):
-    is_multimodal = True
-
-    def render(self, messages, *, tools=None, add_generation_prompt=False):
-        media = MediaPlaceholder("image", 1, messages[0]["content"][1])
-        return RenderedTokens(token_ids=[1, 2, 3], media=[media])
-
-
-_IMAGE_URL = "data:image/png;base64,aW1hZ2U="
-_IMAGE_MESSAGES = [
-    {
-        "role": "user",
-        "content": [
-            {"type": "text", "text": "look"},
-            {"type": "image_url", "image_url": {"url": _IMAGE_URL}},
-        ],
-    }
-]
-
-
-@pytest.mark.parametrize("prompt_ids", [None, [1, 2, 3]])
-def test_generate_sends_raw_images(prompt_ids):
-    client = _FakeClient()
-    result = _run_generate(
-        client, _ImageRenderer(), messages=_IMAGE_MESSAGES, prompt_ids=prompt_ids
+def _image(offset, url):
+    return MediaPlaceholder(
+        "image", offset, {"type": "image_url", "image_url": {"url": url}}
     )
+
+
+def test_generate_sends_raw_images_in_the_given_order():
+    urls = ["https://a.invalid/b.png", "data:image/png;base64,aW1hZ2U="]
+    client = _FakeClient()
+    result = _run_generate(client, media=[_image(i, url) for i, url in enumerate(urls)])
     body = client.calls[0]["body"]
     assert body["token_ids"] == [1, 2, 3]
-    assert body["content_parts"] == [{"type": "image_url", "url": _IMAGE_URL}]
+    assert body["content_parts"] == [{"type": "image_url", "url": url} for url in urls]
     assert body["return_token_ids"] is True
     assert result["renderer_prompt_ids"] == [1, 2, 3]
     assert result["prompt_ids"] == [1, 2, 2, 3]
     assert result["mm_placeholders"] == {"image": [{"offset": 1, "length": 2}]}
-
-
-@pytest.mark.parametrize("given", ["nothing", "prompt", "prompt and media"])
-def test_images_are_sent_in_prompt_order(given):
-    """Some templates put tool results in the order of the calls."""
-    urls = [f"https://a.invalid/{name}.png" for name in "ab"]
-    messages = [
-        {"role": "tool", "content": [{"type": "image_url", "image_url": {"url": url}}]}
-        for url in urls
-    ]
-    media = [
-        MediaPlaceholder("image", offset, message["content"][0])
-        for offset, message in enumerate(reversed(messages))
-    ]
-
-    class Renderer(_FakeRenderer):
-        is_multimodal = True
-        renders = 0
-
-        def render(self, messages, *, tools=None, add_generation_prompt=False):
-            self.renders += 1
-            return RenderedTokens(token_ids=[1, 2, 3], media=media)
-
-    kwargs = {}
-    if given != "nothing":
-        # A bridge lists only the media of the new messages.
-        kwargs["prompt_ids"] = [1, 2, 3]
-        kwargs["prompt_attribution"] = RenderedTokens(
-            token_ids=[1, 2, 3], media=media[1:]
-        )
-    if given == "prompt and media":
-        kwargs["media"] = media
-    client, renderer = _FakeClient(), Renderer()
-    _run_generate(client, renderer, messages=messages, **kwargs)
-    assert client.calls[0]["body"]["content_parts"] == [
-        {"type": "image_url", "url": url} for url in reversed(urls)
-    ]
-    assert renderer.renders == (given != "prompt and media")
-
-
-@pytest.mark.parametrize("prompt_ids", [None, [1, 2, 3]])
-def test_media_that_the_model_does_not_support_are_not_sent(prompt_ids):
-    class Renderer(_ImageRenderer):
-        def render(self, messages, *, tools=None, add_generation_prompt=False):
-            raise NotImplementedError("does not support video")
-
-    client = _FakeClient()
-    with pytest.raises(NotImplementedError, match="does not support video"):
-        _run_generate(
-            client, Renderer(), messages=_IMAGE_MESSAGES, prompt_ids=prompt_ids
-        )
-    assert client.calls == []
-
-
-def test_generate_refuses_images_for_a_text_model():
-    client = _FakeClient()
-    with pytest.raises(NotImplementedError, match="_FakeRenderer does not support"):
-        _run_generate(client, messages=_IMAGE_MESSAGES)
-    assert client.calls == []
-
-
-def test_empty_media_keys_are_not_media():
-    """``Dataset.from_list`` adds the keys of the other parts, set to ``None``."""
-    assert not _has_media([{"role": "user", "content": [{"text": "a", "image": None}]}])
-    assert _has_media([{"role": "user", "content": [{"image": "a.png", "text": None}]}])
 
 
 _URL = "https://a.invalid/b"
@@ -820,52 +708,24 @@ def test_the_reasoning_state_is_passed_on(finish, reasoning_complete):
     assert result["content"] == ""
 
 
-@pytest.mark.parametrize("attribution", [None, RenderedTokens(token_ids=[11, 12])])
-def test_a_given_prompt_is_not_rendered(attribution):
-    """``prompt_attribution`` comes from the bridge, and is returned as it is."""
-
-    class Renderer(_FakeRenderer):
-        def render(self, *args, **kwargs):
-            raise AssertionError("There is a prompt already")
-
-        render_ids = render
-
-    client = _FakeClient()
-    result = _run_generate(
-        client, Renderer(), prompt_ids=[11, 12], prompt_attribution=attribution
-    )
-    assert client.calls[0]["body"]["token_ids"] == [11, 12]
-    assert result["prompt_ids"] == [11, 12]
-    assert result["prompt_attribution"] is attribution
-
-
 @pytest.mark.parametrize("images", [False, True])
 def test_a_prompt_that_is_too_long_is_not_sent(images):
-    client = _FakeClient()
-    kwargs = {"messages": _IMAGE_MESSAGES} if images else {}
-    renderer = _ImageRenderer() if images else _FakeRenderer()
-    with pytest.raises(OverlongPromptError) as error:
-        _run_generate(client, renderer, max_prompt_len=2, **kwargs)
-    assert (error.value.prompt_len, error.value.max_prompt_len) == (3, 2)
-    assert client.calls == []
-
-    _run_generate(client, renderer, max_prompt_len=3, **kwargs)
-    assert len(client.calls) == 1
-
-
-def test_the_engine_knows_the_longest_prompt():
     class Client(_FakeClient):
         async def get(self, path, *, cast_to):
             assert path == "/models"
-            cards = {"other": 999, "test-model": 2}
-            return {"data": [{"id": m, "max_model_len": n} for m, n in cards.items()]}
+            return {"data": [{"id": m, "max_model_len": n} for m, n in limits.items()]}
 
+    limits = {"other": 999, "too-short": 2, "long-enough": 3}
+    media = [_image(1, "https://a.invalid/b.png")] if images else []
     client = Client()
-    client.base_url = "http://knows-the-limit:8000/v1"
+    client.base_url = f"http://knows-the-limit-{images}:8000/v1"
     with pytest.raises(OverlongPromptError) as error:
-        _run_generate(client)
+        _run_generate(client, model="too-short", media=media)
     assert (error.value.prompt_len, error.value.max_prompt_len) == (3, 2)
     assert client.calls == []
+
+    _run_generate(client, model="long-enough", media=media)
+    assert len(client.calls) == 1
 
 
 def test_an_engine_without_models_has_no_limit():

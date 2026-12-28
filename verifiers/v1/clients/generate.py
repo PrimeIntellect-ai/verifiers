@@ -1,7 +1,7 @@
 """One turn against vLLM's /inference/v1/generate, the endpoint `TrainClient` samples from.
 
-messages → Renderer.render() → token IDs → POST /inference/v1/generate
-→ completion tokens → Renderer.parse_response() → structured message
+prompt token IDs → POST /inference/v1/generate → completion tokens
+→ Renderer.parse_response() → structured message
 """
 
 from __future__ import annotations
@@ -21,12 +21,9 @@ import numpy as np
 from openai import APIConnectionError, APIStatusError, AsyncOpenAI
 from renderers.base import (
     MediaPlaceholder,
-    Message,
-    RenderedTokens,
     Renderer,
     ToolCallParseStatus,
     ToolSpec,
-    is_multimodal,
 )
 
 from verifiers.v1.utils.logging import get_logger
@@ -40,14 +37,13 @@ VLLM_LOGPROB_SENTINEL = -9999.0
 
 
 class OverlongPromptError(Exception):
-    """The rendered prompt exceeds the engine's context window.
+    """The prompt exceeds the engine's context window.
 
-    Raised by :func:`generate` when the rendered token sequence is strictly
-    longer than the resolved cap — either an explicit ``max_prompt_len`` the
-    caller passed in, or the engine's ``max_model_len`` discovered via
-    ``GET /v1/models``. Caught client-side before the engine ever sees the
-    request, so callers route the failure to a deterministic policy (skip /
-    truncate / count) instead of round-tripping through an engine 4xx.
+    Raised by :func:`generate` when the prompt is strictly longer than the
+    engine's ``max_model_len``, discovered via ``GET /v1/models``. Caught
+    client-side before the engine ever sees the request, so callers route the
+    failure to a deterministic policy (skip / truncate / count) instead of
+    round-tripping through an engine 4xx.
     """
 
     def __init__(self, *, prompt_len: int, max_prompt_len: int) -> None:
@@ -571,19 +567,19 @@ async def generate(
     *,
     client: AsyncOpenAI,
     renderer: Renderer,
-    messages: list[Message],
     model: str,
-    prompt_ids: list[int] | None = None,
-    prompt_attribution: RenderedTokens | None = None,
-    media: list[MediaPlaceholder] | None = None,
+    prompt_ids: list[int],
+    media: list[MediaPlaceholder],
     tools: list[ToolSpec] | None = None,
     sampling_params: dict[str, Any] | None = None,
     cache_salt: str | None = None,
-    priority: int | None = None,
     extra_headers: dict[str, str] | None = None,
-    max_prompt_len: int | None = None,
 ) -> dict[str, Any]:
-    """Tokenize messages, call vLLM /inference/v1/generate, parse the response.
+    """Send a rendered prompt to vLLM's /inference/v1/generate and parse the response.
+
+    ``media`` are the images, audio and videos of the whole prompt, in its order.
+    A bridge lists only those of the new messages. ``renderer`` only decodes and
+    names the stop tokens here, which is safe outside of its pool slot.
 
     ``sampling_params`` is forwarded to vLLM, with ``stop_token_ids`` taken
     from the renderer and ``logprobs`` set to at least one for sampled-token
@@ -595,36 +591,24 @@ async def generate(
     the extension can still return native JSON. Sampled-only requests keep the
     native path by default.
 
-    Pass ``prompt_ids`` to skip rendering and use a prebuilt token sequence.
-    Pair it with ``prompt_attribution`` (a :class:`RenderedTokens` whose
-    ``token_ids`` match the passed-in ``prompt_ids``) to carry the renderer's
-    per-token attribution (``is_content`` / ``sampled_mask`` /
-    ``message_indices`` / ``message_roles``) into the result without
-    re-rendering. Pass ``media`` too: the images, audio and videos of the
-    whole prompt, in its order. Without it, messages with a list as content
-    are rendered here to find them.
-
     vLLM processes images, audio and videos. The request has them as
     ``content_parts``, in the order of their tokens in the prompt. vLLM returns
     the prompt with as many tokens for each as the model needs, and where
     those are.
 
-    ``max_prompt_len`` controls the pre-flight overflow check. When the
-    rendered prompt is strictly longer than the cap, the request is never
-    sent and ``OverlongPromptError`` is raised. If ``max_prompt_len`` is
-    ``None`` (the default), the cap is auto-discovered once per
-    ``(base_url, model)`` via ``GET /v1/models`` (vLLM's
-    ``ModelCard.max_model_len`` extension); engines that don't expose it
-    cache a ``None`` cap and the pre-flight silently disables. Engine 4xx
-    that still slip through propagate raw — converting them into a domain
-    error is the calling client's job (its error shape is engine-specific).
+    A prompt that is strictly longer than the engine's ``max_model_len`` is
+    never sent: ``OverlongPromptError`` is raised. The limit is read once per
+    ``(base_url, model)`` via ``GET /v1/models``. Engines that don't expose it
+    have no pre-flight check. Engine 4xx that still slip through propagate raw —
+    converting them into a domain error is the calling client's job (its error
+    shape is engine-specific).
     Only vLLM knows the length of a prompt with images. The pre-flight counts
     one token for each, so such a prompt can pass and still be too long.
 
     Returns a dict with: request_id, prompt_ids, renderer_prompt_ids,
     mm_placeholders, completion_ids, completion_logprobs, content,
     reasoning_content, tool_calls, finish_reason, routed_experts,
-    sampler_support, weight_versions, prompt_attribution.
+    sampler_support, weight_versions.
     ``completion_logprobs`` is a float32 numpy array, one value per completion
     token: vLLM samples in float32, so the packed form decodes without a copy
     and the JSON forms narrow losslessly.
@@ -640,42 +624,9 @@ async def generate(
     mask when the engine returned them. Otherwise, when ``sampling_params["logprobs"]``
     is a positive int, the rows are that many top candidates of the sampler's
     distribution, independent of the sampled token and full-vocabulary normalized.
-
-    ``prompt_attribution`` is the renderer's :class:`RenderedTokens` for
-    the prompt — either the one this call computed via
-    ``renderer.render(...)`` or the one the caller threaded in alongside
-    ``prompt_ids``. Carries ``token_ids``, ``message_indices``,
-    ``sampled_mask``, ``is_content`` and ``message_roles``, so downstream
-    consumers (``TrainClient`` → prime-rl) can build loss masks
-    (``content_mask_for_roles({"tool"})`` for SFT-on-tool-body,
-    ``sampled_mask`` for RL trainable spans) without a second render
-    pass. ``None`` when the caller passed pre-built ``prompt_ids``
-    without attribution.
     """
-    if not is_multimodal(renderer) and _has_media(messages):
-        raise NotImplementedError(
-            f"{type(renderer).__name__} does not support images, audio or videos"
-        )
-
-    # Only a render knows the order of the media. Some templates sort tool results.
-    if prompt_ids is None:
-        prompt_attribution = renderer.render(
-            messages, tools=tools, add_generation_prompt=True
-        )
-        prompt_ids = prompt_attribution.token_ids
-        media = prompt_attribution.media
-    elif (
-        media is None
-        and is_multimodal(renderer)
-        and any(isinstance(message.get("content"), list) for message in messages)
-    ):
-        # ``prompt_attribution`` lists only the new media if it is from a bridge.
-        media = renderer.render(messages, tools=tools).media
-    content_parts = [_content_part(placeholder) for placeholder in media or ()]
-    prompt_ids = list(prompt_ids)
-
-    if max_prompt_len is None:
-        max_prompt_len = await _resolve_max_prompt_len(client, model)
+    content_parts = [_content_part(placeholder) for placeholder in media]
+    max_prompt_len = await _resolve_max_prompt_len(client, model)
     if max_prompt_len is not None and len(prompt_ids) > max_prompt_len:
         raise OverlongPromptError(
             prompt_len=len(prompt_ids), max_prompt_len=max_prompt_len
@@ -707,8 +658,6 @@ async def generate(
         body["return_token_ids"] = True
     if cache_salt is not None:
         body["cache_salt"] = cache_salt
-    if priority is not None:
-        body["priority"] = priority
 
     # /inference/v1/generate is mounted at the server root, not under /v1
     # like the OpenAI-compatible endpoints. Build an absolute URL so the
@@ -807,22 +756,7 @@ async def generate(
         "reasoning_complete": parsed.reasoning_complete,
         "routed_experts": routed_experts,
         "weight_versions": choice.get("weight_versions"),
-        # The renderer's per-token attribution for the prompt — either
-        # the RenderedTokens computed here via renderer.render(...) or
-        # the one threaded in by the caller alongside prompt_ids (the
-        # bridge path). Lets downstream consumers (``TrainClient`` →
-        # prime-rl) build SFT-on-tool-body and other selective loss
-        # masks without a second render pass. ``None`` when the caller
-        # passed prompt_ids without attribution.
-        "prompt_attribution": prompt_attribution,
     }
-
-
-_MEDIA_TYPES = {
-    *("image", "image_url", "input_image"),
-    *("audio", "audio_url", "input_audio"),
-    *("video", "video_url"),
-}
 
 
 def _token_usage(prompt_ids: list[int], completion_ids: list[int]) -> dict[str, int]:
@@ -839,17 +773,6 @@ def _media_url(source: Any) -> Any:
     if isinstance(source.get("data"), str):  # OpenAI's ``input_audio``
         return f"data:audio/{source.get('format', 'wav')};base64,{source['data']}"
     return source.get("url")
-
-
-def _has_media(messages: list[Message]) -> bool:
-    return any(
-        part.get("type") in _MEDIA_TYPES
-        or (part.get("type") is None and any(part.get(key) for key in _MEDIA_TYPES))
-        for message in messages
-        if isinstance(content := message.get("content"), list)
-        for part in content
-        if isinstance(part, Mapping)
-    )
 
 
 def _content_part(media: MediaPlaceholder) -> dict[str, Any]:
