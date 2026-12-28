@@ -1228,30 +1228,38 @@ class Trace(BaseModel, Generic[DataT, StateT, AgentConfigT]):
         span = self.timing.agent
         if not span.end:
             return
-        # A restored trace keeps the calls and checkpoints of the attempts before
-        # this span.
-        calls = sum(
-            call.time.duration for call in self.calls if call.time.start >= span.start
-        )
-        held = sum(c.held for c in self.checkpoints if c.captured >= span.start)
-        overlap = sum(
-            max(
-                0.0,
-                min(call.time.end, c.time.start + c.held)
-                - max(call.time.start, c.time.start),
-            )
+
+        def covered(intervals: list[tuple[float, float]]) -> float:
+            """Wall time covered by at least one interval inside this agent span."""
+            intervals.sort()
+            cursor = span.start
+            total = 0.0
+            for start, end in intervals:
+                end = min(end, span.end)
+                start = max(start, cursor)
+                if end > start:
+                    total += end - start
+                    cursor = end
+            return min(total, span.duration)
+
+        # Exclude prior attempts on restored traces. Checkpoint holds take
+        # priority over model calls, so subtract the union of holds
+        # once, even if multiple concurrent branches were waiting on the model.
+        intervals = [
+            (c.time.start, c.time.start + c.held)
             for c in self.checkpoints
             if c.captured >= span.start and c.held
+        ]
+        held = covered(intervals)
+        intervals.extend(
+            (call.time.start, call.time.end)
             for call in self.calls
             if call.time.start >= span.start
         )
-        span.checkpoint.duration = min(held, span.duration)
-        span.model.duration = min(
-            max(0.0, calls - overlap), span.duration - span.checkpoint.duration
-        )
-        span.harness.duration = (
-            span.duration - span.model.duration - span.checkpoint.duration
-        )
+        busy = covered(intervals)
+        span.checkpoint.duration = held
+        span.model.duration = max(0.0, busy - held)
+        span.harness.duration = span.duration - busy
 
     def record_timeout(self, stage: str) -> None:
         """Record a stage deadline's expiry, and stop the trace as `<stage>_timeout`.

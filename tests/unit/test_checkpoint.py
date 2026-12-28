@@ -131,6 +131,39 @@ def test_restored_span_counts_only_its_own_calls():
     assert trace.timing.agent.harness.duration == 15.0
 
 
+def test_parallel_calls_count_wall_time_once_even_out_of_order():
+    trace = make_trace()
+    span = trace.timing.agent
+    span.start, span.end = 100.0, 120.0
+    # A restored call, nested and overlapping branches, and a call crossing the end.
+    for start, end in [(90, 98), (106, 108), (105, 112), (102, 109), (118, 122)]:
+        trace.calls.append(ModelCall(time=TimeSpan(start=start, end=end)))
+    trace.split_agent_time()
+    assert span.model.duration == 12.0
+    assert span.harness.duration == 8.0
+
+
+def test_checkpoint_takes_priority_over_parallel_calls():
+    trace = make_trace()
+    span = trace.timing.agent
+    span.start, span.end = 100.0, 120.0
+    for start, end in [(101, 111), (105, 114)]:
+        trace.calls.append(ModelCall(time=TimeSpan(start=start, end=end)))
+    trace.checkpoints.append(
+        Checkpoint(
+            id="hold",
+            snapshots={"workspace": vf.Snapshot(id="hold")},
+            time=TimeSpan(start=106.0),
+            captured=107.0,
+            held=2.0,
+        )
+    )
+    trace.split_agent_time()
+    assert span.checkpoint.duration == 2.0
+    assert span.model.duration == 11.0
+    assert span.harness.duration == 7.0
+
+
 def test_agent_time_splits_off_the_checkpoint_hold():
     trace = make_trace()
     trace.timing.agent.start, trace.timing.agent.end = 100.0, 120.0
