@@ -5217,7 +5217,7 @@ requires-dist = [
     { name = "openenv", marker = "extra == 'openenv'", specifier = ">=0.4.1" },
     { name = "prime-pydantic-config", extras = ["toml"], specifier = ">=0.4.3" },
     { name = "prime-sandboxes", specifier = ">=0.5.20" },
-    { name = "prime-tunnel", specifier = ">=0.1.17" },
+    { name = "prime-tunnel", specifier = ">=0.1.19" },
     { name = "pydantic", specifier = ">=2.12.3" },
     { name = "renderers", extras = ["multimodal"], specifier = ">=0.4.2.dev38" },
     { name = "tenacity", specifier = ">=8.5.0" },
