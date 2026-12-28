@@ -224,18 +224,20 @@ publish() {
     while ! mkdir "$lock" 2>/dev/null; do
         ready "$@" && return 0
         n=$((n + 1))
-        [ "$n" -ge 300 ] && break
+        if [ "$n" -ge 1200 ]; then
+            ready "$@" && return 0
+            echo "timed out waiting for worker publish lock $lock" >&2
+            exit 1
+        fi
         sleep 0.1
     done
-    [ -d "$lock" ] && [ "$n" -lt 300 ] && own_lock=1
+    own_lock=1
     if ! ready "$@"; then
         if [ -e "$target" ]; then mv "$target" "$scratch/stale"; fi
         mv "$stage" "$(dirname "$target")/" || ready "$@"
     fi
-    if [ "$own_lock" = 1 ]; then
-        rmdir "$lock" 2>/dev/null || true
-        own_lock=0
-    fi
+    rmdir "$lock" 2>/dev/null || true
+    own_lock=0
 }
 """
 

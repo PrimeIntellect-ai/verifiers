@@ -450,8 +450,9 @@ class Harness(ABC, Generic[ConfigT]):
             if getattr(env.workspace.backend, "SUPPORTS_USER_SWITCHING", False)
             else env.workspace
         )
+        has_entries = bool(uploads or empty_dirs)
         await self._write_skill_entries([target], uploads, scripts, empty_dirs)
-        if uploads or empty_dirs:
+        if has_entries:
             chmod = await target.run(["chmod", "-R", "a+rX", "--", path], {})
             if chmod.exit_code:
                 raise HarnessError(

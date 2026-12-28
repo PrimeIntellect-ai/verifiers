@@ -98,7 +98,9 @@ class NetworkPolicyConfig(BaseConfig):
             # Empty allowlists and wildcard blocks both mean framework-only access.
             self.allow = []
             self.block = ["*"]
-        elif self.allow != ["*"] and self.block:
+        elif "*" in self.allow:
+            self.allow = ["*"]
+        elif self.block:
             raise ValueError(
                 "non-empty concrete allow and block egress lists are mutually exclusive"
             )
