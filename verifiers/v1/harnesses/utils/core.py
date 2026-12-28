@@ -58,7 +58,7 @@ if TYPE_CHECKING:
         bound_tool_message,
         compactable,
         discover_threshold,
-        estimated_tokens,
+        estimated_content_tokens,
         is_context_overflow,
     )
     from verifiers.v1.harnesses.utils.mcp import call_mcp, connect_mcp  # noqa: TC004
@@ -842,8 +842,8 @@ async def run_chat_loop(
                 if decision["action"] == "deny":
                     denied = bound_tool_message(decision["message"])
                     messages.append(denied)
-                    tool_result_tokens += estimated_tokens(
-                        str(denied.get("content", ""))
+                    tool_result_tokens += estimated_content_tokens(
+                        denied.get("content")
                     )
                     continue
             try:
@@ -880,7 +880,7 @@ async def run_chat_loop(
             tool_message["content"] = content
             tool_message = bound_tool_message(tool_message)
             messages.append(tool_message)
-            tool_result_tokens += estimated_tokens(str(tool_message["content"]))
+            tool_result_tokens += estimated_content_tokens(tool_message["content"])
         if compactor.reached(completion, tool_result_tokens) and compactable(messages):
             messages = await compactor.compact(messages)
 
