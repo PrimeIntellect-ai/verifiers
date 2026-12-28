@@ -130,6 +130,15 @@ def test_timeout_closes_the_pipes(monkeypatch, length):
     assert gone(length)
 
 
+def test_timeout_argument_overrides_the_default(length):
+    ticker = f"import time\nwhile True: print({length}, flush=True); time.sleep(0.05)"
+    start = time.monotonic()
+    out = PROGRAM["run_bash"](f'python3 -c "{ticker}"; true', 1)
+    assert out.endswith("timed out after 1 seconds")
+    assert time.monotonic() - start < 2
+    assert gone(length)
+
+
 def test_runtime_reaping_the_program_stops_its_jobs(tmp_path, new_length):
     # The subprocess runtime kills the chat program's process group on cancel.
     job, in_flight = new_length(), new_length()

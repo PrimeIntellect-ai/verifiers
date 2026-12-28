@@ -220,6 +220,7 @@ class _BashOutput:
 
 
 BASH_TIMEOUT = 3600
+"""Default seconds a bash command may run before it is killed; see `--bash-timeout`."""
 
 EXIT_GRACE = 0.5
 """Seconds to keep reading after bash exits, e.g. for a process substitution."""
@@ -261,7 +262,10 @@ def _drain_in_background(fd: int) -> None:
             os.close(copy)
 
 
-def run_bash(command: str) -> str:
+def run_bash(command: str, timeout: float | None = None) -> str:
+    # Resolved at call time, so the module default can still be changed.
+    if timeout is None:
+        timeout = BASH_TIMEOUT
     held_open = False
     try:
         with subprocess.Popen(
@@ -271,7 +275,7 @@ def run_bash(command: str) -> str:
             stderr=subprocess.PIPE,
         ) as process:
             stdout, stderr = _BashOutput(), _BashOutput()
-            deadline = time.monotonic() + BASH_TIMEOUT
+            deadline = time.monotonic() + timeout
             exited = None
             try:
                 with selectors.DefaultSelector() as selector:
@@ -284,9 +288,7 @@ def run_bash(command: str) -> str:
                             exited = now
                         if exited is None:
                             if now >= deadline:
-                                raise subprocess.TimeoutExpired(
-                                    process.args, BASH_TIMEOUT
-                                )
+                                raise subprocess.TimeoutExpired(process.args, timeout)
                             wait = min(deadline - now, 0.1)
                         elif now - exited < EXIT_GRACE:
                             # A process bash did not wait for may still be writing.
@@ -858,7 +860,7 @@ async def run_chat_loop(
                     content = await call_mcp(servers, dispatch, name, tool_args)
                 elif name == "bash" and args.bash:
                     content = await asyncio.to_thread(
-                        run_bash, tool_args.get("command", "")
+                        run_bash, tool_args.get("command", ""), args.bash_timeout
                     )
                 elif name == "edit" and args.edit:
                     content = await asyncio.to_thread(
@@ -905,6 +907,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--mcp-config", default="")
     parser.add_argument("--tool-interception-url", default="")
     parser.add_argument("--bash", action="store_true")
+    parser.add_argument("--bash-timeout", type=float, default=None)
     parser.add_argument("--compaction", action="store_true")
     parser.add_argument("--summarize-at-tokens", type=int)
     parser.add_argument("--compaction-attempts", type=int, default=COMPACTION_ATTEMPTS)
