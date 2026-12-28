@@ -27,6 +27,8 @@ from verifiers.v1.dialects.base import (
     RequestFilter,
     StreamParser,
     append_user_notice,
+    openai_error_status,
+    openai_stream_error,
     parse_sse_event,
     provider_domains,
     terminal_sse_payload,
@@ -286,16 +288,9 @@ def response_from_wire(response: OpenAIResponse) -> Response:
         code = error.get("code") if isinstance(error, dict) else None
         message = error.get("message") if isinstance(error, dict) else None
         detail = ": ".join(str(value) for value in (status, code, message) if value)
-        status_code = (
-            429
-            if code in ("rate_limit_exceeded", "rate_limit_error")
-            else 400
-            if code in ("invalid_prompt", "context_length_exceeded")
-            else 502
-        )
         raise model_error(
             f"upstream Responses request did not complete: {detail}",
-            status_code=status_code,
+            status_code=openai_error_status(error),
         )
     message = fold_assistant(data.get("output"))
     finish: FinishReason = (
@@ -334,8 +329,16 @@ class ResponsesStreamParser(StreamParser):
 
     def __init__(self) -> None:
         self.events: deque[bytes] = deque(maxlen=2)
-        self.feed = self.events.append
         self.terminal_events: tuple[bytes, ...] | None = None
+
+    def feed(self, raw: bytes) -> None:
+        if self.terminal_events is not None:
+            return
+        # A bare error can end the stream without a response.failed event.
+        event = terminal_sse_payload(raw, (b'"error"',))
+        if event.get("type") == "error":
+            raise openai_stream_error(event.get("error") or event)
+        self.events.append(raw)
 
     def on_done(self) -> None:
         # Freeze the terminal tail before later relay chunks can evict it.

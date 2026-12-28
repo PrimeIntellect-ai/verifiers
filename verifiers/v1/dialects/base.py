@@ -29,6 +29,7 @@ from verifiers.v1.configs.runtime import (
     intersect_network_hosts,
 )
 from verifiers.v1.configs.sampling import SamplingConfig
+from verifiers.v1.errors import ProviderError
 from verifiers.v1.types import Request, Response
 from verifiers.v1.utils.logging import get_logger
 from verifiers.v1.utils.network import parse_network_rule
@@ -244,6 +245,32 @@ def _error_type(status_code: int) -> str:
     if status_code == 429:
         return "rate_limit_error"
     return "server_error" if status_code >= 500 else "invalid_request_error"
+
+
+def openai_error_status(error: object) -> int:
+    """Recover the HTTP status from an OpenAI-compatible error inside a 200 reply."""
+    if not isinstance(error, dict):
+        return 502
+    for field in ("code", "status", "status_code"):
+        value = str(error.get(field))
+        if re.fullmatch(r"[45][0-9]{2}", value):
+            return int(value)
+    code = error.get("code") or error.get("type")
+    if code in ("rate_limit_exceeded", "rate_limit_error"):
+        return 429
+    if code in ("invalid_prompt", "context_length_exceeded", "invalid_request_error"):
+        return 400
+    return 502
+
+
+def openai_stream_error(error: object) -> ProviderError:
+    message = error
+    if isinstance(error, dict):
+        message = error.get("message") or error.get("detail") or error.get("code")
+    return ProviderError(
+        f"upstream stream failed: {message or 'unknown error'}",
+        status_code=openai_error_status(error),
+    )
 
 
 def has_sse_data(raw: bytes) -> bool:
