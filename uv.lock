@@ -4300,7 +4300,7 @@ wheels = [
 
 [[package]]
 name = "renderers"
-version = "0.4.2.dev26"
+version = "0.4.2.dev38"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "jinja2" },
@@ -4311,14 +4311,13 @@ dependencies = [
     { name = "prime-pydantic-config" },
     { name = "tiktoken" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/bc/8c/02357d94b3406e3d3231a8cbdc95f2faefdbfb88fc13a40d0456da8eac81/renderers-0.4.2.dev26.tar.gz", hash = "sha256:56bee18d583486ab2d4b575ac182807f633c0c2de9e4f215a2155c41a6357b26", size = 629414, upload-time = "2026-12-22T08:02:36.894Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/3d/6c/4f0345aebd99637de7fe0deddedee706ff43b2fb0b9bcf9a18f591a9008d/renderers-0.4.2.dev38.tar.gz", hash = "sha256:214ea3f8b1844c94c5ed933256c874a09ac40661ed5db3138958dded25309061", size = 508264, upload-time = "2026-12-28T08:18:09.385Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/23/c3/c8b09f6cd9350a6e417e795a9ffbaa55d164eb454c0b0a2df72754747159/renderers-0.4.2.dev26-py3-none-any.whl", hash = "sha256:fae14cab8ec5a67dbfccebe51351e810a0d1769bffdc5d36a378d12a570539c8", size = 264449, upload-time = "2026-12-22T08:02:35.354Z" },
+    { url = "https://files.pythonhosted.org/packages/b3/13/0c472da08340e7f392fd41a8dbb9ea44cb38979e58bfd7cdf4f977c1c472/renderers-0.4.2.dev38-py3-none-any.whl", hash = "sha256:684e49512f89637fb824a2586911d67af395f1342a440cb076e4d63523ab5b4b", size = 239086, upload-time = "2026-12-28T08:18:07.98Z" },
 ]
 
 [package.optional-dependencies]
 multimodal = [
-    { name = "pillow" },
     { name = "transformers" },
 ]
 
@@ -5220,7 +5219,7 @@ requires-dist = [
     { name = "prime-sandboxes", specifier = ">=0.5.20" },
     { name = "prime-tunnel", specifier = ">=0.1.17" },
     { name = "pydantic", specifier = ">=2.12.3" },
-    { name = "renderers", extras = ["multimodal"], specifier = ">=0.4.2.dev26" },
+    { name = "renderers", extras = ["multimodal"], specifier = ">=0.4.2.dev38" },
     { name = "tenacity", specifier = ">=8.5.0" },
     { name = "textarena", marker = "extra == 'ta'", specifier = "==0.7.4" },
     { name = "tomli-w", specifier = ">=1.0.0" },

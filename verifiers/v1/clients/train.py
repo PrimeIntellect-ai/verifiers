@@ -12,16 +12,16 @@ import numpy as np
 from openai import OpenAIError
 from openai.types import CompletionUsage
 from renderers import (
-    OverlongPromptError,
     RenderedTokens,
     Renderer,
     RendererConfig,
     render_order,
 )
-from renderers.base import ToolCallParseStatus, is_multimodal
+from renderers.base import MediaPlaceholder, ToolCallParseStatus, is_multimodal
 
 from verifiers.v1.clients.base import build_async_openai
 from verifiers.v1.clients.client import SESSION_ID_HEADER, Client
+from verifiers.v1.clients.generate import OverlongPromptError, generate
 from verifiers.v1.configs.client import TrainClientConfig
 from verifiers.v1.configs.sampling import SamplingConfig
 from verifiers.v1.dialects import FINISH_REASONS, ChatDialect, Dialect
@@ -119,7 +119,7 @@ def response_from_generate(
     bridged_turn: PendingTurn | None = None,
     mm_token_type_id_map: dict[int, int] | None = None,
 ) -> Response:
-    """Parse a `renderers.client.generate` result dict into a typed `Response`,
+    """Parse a `generate` result dict into a typed `Response`,
     mirroring `dialects.chat.response_from_wire` (plus the token encoding)."""
     finish: FinishReason = (
         result["finish_reason"]
@@ -437,8 +437,6 @@ class TrainClient(Client):
             request = dialect.parse_request(body)
             prompt = request.messages
             tools = request.tools
-        from renderers.client import generate
-
         wire_tools = [tool_to_wire(t) for t in tools] if tools else None
         wire_messages = [message_to_wire(m) for m in prompt]
         wire_tail = [message_to_wire(m) for m in turn.tail] if turn is not None else []
@@ -467,14 +465,7 @@ class TrainClient(Client):
                 raise NotImplementedError(
                     f"{type(renderer).__name__} does not support images"
                 )
-            # vLLM processes the images. Renderers without this option never do it.
-            render_kwargs = (
-                {"process_multimodal": False}
-                if has_images
-                and getattr(renderer, "supports_process_multimodal", False)
-                else {}
-            )
-            bridge_kwargs = dict(render_kwargs)
+            bridge_kwargs: dict[str, Any] = {}
             if getattr(renderer, "supports_previous_tool_call_ids", False):
                 # Templates that order tool results by the assistant's calls need the call
                 # IDs, which the sampled tokens do not carry.
@@ -506,19 +497,21 @@ class TrainClient(Client):
                     )
 
             # Render here (encode-side, so through the slot) rather than inside `generate`:
-            # handed prebuilt prompt_ids, generate's own renderer touches are decode-side
-            # and stop-id reads, safe on a bare renderer without lock or thread hop.
-            if prompt_ids is None:
-                rendered = await slot.run(
-                    lambda: renderer.render(
-                        wire_messages,
-                        tools=wire_tools,
-                        add_generation_prompt=True,
-                        **render_kwargs,
-                    )
+            # handed prebuilt prompt_ids and media, generate's own renderer touches are
+            # decode-side and stop-id reads, safe on a bare renderer without lock or thread hop.
+            def render() -> RenderedTokens:
+                return renderer.render(
+                    wire_messages, tools=wire_tools, add_generation_prompt=True
                 )
-                prompt_ids = rendered.token_ids
-                prompt_attribution = rendered
+
+            media: list[MediaPlaceholder] = []
+            if prompt_ids is None:
+                prompt_attribution = await slot.run(render)
+                prompt_ids = prompt_attribution.token_ids
+                media = prompt_attribution.media
+            elif has_images:
+                # A bridge lists only the images of the tail; the engine needs all of them.
+                media = (await slot.run(render)).media
 
             try:
                 result = await generate(
@@ -528,13 +521,13 @@ class TrainClient(Client):
                     model=model,
                     prompt_ids=prompt_ids,
                     prompt_attribution=prompt_attribution,
+                    media=media,
                     tools=wire_tools,
                     sampling_params=sampling_params,
                     cache_salt=cache_salt,
                     extra_headers={SESSION_ID_HEADER: session_id}
                     if session_id
                     else None,
-                    **render_kwargs,
                 )
             except OverlongPromptError as e:
                 # The renderer's pre-flight overflow never reached the provider: a
