@@ -9,7 +9,7 @@ from types import SimpleNamespace
 
 import httpx
 import pytest
-from prime_tunnel import TunnelGoneError
+from prime_tunnel import TunnelClient, TunnelGoneError, TunnelTimeoutError
 
 from verifiers.v1.configs.interception import (
     InterceptionServerConfig,
@@ -66,6 +66,47 @@ async def test_held_tunnel_is_kept_serving_and_stopped_on_exit(tunnel):
         assert FakeClient.instance.health_paths == [HEALTH_PATH]
         assert FakeClient.instance.stops == 0
     assert FakeClient.instance.stops == 1
+
+
+@pytest.fixture
+def starts(tunnel, monkeypatch):
+    """Make every start raise `starts.error`, and count them."""
+    state = SimpleNamespace(count=0, error=None)
+
+    async def start(self):
+        state.count += 1
+        raise state.error
+
+    async def no_wait(_):
+        pass
+
+    monkeypatch.setattr(FakeClient, "start", start)
+    monkeypatch.setattr("tenacity.asyncio._portable_async_sleep", no_wait)
+    return state
+
+
+async def test_create_request_that_timed_out_is_not_retried(tunnel, starts):
+    def time_out(request):
+        raise httpx.ReadTimeout("slow", request=request)
+
+    sdk = TunnelClient(api_key="test")
+    sdk._client = httpx.AsyncClient(transport=httpx.MockTransport(time_out))
+    with pytest.raises(TunnelTimeoutError) as raised:
+        await sdk.create_tunnel(local_port=1234)
+    starts.error = raised.value
+
+    with pytest.raises(TunnelError, match="Request timed out"):
+        async with tunnel.expose(1234):
+            pass
+    assert starts.count == 1
+
+
+async def test_frpc_that_was_slow_to_connect_is_retried(tunnel, starts):
+    starts.error = TunnelTimeoutError("Tunnel connection timed out after 30.0s")
+    with pytest.raises(TunnelError, match="connection timed out"):
+        async with tunnel.expose(1234):
+            pass
+    assert starts.count == 4
 
 
 async def test_gone_tunnel_reports_once_and_is_still_stopped_on_exit(
