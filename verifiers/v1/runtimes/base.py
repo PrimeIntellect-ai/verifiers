@@ -8,6 +8,7 @@ import base64
 import contextlib
 import io
 import logging
+import os
 import shlex
 import time
 import uuid
@@ -232,14 +233,27 @@ def parse_gpu(gpu: str | None) -> tuple[str | None, int]:
 # shielded against cancellation. If the loop exits before teardown finishes, a
 # synchronous atexit hook cleans up any runtimes still tracked in `_LIVE`.
 _LIVE: weakref.WeakSet[RuntimeBackend] = weakref.WeakSet()
+_AFTER_CLEANUP: set[tuple[int, Callable[[], None]]] = set()
 _atexit_armed = False
 
 
 def register(backend: RuntimeBackend) -> None:
     """Track a runtime so the atexit hook can free it if a signal cuts its `finally` short.
     Weak, so a finished rollout's runtime drops out on its own; arms the hook once."""
-    global _atexit_armed
     _LIVE.add(backend)
+    _arm_atexit()
+
+
+def register_after_cleanup(callback: Callable[[], None]) -> Callable[[], None]:
+    """Run after runtime cleanup in this process. Return an unregister function."""
+    entry = (os.getpid(), callback)
+    _AFTER_CLEANUP.add(entry)
+    _arm_atexit()
+    return lambda: _AFTER_CLEANUP.discard(entry)
+
+
+def _arm_atexit() -> None:
+    global _atexit_armed
     if not _atexit_armed:
         _atexit_armed = True
         atexit.register(cleanup_at_exit)
@@ -252,6 +266,10 @@ def cleanup_at_exit() -> None:
     for backend in list(_LIVE):
         with contextlib.suppress(Exception):
             backend.cleanup()
+    for owner, callback in list(_AFTER_CLEANUP):
+        if owner == os.getpid():
+            with contextlib.suppress(Exception):
+                callback()
 
 
 class BaseRuntimeInfo(BaseConfig):
@@ -647,13 +665,14 @@ class RuntimeBackend(ABC):
         # including a nested judge, must retain every live evaluator endpoint.
         hosts = set()
         fields = network_fields(policy)
+        wildcard = "*" in policy.allow
         for _, routes in self._workspace_routes.values():
             for route in routes:
                 parsed = urlsplit(route)
                 scheme, host = parsed.scheme, parsed.hostname
                 if scheme not in ("http", "https") or not host:
                     raise SandboxError("workspace has an invalid control-plane route")
-                if policy.allow == ["*"]:
+                if wildcard:
                     if not host.endswith(".sandbox.internal"):
                         hosts.add(host)
                 else:
@@ -662,7 +681,7 @@ class RuntimeBackend(ABC):
                         raise SandboxError(
                             "task network allowlist includes a framework endpoint"
                         )
-        if policy.allow == ["*"]:
+        if wildcard:
             fields["block"] = list(dict.fromkeys([*policy.block, *sorted(hosts)]))
         effective = type(self.config).model_validate(self.config.model_dump() | fields)
         if effective.network_restricted:

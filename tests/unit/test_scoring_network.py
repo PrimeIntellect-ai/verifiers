@@ -4,6 +4,7 @@ its provider for."""
 
 import asyncio
 from typing import cast
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -12,6 +13,7 @@ from verifiers.v1 import grading
 from verifiers.v1.configs.scoring import resolve_scoring
 from verifiers.v1.errors import SandboxError, TaskError
 from verifiers.v1.grading import grade_submission, scoring_network
+from verifiers.v1.runtimes import DockerBackend
 from verifiers.v1.runtimes.base import RuntimeBackend
 from verifiers.v1.runtimes.runtime import Runtime
 from verifiers.v1.utils.compile import resolve_runtime_config
@@ -57,6 +59,24 @@ class Backend:
 
     async def prepare_execution(self, routes, network=None):
         self.calls.append((routes, None if network is None else network.allow))
+
+
+async def test_workspace_wildcard_keeps_control_plane_blocked(monkeypatch):
+    backend = DockerBackend(vf.DockerConfig())
+    monkeypatch.setattr(backend, "prepare_execution", AsyncMock())
+    policy = vf.NetworkPolicyConfig(allow=["example.com", "*"], block=["blocked.org"])
+    assert policy.allow == ["*"]
+    # A caller can extend a validated list before using the workspace.
+    policy.allow.append("example.com")
+    routes = ["https://api.example.org", "http://worker.sandbox.internal:8000"]
+    async with backend.workspace_network(policy, routes, borrowed=False):
+        assert backend.info.allow == ["*"]
+        assert backend.info.block == ["blocked.org", "api.example.org"]
+    with pytest.raises(SandboxError, match="framework endpoint"):
+        async with backend.workspace_network(
+            PYPI, ["https://pypi.org"], borrowed=False
+        ):
+            pytest.fail("a concrete allowlist must exclude the evaluator")
 
 
 async def test_set_network_enforces_a_policy_or_lifts_it():

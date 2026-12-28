@@ -2,14 +2,16 @@
 
 import asyncio
 import math
+import subprocess
 import time
 import uuid
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 
 from verifiers.v1.configs.runtime import DockerConfig
 from verifiers.v1.errors import SandboxError
 from verifiers.v1.runtimes.backends.docker import DockerBackend, _checked
+from verifiers.v1.runtimes.base import register_after_cleanup
 from verifiers.v1.utils.aio import run_shielded
 from verifiers.v1.utils.logging import get_logger
 from verifiers.v1.utils.scope import run_scope
@@ -99,6 +101,42 @@ async def _try_lock(owner: str) -> dict[str, str]:
         raise
 
 
+def _release(lease: str, *, created: bool) -> bool:
+    """Shared by normal teardown (off-loop) and the synchronous exit hook."""
+
+    def docker(*args: str) -> str:
+        try:
+            result = subprocess.run(
+                ["docker", *args],
+                capture_output=True,
+                text=True,
+                timeout=_CLI_TIMEOUT,
+                check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            raise SandboxError(f"Docker memory release failed: {exc}") from exc
+        if result.returncode:
+            raise SandboxError(f"Docker memory release failed: {result.stderr.strip()}")
+        return result.stdout.strip()
+
+    # A failed create may have committed on the daemon before its reply was lost.
+    if not created:
+        volumes = docker("volume", "ls", "-q", f"--filter=name=^{lease}$")
+        if lease not in volumes.splitlines():
+            return True
+    # Docker rm and Compose down are best effort. Even stopped containers can restart.
+    remaining = docker("ps", "-aq", f"--filter=label={_LABEL}={lease}")
+    if remaining:
+        logger.warning(
+            "Keeping Docker memory reservation %s for remaining containers: %s",
+            lease,
+            ", ".join(remaining.splitlines()),
+        )
+        return False
+    docker("volume", "rm", "--force", lease)
+    return True
+
+
 @asynccontextmanager
 async def reserve_memory(
     *, workspace: int = 0, harness: int = 0, services: int = 0
@@ -115,9 +153,16 @@ async def reserve_memory(
     lease = f"vf-memory-{uuid.uuid4().hex}"
     label = f"{_LABEL}={lease}"
     created = False
+    unregister: Callable[[], None] | None = None
+
+    def release() -> None:
+        nonlocal unregister
+        if unregister is not None and _release(lease, created=created):
+            unregister()
+            unregister = None
 
     async def try_acquire() -> str:
-        nonlocal created
+        nonlocal created, unregister
         leases = await _try_lock(lease)
         holder = leases.pop(_LOCK, "")
         if holder != lease:
@@ -133,7 +178,7 @@ async def reserve_memory(
                     f"({total / GIB:.2f} GiB total, {reserved / GIB:.2f} GiB reserved). "
                     "Lower runtime.memory or concurrency, or increase Docker's memory allocation."
                 )
-            created = True
+            unregister = register_after_cleanup(release)
             await _docker(
                 "volume",
                 "create",
@@ -141,22 +186,15 @@ async def reserve_memory(
                 f"--label=verifiers.run={run_scope()}",
                 lease,
             )
+            created = True
             return lease
         finally:
-            await _docker("volume", "rm", _LOCK)
-
-    async def release() -> None:
-        # Docker rm and Compose down are best effort. Check the daemon even on
-        # a clean exit: a failed removal can leave a live or restartable container.
-        remaining = await _docker("ps", "-aq", f"--filter=label={label}")
-        if remaining:
-            logger.warning(
-                "Keeping Docker memory reservation %s for remaining containers: %s",
-                lease,
-                ", ".join(remaining.splitlines()),
-            )
-            return
-        await _docker("volume", "rm", "--force", lease)
+            try:
+                await _docker("volume", "rm", _LOCK)
+            except (SandboxError, OSError):
+                if created:
+                    raise
+                logger.warning("Could not release Docker memory lock", exc_info=True)
 
     try:
         # Shield each write transaction, not the wait behind other launches.
@@ -174,8 +212,15 @@ async def reserve_memory(
             await asyncio.sleep(0.1)
         yield label
     finally:
-        if created:
-            await run_shielded(release())
+        if unregister is not None:
+            try:
+                await run_shielded(asyncio.to_thread(release))
+            except SandboxError:
+                if created:
+                    raise
+                logger.warning(
+                    "Could not check failed Docker reservation %s", lease, exc_info=True
+                )
 
 
 @asynccontextmanager

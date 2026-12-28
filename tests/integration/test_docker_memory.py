@@ -3,13 +3,19 @@
 import asyncio
 import math
 import shutil
+import sys
 import uuid
 
 import pytest
 
 import verifiers.v1 as vf
 from verifiers.v1.errors import SandboxError
-from verifiers.v1.runtimes import DockerBackend, provision_backend, provision_runtime
+from verifiers.v1.runtimes import (
+    DockerBackend,
+    docker_memory,
+    provision_backend,
+    provision_runtime,
+)
 from verifiers.v1.runtimes.backends.docker import cli
 from verifiers.v1.runtimes.deployment import HarnessSpec
 
@@ -24,6 +30,47 @@ async def capacity():
     if info.exit_code:
         pytest.skip("needs a reachable Docker daemon")
     return int(info.stdout) / 1024**3
+
+
+@pytest.mark.parametrize("committed", [False, True])
+async def test_docker_failed_reservation_preserves_error(
+    capacity, monkeypatch, committed
+):
+    docker = docker_memory._docker
+
+    async def fail_create(*args):
+        if args[:2] == ("volume", "create") and args[-1] != "vf-memory-lock":
+            if committed:
+                await docker(*args)
+            raise SandboxError("lost create reply")
+        return await docker(*args)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(docker_memory, "_docker", fail_create)
+        with pytest.raises(SandboxError, match="lost create reply"):
+            async with docker_memory.reserve_memory(workspace=1):
+                pytest.fail("reservation should have failed")
+    async with docker_memory.reserve_memory(workspace=int(capacity * 1024**3)):
+        pass
+
+
+async def test_docker_exit_releases_unfinished_reservation(capacity):
+    # Close the loop before the async context manager can release its lease.
+    result = await cli(
+        sys.executable,
+        "-c",
+        """
+import asyncio
+from verifiers.v1.runtimes.docker_memory import reserve_memory
+loop = asyncio.new_event_loop()
+lease = reserve_memory(workspace=1)
+loop.run_until_complete(lease.__aenter__())
+loop.close()
+""",
+    )
+    assert result.exit_code == 0, result.stderr
+    async with docker_memory.reserve_memory(workspace=int(capacity * 1024**3)):
+        pass
 
 
 async def test_docker_rejects_oversized_pair_before_seeding_volume(capacity):
