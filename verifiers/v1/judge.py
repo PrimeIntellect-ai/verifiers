@@ -71,7 +71,7 @@ from verifiers.v1.configs.judge import (
     judge_key,
 )
 from verifiers.v1.configs.sampling import SamplingConfig
-from verifiers.v1.dialects.chat import message_to_wire
+from verifiers.v1.dialects.chat import message_to_wire, reasoning_text
 from verifiers.v1.types import Messages, Usage
 from verifiers.v1.utils.aio import run_shielded
 from verifiers.v1.utils.generic import concrete_type, merge_defaults
@@ -88,6 +88,7 @@ ParsedT = TypeVar("ParsedT")
 
 class JudgeResponse(BaseModel, Generic[ParsedT]):
     text: str
+    reasoning: str | None = None
     parsed: ParsedT | None = None
     usage: Usage | None = None
 
@@ -326,6 +327,7 @@ class Judge(Generic[ParsedT, ConfigT]):
                     choice = completion.choices[0]
                     response = JudgeResponse(
                         text=choice.message.content or "",
+                        reasoning=reasoning_text(choice.message.model_dump()),
                         parsed=choice.message.parsed,
                         usage=Usage.from_openai(completion.usage),
                     )
@@ -339,8 +341,10 @@ class Judge(Generic[ParsedT, ConfigT]):
                         )
                 else:
                     completion = await client.chat.completions.create(**kwargs)
+                    message = completion.choices[0].message
                     response = JudgeResponse(
-                        text=completion.choices[0].message.content or "",
+                        text=message.content or "",
+                        reasoning=reasoning_text(message.model_dump()),
                         usage=Usage.from_openai(completion.usage),
                     )
             if parse is not None:
@@ -353,6 +357,7 @@ class Judge(Generic[ParsedT, ConfigT]):
                     request={
                         "model": kwargs["model"],
                         "messages": kwargs["messages"],
+                        "sampling": params,
                     },
                     response=response,
                 )

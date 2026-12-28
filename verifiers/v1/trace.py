@@ -1192,7 +1192,10 @@ class Trace(BaseModel, Generic[DataT, StateT, AgentConfigT]):
             exclude={"tokens"} if isinstance(response, Response) else None
         )
         if not isinstance(response, Response):
-            message = AssistantMessage(content=response_record.pop("text"))
+            message = AssistantMessage(
+                content=response_record.pop("text"),
+                reasoning_content=response_record.pop("reasoning"),
+            )
             response_record = {"message": message.model_dump(), **response_record}
         self.info.setdefault("judge_calls", []).append(
             {

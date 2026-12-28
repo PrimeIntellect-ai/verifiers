@@ -241,3 +241,41 @@ async def test_task_score_runs_plugged_judges(tmp_path, fake_judge_model, make_t
     assert (
         len(trace.info["judge_calls"]) == 2
     )  # every judge call recorded (rubric = one call)
+
+
+async def test_complete_records_reasoning_and_sampling(monkeypatch, make_trace):
+    from unittest.mock import AsyncMock
+
+    from openai.types.chat import ChatCompletion
+
+    client = AsyncMock()
+    client.__aenter__.return_value.chat.completions.create.return_value = (
+        ChatCompletion.model_validate(
+            {
+                "id": "c",
+                "created": 0,
+                "model": "judge",
+                "object": "chat.completion",
+                "choices": [
+                    {
+                        "index": 0,
+                        "finish_reason": "stop",
+                        "message": {
+                            "role": "assistant",
+                            "content": "yes",
+                            "reasoning_content": "It cites Paris.",
+                        },
+                    }
+                ],
+            }
+        )
+    )
+    monkeypatch.setattr("verifiers.v1.judge.build_async_openai", lambda _: client)
+    trace = make_trace()
+    judge = vf.Judge(vf.JudgeConfig(model="judge"))
+    response = await judge.complete("Correct?", trace=trace, temperature=0.0)
+    assert response.reasoning == "It cites Paris."
+    [call] = trace.info["judge_calls"]
+    assert call["request"]["sampling"]["temperature"] == 0.0
+    assert call["response"]["message"]["content"] == "yes"
+    assert call["response"]["message"]["reasoning_content"] == "It cites Paris."

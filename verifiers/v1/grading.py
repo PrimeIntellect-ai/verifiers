@@ -4,7 +4,9 @@ import asyncio
 import copy
 import json
 import logging
+import time
 from contextlib import AsyncExitStack, asynccontextmanager, contextmanager
+from dataclasses import dataclass, field, fields
 from pathlib import PurePosixPath
 from typing import Any
 
@@ -20,6 +22,7 @@ from verifiers.v1.runtimes import (
     RuntimeConfig,
     backend_cls,
 )
+from verifiers.v1.runtimes.base import Program, ProgramResult
 from verifiers.v1.task import Task
 from verifiers.v1.trace import Error, Trace
 from verifiers.v1.utils.artifacts import restore
@@ -31,6 +34,8 @@ from verifiers.v1.utils.retries import RetryState, backoff
 
 logger = get_logger(__name__)
 _SCORING_INFO_KEYS = ("judge_calls", "scoring_diagnostics")
+MAX_SCORING_OUTPUT_CHARS = 1024 * 1024
+"""Default trailing characters kept from each recorded scoring command's output."""
 _grading: dict[int, tuple[Trace, Task, Task]] = {}
 """What a running `grade_task` grades, by the id of the trace it grades: the staged
 copy of the trace, the grader task staging prepared, and the task it was copied from."""
@@ -60,6 +65,54 @@ def staged_task_state(trace: Trace) -> dict[str, Any]:
             continue
         changed[name] = value
     return changed
+
+
+@dataclass(frozen=True, eq=False, kw_only=True)
+class RecordingRuntime(Runtime):
+    """A runtime view that records each command it runs to
+    `trace.info["scoring_diagnostics"]["runs"]`. Derived views (`with_env`,
+    `with_user`) keep recording to the same trace."""
+
+    trace: Trace = field(repr=False)
+    max_output_chars: int = MAX_SCORING_OUTPUT_CHARS
+
+    @classmethod
+    def wrap(
+        cls,
+        runtime: Runtime,
+        trace: Trace,
+        *,
+        max_output_chars: int = MAX_SCORING_OUTPUT_CHARS,
+    ) -> "RecordingRuntime":
+        return cls(
+            **{f.name: getattr(runtime, f.name) for f in fields(Runtime)},
+            trace=trace,
+            max_output_chars=max_output_chars,
+        )
+
+    async def run(
+        self, argv: list[str], env: dict[str, str], *, program: Program | None = None
+    ) -> ProgramResult:
+        record: dict[str, Any] = {"command": list(argv), "exit_code": None}
+        started = time.monotonic()
+        try:
+            result = await super().run(argv, env, program=program)
+        except BaseException as error:
+            record["error"] = {"type": type(error).__name__, "message": str(error)}
+            raise
+        else:
+            record["exit_code"] = result.exit_code
+            cap = self.max_output_chars
+            for name in ("stdout", "stderr"):
+                output = getattr(result, name)
+                record[name] = output[-cap:] if cap > 0 else ""
+                record[f"{name}_truncated"] = len(output) > cap
+            return result
+        finally:
+            record["duration_s"] = round(time.monotonic() - started, 4)
+            self.trace.info.setdefault("scoring_diagnostics", {}).setdefault(
+                "runs", []
+            ).append(record)
 
 
 @contextmanager
@@ -150,7 +203,11 @@ async def scoring_session(
     interception=None,
     network: NetworkPolicyConfig | None = None,
 ):
-    """Bind a revocable inference capability for this scoring attempt only."""
+    """Bind a revocable inference capability for this scoring attempt only, and
+    record the commands scoring runs."""
+    runtime = RecordingRuntime.wrap(
+        runtime, trace, max_output_chars=policy.max_output_chars
+    )
     policy_network = (
         network
         if network is not None
