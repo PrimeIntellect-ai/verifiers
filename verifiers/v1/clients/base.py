@@ -1,6 +1,8 @@
 """Shared client plumbing: transport defaults and URL/key utilities."""
 
 import re
+from contextlib import AsyncExitStack
+from http.cookiejar import CookieJar, DefaultCookiePolicy
 
 import httpx
 from openai import AsyncOpenAI
@@ -26,14 +28,36 @@ def build_async_httpx(config: BaseClientConfig) -> httpx.AsyncClient:
     )
 
 
+def shared_httpx(
+    stack: AsyncExitStack, *, timeout: httpx.Timeout | float
+) -> httpx.AsyncClient:
+    """Share connections across rollouts without accepting response cookies.
+
+    Each request supplies its own credentials and any explicit session cookies.
+    """
+    client = httpx.AsyncClient(
+        timeout=timeout,
+        limits=DEFAULT_LIMITS,
+        cookies=CookieJar(policy=DefaultCookiePolicy(allowed_domains=())),
+    )
+    stack.push_async_callback(client.aclose)
+    return client
+
+
 def build_async_openai(config: BaseClientConfig) -> AsyncOpenAI:
+    return openai_from_httpx(config, build_async_httpx(config))
+
+
+def openai_from_httpx(
+    config: BaseClientConfig, client: httpx.AsyncClient
+) -> AsyncOpenAI:
     # The SDK adopts the http client's timeout, so it is configured in one place.
     return AsyncOpenAI(
         base_url=config.base_url,
         api_key=resolve_api_key(config),
         default_headers=resolve_headers(config) or None,
         max_retries=MAX_RETRIES,
-        http_client=build_async_httpx(config),
+        http_client=client,
     )
 
 

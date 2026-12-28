@@ -47,6 +47,10 @@ class CodeGolfData(vf.TaskData):
 
 
 class CodeGolfTask(vf.Task[CodeGolfData]):
+    def passed(self, trace: vf.Trace) -> bool:
+        reward = trace.rewards.get("correct")
+        return reward is not None and reward.score == 1.0
+
     @vf.metric
     async def evaluate(self, trace: vf.Trace, runtime: vf.Runtime) -> dict[str, float]:
         """Run the program once in the attempt's runtime; record correctness + latency."""

@@ -130,6 +130,10 @@ class JudgeTask(vf.Task):
         super().__init__(data)
         self.files = files
 
+    def passed(self, trace: vf.Trace) -> None:
+        # A judge's run produces a verdict on another trace; it has nothing to solve.
+        return None
+
     @classmethod
     def from_trace(
         cls,

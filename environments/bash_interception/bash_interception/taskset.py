@@ -68,6 +68,10 @@ class BashInterceptionTask(vf.Task):
             {"rule": REWRITE_SENTINEL},
         )
 
+    def passed(self, trace: vf.Trace) -> bool:
+        reward = trace.rewards.get("rewritten")
+        return reward is not None and reward.score == 1.0
+
     @vf.reward
     async def rewritten(self, trace: vf.Trace, runtime: vf.Runtime) -> float:
         sentinel = STOP_SENTINEL if self.data.idx == 0 else REWRITE_SENTINEL

@@ -9,6 +9,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from verifiers.v1.envs.best_of_n_judge.env import RankTask
 from verifiers.v1.utils.artifacts import restore
 
 
@@ -46,6 +47,19 @@ def restored(archive: bytes, root: str = "/app/results") -> bytes:
     asyncio.run(restore(runtime, {root: archive}))
     assert len(runtime.written) == 1
     return runtime.written[0]
+
+
+async def test_rank_task_uploads_rebuilt_attempt_artifacts(make_trace) -> None:
+    attempt = make_trace()
+    attempt.state.artifacts["/app/results"] = make_archive(
+        lambda tar: add_file(tar, "app/results/run", b"answer", mode=0o4755)
+    )
+    runtime = RecordingRuntime()
+    task = RankTask(attempt.task.data, {"A": attempt})
+    await task.setup(make_trace(), runtime)
+    with tarfile.open(fileobj=io.BytesIO(runtime.written[-1])) as tar:
+        assert tar.getmember("app/results/run").mode == 0o755
+        assert tar.extractfile("app/results/run").read() == b"answer"
 
 
 def test_restore_keeps_owners_and_drops_special_mode_bits() -> None:
