@@ -9,7 +9,6 @@ parsing reads the `output` items. Relay-only: the eval client forwards the progr
 
 import json
 import re
-from collections import deque
 
 from openai.types.responses.response_usage import (
     InputTokensDetails,
@@ -27,7 +26,8 @@ from verifiers.v1.dialects.base import (
     RequestFilter,
     StreamParser,
     append_user_notice,
-    parse_sse_event,
+    openai_error_status,
+    openai_stream_error,
     provider_domains,
     terminal_sse_payload,
 )
@@ -66,6 +66,7 @@ _KEEPALIVE_RESPONSE = {
 
 FINAL_EVENTS = ("response.completed", "response.incomplete", "response.failed")
 _TERMINAL_MARKERS = tuple(event.encode() for event in FINAL_EVENTS)
+_STREAM_MARKERS = (*_TERMINAL_MARKERS, b'"error"')
 # Sampling knobs the eval owns, in this format's shape (Responses uses `max_output_tokens`).
 _SAMPLING_KEYS = frozenset({"temperature", "top_p", "max_output_tokens", "max_tokens"})
 # Client tools return calls to the harness; every other type may execute at the provider.
@@ -286,16 +287,9 @@ def response_from_wire(response: OpenAIResponse) -> Response:
         code = error.get("code") if isinstance(error, dict) else None
         message = error.get("message") if isinstance(error, dict) else None
         detail = ": ".join(str(value) for value in (status, code, message) if value)
-        status_code = (
-            429
-            if code in ("rate_limit_exceeded", "rate_limit_error")
-            else 400
-            if code in ("invalid_prompt", "context_length_exceeded")
-            else 502
-        )
         raise model_error(
             f"upstream Responses request did not complete: {detail}",
-            status_code=status_code,
+            status_code=openai_error_status(error),
         )
     message = fold_assistant(data.get("output"))
     finish: FinishReason = (
@@ -330,28 +324,32 @@ def response_from_wire(response: OpenAIResponse) -> Response:
 
 
 class ResponsesStreamParser(StreamParser):
-    """Retain only the complete terminal response event and trailing DONE event."""
+    """The first terminal event ends the turn, even if the relay sends more data."""
 
     def __init__(self) -> None:
-        self.events: deque[bytes] = deque(maxlen=2)
-        self.feed = self.events.append
-        self.terminal_events: tuple[bytes, ...] | None = None
+        self.response: dict | None = None
+        self.done = False
+
+    def feed(self, raw: bytes) -> None:
+        if self.done:
+            return
+        # A bare error can end the stream without a response.failed event.
+        event = terminal_sse_payload(raw, _STREAM_MARKERS)
+        if event.get("type") == "error":
+            raise openai_stream_error(event.get("error") or event)
+        if event.get("type") in FINAL_EVENTS:
+            self.response = event["response"]
+            self.done = True
 
     def on_done(self) -> None:
-        # Freeze the terminal tail before later relay chunks can evict it.
-        self.terminal_events = tuple(self.events)
+        self.done = True
 
     def finish(self) -> Response:
-        events = self.terminal_events or self.events
-        for raw in reversed(events):
-            event = parse_sse_event(raw)
-            if event and event.get("type") in FINAL_EVENTS:
-                response = response_from_wire(
-                    OpenAIResponse.model_validate(event["response"])
-                )
-                response.raw = event["response"]
-                return response
-        raise ValueError("Responses stream ended without a terminal event")
+        if self.response is None:
+            raise ValueError("Responses stream ended without a terminal event")
+        response = response_from_wire(OpenAIResponse.model_validate(self.response))
+        response.raw = self.response
+        return response
 
 
 class ResponsesDialect(Dialect[OpenAIResponse]):

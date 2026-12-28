@@ -23,9 +23,9 @@ from verifiers.v1.dialects.base import (
     RequestFilter,
     StreamParser,
     append_user_notice,
+    openai_stream_error,
     parse_sse_event,
 )
-from verifiers.v1.errors import ProviderError
 from verifiers.v1.types import (
     AssistantMessage,
     FinishReason,
@@ -282,17 +282,16 @@ class ChatStreamParser(StreamParser):
             return
         # A provider fails a stream mid-way with a chunk carrying `error` (which the OpenAI
         # SDK raises on) and/or finishing with "error": fail the turn, not a partial reply.
-        error = chunk.get("error")
-        if error or any(
-            choice.get("finish_reason") == "error"
-            for choice in chunk.get("choices") or []
-        ):
-            message = error.get("message") if isinstance(error, dict) else error
-            raise ProviderError(f"upstream stream failed: {message or 'unknown error'}")
+        if chunk.get("error") is not None:
+            raise openai_stream_error(chunk["error"])
         if self.head is None:
             self.head = chunk
         self.usage = chunk.get("usage") or self.usage
         for choice in chunk.get("choices") or []:
+            if choice.get("finish_reason") == "error":
+                raise openai_stream_error(
+                    choice.get("error") or (choice.get("delta") or {}).get("error")
+                )
             if choice.get("index", 0) != 0:
                 continue
             self.finish_reason = choice.get("finish_reason") or self.finish_reason
