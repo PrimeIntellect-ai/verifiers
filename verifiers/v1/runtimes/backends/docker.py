@@ -227,6 +227,7 @@ class DockerBackend(RuntimeBackend):
         self._cut = False
         # Borrowing an initially open workspace still requires a firewall during the run.
         self.filter_workspace = False
+        self.memory_label: str | None = None
         # Shared workspace volume for split Docker deployments: the workspace
         # container seeds and owns this named Docker volume at `workdir`, and the
         # sibling harness container mounts the same volume at `workdir` so harnesses
@@ -344,6 +345,8 @@ class DockerBackend(RuntimeBackend):
         name = self._container = f"vf-{uuid.uuid4().hex}"
         config = self.config
         options = ["--detach", f"--name={name}", "--entrypoint=sleep"]
+        if self.memory_label:
+            options.append(f"--label={self.memory_label}")
         options.extend(["--network=bridge", f"--publish=127.0.0.1::{SERVICE_PORT}"])
         if not _LINUX:
             options.append(f"--add-host={_HOST_ALIAS}:host-gateway")
