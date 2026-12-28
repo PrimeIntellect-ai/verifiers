@@ -28,6 +28,11 @@ if TYPE_CHECKING:
         RouteRejected,
         resolve_client,
     )
+    from verifiers.v1.clock import (
+        MODELED_TIME_INFO_KEY,
+        TOOL_EVENTS_INFO_KEY,
+        VirtualClock,
+    )
     from verifiers.v1.configs.agent import AgentConfig
     from verifiers.v1.configs.cli.env import narrowed_env_annotation, resolve_env_field
     from verifiers.v1.configs.client import (
@@ -35,6 +40,11 @@ if TYPE_CHECKING:
         ClientConfig,
         EvalClientConfig,
         TrainClientConfig,
+    )
+    from verifiers.v1.configs.clock import (
+        ModelClockConfig,
+        ModeledClockConfig,
+        ToolClockConfig,
     )
     from verifiers.v1.configs.deployment import DeploymentConfig
     from verifiers.v1.configs.env import (
@@ -269,8 +279,11 @@ _NAME_TO_MODULE = {
     "MessageContent": "verifiers.v1.types",
     "MessageNode": "verifiers.v1.graph",
     "Messages": "verifiers.v1.types",
+    "MODELED_TIME_INFO_KEY": "verifiers.v1.clock",
     "ModelCall": "verifiers.v1.trace",
+    "ModelClockConfig": "verifiers.v1.configs.clock",
     "ModelContext": "verifiers.v1.clients",
+    "ModeledClockConfig": "verifiers.v1.configs.clock",
     "ModelRoute": "verifiers.v1.clients",
     "RouteRejected": "verifiers.v1.clients",
     "NetworkPolicyConfig": "verifiers.v1.configs.runtime",
@@ -320,6 +333,7 @@ _NAME_TO_MODULE = {
     "StopFunctionConfig": "verifiers.v1.configs.task",
     "SubprocessConfig": "verifiers.v1.configs.runtime",
     "SystemMessage": "verifiers.v1.types",
+    "TOOL_EVENTS_INFO_KEY": "verifiers.v1.clock",
     "TRACE_VERSION": "verifiers.v1.trace",
     "Task": "verifiers.v1.task",
     "TaskConfig": "verifiers.v1.configs.task",
@@ -336,6 +350,7 @@ _NAME_TO_MODULE = {
     "Timing": "verifiers.v1.trace",
     "Tool": "verifiers.v1.types",
     "ToolCall": "verifiers.v1.types",
+    "ToolClockConfig": "verifiers.v1.configs.clock",
     "ToolMessage": "verifiers.v1.types",
     "Toolset": "verifiers.v1.mcp",
     "ToolsetConfig": "verifiers.v1.mcp",
@@ -352,6 +367,7 @@ _NAME_TO_MODULE = {
     "Usage": "verifiers.v1.types",
     "UserMessage": "verifiers.v1.types",
     "VersionInfo": "verifiers.v1.trace",
+    "VirtualClock": "verifiers.v1.clock",
     "WireEpisode": "verifiers.v1.episode",
     "WireTaskData": "verifiers.v1.task",
     "WireTrace": "verifiers.v1.trace",
@@ -431,6 +447,13 @@ __all__ = [  # noqa: RUF022 - grouped by public API area
     "WireEpisode",
     "GroupInfo",
     "TRACE_VERSION",
+    # modeled virtual clock
+    "MODELED_TIME_INFO_KEY",
+    "TOOL_EVENTS_INFO_KEY",
+    "ModelClockConfig",
+    "ModeledClockConfig",
+    "ToolClockConfig",
+    "VirtualClock",
     "AgentInfo",
     "RunInfo",
     "EvalRunInfo",

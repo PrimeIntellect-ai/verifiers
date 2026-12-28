@@ -15,6 +15,7 @@ from pydantic import (
 from pydantic_config import BaseConfig
 
 from verifiers.v1.configs.client import ClientConfig
+from verifiers.v1.configs.clock import ModeledClockConfig
 from verifiers.v1.configs.deployment import DeploymentConfig
 from verifiers.v1.configs.harness import HarnessConfig, WireHarnessConfig
 from verifiers.v1.configs.retries import RetryConfig
@@ -109,6 +110,8 @@ class AgentConfig(BaseConfig):
 
     network_notice: bool = True
     """Include the runtime's network restrictions in the agent's prompt."""
+    clock: ModeledClockConfig | None = None
+    """Optional modeled virtual clock for deterministic RL/eval timing and budgets."""
 
     @field_serializer("scoring")
     def _scoring_overrides(

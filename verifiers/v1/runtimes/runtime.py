@@ -287,3 +287,7 @@ class Runtime:
         if len(data) > max_bytes:
             raise SandboxError(f"read {path!r}: over the {max_bytes} byte limit")
         return data
+
+    async def sync_clock(self, epoch_seconds: float) -> bool:
+        """Forward virtual-clock synchronization to the underlying backend."""
+        return await self.backend.sync_clock(epoch_seconds)

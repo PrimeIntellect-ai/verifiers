@@ -389,6 +389,15 @@ class RuntimeBackend(ABC):
         best-effort; callers that execute untrusted submissions use this check."""
         raise SandboxError(f"the {self.type} runtime cannot confirm termination")
 
+    async def sync_clock(self, epoch_seconds: float) -> bool:
+        """Synchronize the sandbox guest clock to `epoch_seconds` (Unix epoch).
+
+        Optional hook for virtualized runtimes (e.g. microVM RTC / guest-agent
+        clock sync) when `ModeledClockConfig.sync_runtime_clock` is enabled.
+        Returns True if the backend applied the timestamp, False if unsupported.
+        """
+        return False
+
     @abstractmethod
     async def exec(
         self, runtime: Runtime, argv: list[str], env: dict[str, str]

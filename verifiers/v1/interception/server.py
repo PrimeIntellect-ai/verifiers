@@ -26,6 +26,7 @@ import time
 from collections.abc import AsyncIterator, Awaitable, Collection, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from functools import partial
 from typing import NoReturn
 
@@ -710,6 +711,7 @@ class InterceptionServer(Interception):
             for aux in dialect.aux_routes:
                 app.router.add_post(aux, self._aux_handler_for(dialect, aux))
         app.router.add_get("/v1/models", self.handle_models)
+        app.router.add_get("/clock", self.handle_clock)
         # Tool servers use a state-only capability; the model bearer cannot reach these.
         app.router.add_get("/state", self.handle_state_get)
         app.router.add_put("/state", self.handle_state_put)
@@ -892,6 +894,14 @@ class InterceptionServer(Interception):
             acp=acp,
         )
         session.trace.calls.append(call)
+        if not session.judge_only and session.clock is not None:
+            session.clock.observe_call(session.trace, call)
+            session.clock.schedule_listeners()
+            if (
+                session.limits.max_modeled_time is not None
+                and session.clock.elapsed_seconds >= session.limits.max_modeled_time
+            ) or session.clock.exceeded:
+                session.trace.stop("max_modeled_time")
         if not session.judge_only and session.limits.turn_capped(call):
             session.trace.stop("max_turn_tokens")
         session.trace.notify()
@@ -1405,6 +1415,41 @@ class InterceptionServer(Interception):
             logger.warning("Aux call failed - %s: %s", type(e).__name__, clip(str(e)))
             return _error_response(dialect, str(e), status=502)
         return web.json_response(result)
+
+    async def handle_clock(self, request: web.Request) -> web.Response:
+        """`GET /clock`: return the rollout's current virtual (or wall) clock snapshot.
+
+        Accepts either the model bearer (any dialect) or the tool-server state bearer,
+        so harnesses, in-box tools, and MCP tool servers all observe one authoritative clock.
+        """
+        session: RolloutSession | None = None
+        for dialect in DIALECTS:
+            session = self.sessions.get(dialect.secret(request.headers))
+            if session is not None:
+                break
+        if session is None:
+            auth = request.headers.get("Authorization", "")
+            if auth.startswith("Bearer "):
+                session = self.state_sessions.get(auth[len("Bearer ") :].strip())
+        if session is None:
+            return web.json_response({"error": "unauthorized"}, status=401)
+        session.adopt(asyncio.current_task())
+        if session.clock is not None:
+            return web.json_response({"modeled": True, **session.clock.snapshot()})
+        now = time.time()
+        start = session.trace.timing.agent.start or now
+        return web.json_response(
+            {
+                "modeled": False,
+                "elapsed_seconds": max(0.0, now - start),
+                "remaining_seconds": None,
+                "max_seconds": None,
+                "start_epoch": start,
+                "now_epoch": now,
+                "now_iso": datetime.fromtimestamp(now, tz=UTC).isoformat(),
+                "exceeded": False,
+            }
+        )
 
     async def handle_models(self, request: web.Request) -> web.Response:
         """`GET /v1/models`: relay the upstream model listing so agent loops can read a

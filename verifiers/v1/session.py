@@ -35,6 +35,7 @@ from pydantic import BaseModel, TypeAdapter
 
 from verifiers.v1 import graph
 from verifiers.v1.clients import Client, ModelContext, ModelRoute
+from verifiers.v1.clock import MODELED_TIME_INFO_KEY, VirtualClock
 from verifiers.v1.configs.harness import DialectName
 from verifiers.v1.configs.runtime import NetworkPolicyConfig
 from verifiers.v1.dialects.base import CAPABILITY_NOTICE
@@ -308,6 +309,7 @@ class RolloutLimits:
     max_output_tokens: int | None = None
     max_total_tokens: int | None = None
     max_turn_tokens: int | None = None
+    max_modeled_time: float | None = None
 
     def reached(self, trace: Trace) -> str | None:
         """The name of the first limit `trace` has reached, or None if within all caps."""
@@ -332,6 +334,14 @@ class RolloutLimits:
             last = next((c for c in reversed(trace.calls) if c.error is None), None)
             if last is not None and self.turn_capped(last):
                 return "max_turn_tokens"
+        if self.max_modeled_time is not None:
+            modeled = trace.info.get(MODELED_TIME_INFO_KEY)
+            if (
+                isinstance(modeled, Mapping)
+                and isinstance(elapsed := modeled.get("elapsed_seconds"), (int, float))
+                and elapsed >= self.max_modeled_time
+            ):
+                return "max_modeled_time"
         return None
 
     def turn_capped(self, call: ModelCall) -> bool:
@@ -389,6 +399,8 @@ class RolloutSession:
     """The resolved execution policy, including task-level restrictions."""
     trace_stops: list[Callable] = field(default_factory=list)
     limits: RolloutLimits = field(default_factory=RolloutLimits)
+    clock: VirtualClock | None = None
+    """Optional online modeled virtual clock updated on every recorded model call."""
     request_interceptors: list[Callable] = field(default_factory=list)
     response_interceptors: list[Callable] = field(default_factory=list)
     request_stops: list[Callable] = field(default_factory=list)
@@ -621,6 +633,8 @@ class RolloutSession:
             (node, dialect) for node, dialect in data.get("dialects", [])
         )
         self.prepared_users.update(data["prepared"])
+        if self.clock is not None:
+            self.clock.replay(self.trace)
         now = time.monotonic()
         for key, (path, digest, status, body, content_type) in data["replays"].items():
             self.idempotent_requests[key] = IdempotentRequest(

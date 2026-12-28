@@ -671,6 +671,9 @@ class Agent:
             max_output_tokens=config.max_output_tokens,
             max_total_tokens=config.max_total_tokens,
             max_turn_tokens=config.max_turn_tokens,
+            max_modeled_time=config.clock.max_seconds
+            if config.clock is not None
+            else None,
         )
         self.timeout = config.timeout
         # Env episode agents replace this with the episode's agent semaphore
