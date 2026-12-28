@@ -93,6 +93,8 @@ class StatelessKVPythonHarnessConfig(HarnessConfig):
     """Append concise stateless `kv` API & runtime instructions to the system prompt."""
     kv_live_limit_tokens: PositiveInt | None = None
     """Hard live-KV token cap enforced per session."""
+    kv_use_v9_budget: bool = True
+    kv_use_v9_finalize: bool = True
     kv_warn_fraction: float = Field(default=0.55, ge=0.0, le=1.0)
     """Fraction of `kv_live_limit_tokens` at which a post-cell KV pressure warning is appended."""
     kv_max_trajectory_tokens: PositiveInt | None = None

@@ -4,6 +4,7 @@ import asyncio
 import contextlib
 import itertools
 import logging
+import os
 import time
 import uuid
 from collections.abc import Awaitable, Callable, Sequence
@@ -765,7 +766,9 @@ class Rollout:
                         if kv_engine_urls
                         else client_cfg.base_url
                     )
-                    self.trace.info["v9_limit"] = hcfg.kv_live_limit_tokens
+                    _fixed_eval = os.environ.get("KV_EVAL_FIXED_BUDGET", "").strip() in ("1", "true", "True")
+                    if bool(getattr(hcfg, "kv_use_v9_finalize", True)) and not _fixed_eval:
+                        self.trace.info["v9_limit"] = hcfg.kv_live_limit_tokens
                     kv_controller = KVRolloutRegistry(
                         trace=self.trace,
                         vllm_base_url=kv_base_url,

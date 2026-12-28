@@ -178,6 +178,10 @@ class RLMHarnessConfig(HarnessConfig):
     kv_detach_cross_agent_kv: bool | None = None
     kv_live_limit_tokens: PositiveInt | None = None
     """Optional live-KV token cap enforced per session (independent of vLLM `max_model_len`)."""
+    kv_use_v9_budget: bool = True
+    """When True, agent._rollout_params overrides kv_live_limit_tokens with v9.budget(task) unless KV_EVAL_FIXED_BUDGET=1."""
+    kv_use_v9_finalize: bool = True
+    """When True, rollout records v9_limit so v9.finalize() runs (disabled automatically when KV_EVAL_FIXED_BUDGET=1)."""
     kv_warn_fraction: float = Field(default=0.75, ge=0.0, le=1.0)
     """Fraction of `kv_live_limit_tokens` at which the IPython post-cell hook prints a 1-line KV warning."""
     kv_max_trajectory_tokens: PositiveInt | None = None
