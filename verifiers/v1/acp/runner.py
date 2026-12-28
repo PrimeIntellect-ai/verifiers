@@ -290,12 +290,13 @@ class ACPSession:
                 and session_caps.system_prompt is not None
                 else None
             )
-            session = await self.connection.new_session(
+            params = dict(
                 cwd=os.getcwd(),
                 mcp_servers=mcp_servers(config),
                 system_prompt=system_prompt,
                 **config["session_meta"],
             )
+            session = await self.connection.new_session(**params)
             self.sent_system_prompt = system_prompt is not None
             if title := config.get("session_title"):
                 await self.connection.set_session_title(

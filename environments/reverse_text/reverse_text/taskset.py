@@ -29,6 +29,11 @@ class ReverseTextTask(vf.Task[ReverseTextData]):
         # Reverse-text is single-turn: refuse a second turn so the model answers once.
         return trace.num_turns >= 1
 
+    def passed(self, trace: vf.Trace) -> bool:
+        # The reward is a sequence-match ratio; only the exact reversal solves it.
+        reward = trace.rewards.get("lcs")
+        return reward is not None and reward.score == 1.0
+
     @vf.reward(weight=1.0)
     async def lcs(self, trace: vf.Trace) -> float:
         match = _TAG.search(trace.last_reply)

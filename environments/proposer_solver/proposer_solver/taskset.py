@@ -48,6 +48,11 @@ class ProposeTask(vf.Task[SeedData]):
     """The proposer's seat task: no per-trace judgement — the proposer is judged
     cross-agent, by what its problem does to the solvers."""
 
+    def passed(self, trace: vf.Trace) -> bool:
+        # A proposal succeeds when the solvers split on it, so it has something to teach.
+        reward = trace.rewards.get("learnability")
+        return reward is not None and reward.score > 0
+
 
 class SolveData(vf.TaskData):
     answer: str
@@ -113,6 +118,10 @@ class SolveTask(vf.Task[SolveData]):
                 answer=str(answer),
             )
         )
+
+    def passed(self, trace: vf.Trace) -> bool:
+        reward = trace.rewards.get("correct")
+        return reward is not None and reward.score == 1.0
 
     @vf.reward
     async def correct(self, trace: vf.Trace) -> float:

@@ -69,6 +69,7 @@ class Runs:
             runs.started.append(
                 (self._name, task.data.prompt_text, restore is not None)
             )
+            trace._task = task
             on_trace(trace)
             runs.running[self._name].set()
             if (gate := runs.gates.get(self._name)) is not None:
@@ -191,6 +192,59 @@ async def test_a_replayed_call_brings_the_calls_its_scoring_made(monkeypatch):
     # The judge's key is taken: a later judge call is its second.
     await seats["judge"].run(task("again"))
     assert ("judge", 1) in calls.calls
+
+
+class ProposeTask(vf.Task):
+    def passed(self, trace: vf.Trace) -> bool:
+        return False
+
+
+class SolveTask(vf.Task):
+    def passed(self, trace: vf.Trace) -> bool:
+        return True
+
+
+class ProposeSolveEnv:
+    """The proposer runs the episode's task, the solver a task of its own. The first
+    episode is saved once both have finished, before their verdicts are stamped."""
+
+    config = vf.EnvConfig()
+    point: dict | None = None
+
+    def _episode_agents(self, ctx, completed, on_trace, on_discard, calls):
+        self.calls = calls
+        return agents(calls, completed, "proposer", "solver")
+
+    async def setup(self, seats) -> None:
+        pass
+
+    async def run(self, task, seats) -> None:
+        await seats["proposer"].run(task)
+        await seats["solver"].run(SolveTask(vf.TaskData(idx=0, prompt="solve")))
+
+    async def finalize(self, task, episode) -> None:
+        if self.point is None:
+            point, _ = episode_restore_point(
+                SimpleNamespace(id="e1", calls=self.calls), []
+            )
+            self.point = pickle.loads(pickle.dumps(point))
+
+
+@pytest.mark.asyncio
+async def test_a_replayed_call_keeps_the_verdict_of_the_task_it_ran(monkeypatch):
+    runs = Runs(monkeypatch)
+    env, proposal = ProposeSolveEnv(), ProposeTask(vf.TaskData(idx=0, prompt="propose"))
+    reference = await Env.run_episode(env, proposal, ctx=None)
+
+    runs.started.clear()
+    continued = await Env.run_episode(env, proposal, ctx=None, restore=env.point)
+    # Both calls replayed; the solver is still judged by its own task, not the proposer's.
+    assert runs.started == []
+    assert [(t.task.data.prompt_text, t.passed) for t in continued.traces] == [
+        ("propose", False),
+        ("solve", True),
+    ]
+    assert [t.passed for t in continued.traces] == [t.passed for t in reference.traces]
 
 
 @pytest.mark.asyncio

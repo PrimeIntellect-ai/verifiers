@@ -2,7 +2,8 @@
 
 import functools
 import uuid
-from typing import Any, Generic
+from collections.abc import Callable, Iterator
+from typing import Any, Generic, TypeVar
 
 from pydantic import BaseModel, Field, computed_field
 
@@ -11,20 +12,23 @@ from verifiers.v1.graph import RECORD_FLOAT_DECIMALS
 from verifiers.v1.state import State, StateT
 from verifiers.v1.task import DataT, WireTaskData
 from verifiers.v1.trace import (
-    RECORD_DUMP_EXCLUDE,
     AgentConfigT,
     Error,
     RunInfo,
     Trace,
     TraceTask,
-    add_record_streams,
+    head_exclude,
     item_adapter,
-    item_exclude,
     merge_exclude,
+    record_exclude,
+    record_items,
     splice_json,
     trace_json_parts,
+    trace_record,
 )
 from verifiers.v1.types import Usage
+
+_Record = TypeVar("_Record")
 
 
 class EnvInfo(BaseModel):
@@ -118,6 +122,29 @@ class Episode(BaseModel, Generic[DataT, StateT, AgentConfigT]):
             grouped.setdefault(trace.agent.name, []).append(trace)
         return grouped
 
+    def _record_parts(
+        self,
+        build: Callable[..., _Record],
+        float_decimals: int | None,
+        exclude: dict | set | None,
+    ) -> tuple[dict, Iterator[_Record]]:
+        spec = record_exclude(self, merge_exclude(exclude))
+        head = self.model_dump(
+            mode="json", exclude=head_exclude(spec, "traces"), exclude_none=True
+        )
+        adapter = item_adapter(type(self), "traces")
+        traces = (
+            build(
+                trace,
+                functools.partial(adapter.dump_python, trace),
+                mask,
+                float_decimals,
+                exclude_none=True,
+            )
+            for trace, mask in record_items(self.traces, spec, "traces")
+        )
+        return head, traces
+
     def to_record(
         self,
         float_decimals: int | None = RECORD_FLOAT_DECIMALS,
@@ -128,15 +155,9 @@ class Episode(BaseModel, Generic[DataT, StateT, AgentConfigT]):
         `to_json` or `encode_record_json`. Per-token float streams are
         rounded to `float_decimals` (`None` keeps every digit). `exclude` is a pydantic
         exclude spec for the other fields; the streams are always included."""
-        record = self.model_dump(
-            mode="json",
-            exclude=merge_exclude(
-                {"traces": {"__all__": RECORD_DUMP_EXCLUDE}}, exclude
-            ),
-            exclude_none=True,
-        )
-        for trace_record, trace in zip(record["traces"], self.traces, strict=True):
-            add_record_streams(trace_record, trace, float_decimals, exclude_none=True)
+        record, traces = self._record_parts(trace_record, float_decimals, exclude)
+        if "traces" in record:
+            record["traces"] = list(traces)
         return record
 
     def to_json(
@@ -153,23 +174,7 @@ class Episode(BaseModel, Generic[DataT, StateT, AgentConfigT]):
         a time instead, and releases the GIL about every millisecond, so other threads
         run in between and the stall no longer grows with the episode. The total work
         stays the same."""
-        exclude = merge_exclude({"traces": {"__all__": RECORD_DUMP_EXCLUDE}}, exclude)
-        head = self.model_dump(
-            mode="json",
-            exclude=merge_exclude(exclude, {"traces": {"__all__": True}}),
-            exclude_none=True,
-        )
-        adapter = item_adapter(type(self), "traces")
-        traces = (
-            trace_json_parts(
-                trace,
-                functools.partial(adapter.dump_python, trace),
-                item_exclude(exclude, "traces", index) or {},
-                float_decimals,
-                exclude_none=True,
-            )
-            for index, trace in enumerate(self.traces)
-        )
+        head, traces = self._record_parts(trace_json_parts, float_decimals, exclude)
         # One join at the end: joining per level would copy the whole record each time.
         return b"".join(splice_json(head, "traces", traces))
 

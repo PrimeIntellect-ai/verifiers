@@ -13,6 +13,8 @@ both off by default.
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import json
 import random
 import re
 from collections.abc import Awaitable, Callable, Iterable
@@ -39,8 +41,9 @@ logger = get_logger(__name__)
 
 
 def backoff(attempt: int) -> float:
-    """Exponential backoff with full jitter (same curve as `retrying()`'s)."""
-    return min(0.5 * 2**attempt, 30.0) * (0.5 + random.random())
+    """Multiply the capped exponential delay (up to 30 s) by a factor in [0.5, 1.5)."""
+    delay = 30.0 if attempt >= 6 else 0.5 * 2**attempt
+    return delay * (0.5 + random.random())
 
 
 def retrying(
@@ -83,10 +86,47 @@ class RetryState:
         # Each retry consumes one finite budget, so their sum bounds the run.
         self.max_retries = sum(rule.max_retries for rule in self.rules)
         self.used = [0] * len(self.rules)
+        self._inactive: dict[str, int] = {}
         self.patterns = [
             re.compile(rule.message) if rule.message is not None else None
             for rule in self.rules
         ]
+
+    def _key(self, index: int) -> str:
+        # Keep counters attached to their matchers across rule reordering and
+        # budget changes. Do not copy message patterns into checkpoint metadata.
+        if index == len(self.rules) - 1:
+            return "default"
+        rule = self.rules[index]
+        statuses = (
+            sorted(set(rule.status_code), key=str)
+            if rule.status_code is not None
+            else None
+        )
+        data = json.dumps((rule.type, statuses, rule.message))
+        return hashlib.sha256(data.encode()).hexdigest()
+
+    def snapshot(self) -> dict[str, int]:
+        """Counters for the retry rules that admitted another attempt."""
+        return self._inactive | {self._key(i): n for i, n in enumerate(self.used) if n}
+
+    def restore(self, usage: dict[str, int]) -> None:
+        for key, count in usage.items():
+            if key != "default" and not re.fullmatch("[a-f0-9]{64}", key):
+                raise ValueError("invalid saved retry rule")
+            if type(count) is not int or count < 0:
+                raise ValueError("invalid saved retry count")
+        # Keep history even if a rule is disabled or removed temporarily.
+        # Only the first of two identical matchers can admit a retry.
+        self._inactive = usage.copy()
+        self.used = [
+            self._inactive.pop(self._key(i), 0) for i in range(len(self.rules))
+        ]
+
+    @property
+    def spent(self) -> int:
+        """Count only the current budget consumed by each rule."""
+        return sum(min(n, rule.max_retries) for n, rule in zip(self.used, self.rules))
 
     def next_error(self, errors: Iterable[Error]) -> Error | None:
         """Consume one retry for the first eligible error in capture order.

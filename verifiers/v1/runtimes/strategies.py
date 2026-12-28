@@ -1,6 +1,5 @@
 """Colocated execution, local Compose, and native Prime service VMs."""
 
-import asyncio
 from collections.abc import Mapping, Sequence
 from contextlib import AsyncExitStack, asynccontextmanager
 from functools import partial
@@ -9,6 +8,7 @@ from verifiers.v1.runtimes import PrimeBackend, PrimeConfig
 from verifiers.v1.runtimes.compose import compose_services
 from verifiers.v1.runtimes.deployment import ServicesSpec, _DeploymentStrategy
 from verifiers.v1.runtimes.private_network import lan_host, private_network
+from verifiers.v1.utils.concurrency import gather_owned
 from verifiers.v1.utils.logging import get_logger
 
 logger = get_logger(__name__)
@@ -103,12 +103,10 @@ class _PrivateNetworkDeployment(_DeploymentStrategy):
             d.hosts["main"] = lan_host(d.backend)
         d.execution_backend = d.harness_backend = d.backend
         if self._apply_internal_at_start and self._internal:
-            await asyncio.gather(
-                *(
-                    d.target_backends[name].prepare_execution([])
-                    for name in self._internal
-                    if name in d.target_backends
-                )
+            await gather_owned(
+                d.target_backends[name].prepare_execution([])
+                for name in self._internal
+                if name in d.target_backends
             )
 
     async def prepare_execution(self, d, routes, state_route=None):
@@ -121,11 +119,9 @@ class _PrivateNetworkDeployment(_DeploymentStrategy):
                 return []
             return [backend.host_url(state_route)] if state_route else []
 
-        await asyncio.gather(
-            *(
-                backend.prepare_execution(own(name, backend))
-                for name, backend in d.target_backends.items()
-            ),
+        await gather_owned(
+            backend.prepare_execution(own(name, backend))
+            for name, backend in d.target_backends.items()
         )
 
     async def stop_execution(self, d):
