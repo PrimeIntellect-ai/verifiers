@@ -3343,16 +3343,16 @@ wheels = [
 
 [[package]]
 name = "prime-tunnel"
-version = "0.1.17"
+version = "0.1.19"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "httpx" },
     { name = "pydantic" },
     { name = "tenacity" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/c5/53/feb14c6188ef6abcd1a57a75acf5283f933f798031eecd7082efc645c591/prime_tunnel-0.1.17.tar.gz", hash = "sha256:dbdb41d14246b3f9a9a825a13413d8f8738e1cf44fae493b5c6235a1f9438b8e", size = 27152, upload-time = "2026-11-02T20:27:38.759Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/38/04/c69f46636059c9aec785a69e3c6b6c3d277d2f68ec2c582808b4d5abff9a/prime_tunnel-0.1.19.tar.gz", hash = "sha256:d1d91ca5741aff65e2b50975458c8b3827726f4c48137c8c14e1502b472b1b81", size = 28167, upload-time = "2026-12-28T17:24:00.467Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/c4/15/7e0ae988c2a526941b882951856b8ab9cdd065e52771c4e6f4abc7b3f519/prime_tunnel-0.1.17-py3-none-any.whl", hash = "sha256:0d78793706724709b57335ac40cff421357ed5953496bbc532c5db4040e416d0", size = 21381, upload-time = "2026-11-02T20:27:37.578Z" },
+    { url = "https://files.pythonhosted.org/packages/de/f0/cc2f37b25057489972e5ab2689faef1875507947956e257f3e3788a07372/prime_tunnel-0.1.19-py3-none-any.whl", hash = "sha256:26cdc62eebc3b51243fd7f7430f058edb10c3e66f1f25b97e04f1a898d207d5b", size = 21893, upload-time = "2026-12-28T17:23:59.324Z" },
 ]
 
 [[package]]
@@ -4300,7 +4300,7 @@ wheels = [
 
 [[package]]
 name = "renderers"
-version = "0.4.1"
+version = "0.4.2.dev38"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "jinja2" },
@@ -4311,14 +4311,13 @@ dependencies = [
     { name = "prime-pydantic-config" },
     { name = "tiktoken" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/b3/17/2b1c13ae2e194860ff7d1b77d2e35085e25dce9faf3694f80b01eccfb239/renderers-0.4.1.tar.gz", hash = "sha256:53ca5ffddfe985310e122d3df047a5301e23141e1d5dbfe06a1bbbe4818cb55f", size = 516305, upload-time = "2026-12-21T20:05:15.456Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/3d/6c/4f0345aebd99637de7fe0deddedee706ff43b2fb0b9bcf9a18f591a9008d/renderers-0.4.2.dev38.tar.gz", hash = "sha256:214ea3f8b1844c94c5ed933256c874a09ac40661ed5db3138958dded25309061", size = 508264, upload-time = "2026-12-28T08:18:09.385Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/19/5a/069667e42e147972478a0d0ef557e01d258300c5e1614989597f3b9bfbe8/renderers-0.4.1-py3-none-any.whl", hash = "sha256:89184224b9eb06cd241bc8e992a0a8dcb09b1a6b353819816c6c6016007bde06", size = 295814, upload-time = "2026-12-21T20:05:13.845Z" },
+    { url = "https://files.pythonhosted.org/packages/b3/13/0c472da08340e7f392fd41a8dbb9ea44cb38979e58bfd7cdf4f977c1c472/renderers-0.4.2.dev38-py3-none-any.whl", hash = "sha256:684e49512f89637fb824a2586911d67af395f1342a440cb076e4d63523ab5b4b", size = 239086, upload-time = "2026-12-28T08:18:07.98Z" },
 ]
 
 [package.optional-dependencies]
 multimodal = [
-    { name = "pillow" },
     { name = "transformers" },
 ]
 
@@ -5218,9 +5217,9 @@ requires-dist = [
     { name = "openenv", marker = "extra == 'openenv'", specifier = ">=0.4.1" },
     { name = "prime-pydantic-config", extras = ["toml"], specifier = ">=0.4.3" },
     { name = "prime-sandboxes", specifier = ">=0.5.25" },
-    { name = "prime-tunnel", specifier = ">=0.1.17" },
+    { name = "prime-tunnel", specifier = ">=0.1.19" },
     { name = "pydantic", specifier = ">=2.12.3" },
-    { name = "renderers", extras = ["multimodal"], specifier = ">=0.4.1" },
+    { name = "renderers", extras = ["multimodal"], specifier = ">=0.4.2.dev38" },
     { name = "tenacity", specifier = ">=8.5.0" },
     { name = "textarena", marker = "extra == 'ta'", specifier = "==0.7.4" },
     { name = "tomli-w", specifier = ">=1.0.0" },

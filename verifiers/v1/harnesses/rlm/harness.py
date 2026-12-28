@@ -60,8 +60,11 @@ class CompactionConfig(BaseConfig):
     """Context compaction policy for the RLM agent loop."""
 
     summarize_at_tokens: PositiveInt | None = None
-    """Compact at this token count. When unset, compact when 16k tokens remain below the
-    model context window when the provider advertises it."""
+    """Compact at this token count. When unset, compact when the summary budget plus 8k
+    tokens remain below the model context window when the provider advertises it."""
+    summary_budget_tokens: PositiveInt | None = None
+    """Longest accepted summary, reasoning included; `None` = nano-rlm's default (24,576).
+    In training mode a longer summary ends the rollout with a format violation."""
     max_compactions: PositiveInt | None = None
     """Compactions per session before the engine stops compacting; `None` =
     nano-rlm's default."""
@@ -73,7 +76,7 @@ class CompactionConfig(BaseConfig):
 class RLMHarnessConfig(HarnessConfig):
     dialect: Literal["chat_completions"] = "chat_completions"
     version: str = Field(
-        default="6befbd33a877f01193bbb1227f8346f811d1c13a", min_length=1
+        default="d536846044f5a7a3ee1f11f3d3046774124cef2b", min_length=1
     )
     """Git ref (branch, tag, or commit) of nano-rlm to install. Must know every
     field this harness puts on the wire, i.e. be at least the default ref."""

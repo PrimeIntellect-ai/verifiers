@@ -39,6 +39,25 @@ RUN dir="/var/tmp/vf-antigravity/${VERSION}" \
  && chmod -R a+rX "/var/tmp/vf-antigravity"
 USER 10001
 
+FROM dependencies AS archipelago
+ARG VERSION=888cfeef61d2b2244e9db2abd33d4241aa155c85
+ARG ACP_VERSION=1.1.0
+RUN dir="/var/tmp/vf-archipelago" \
+ && mkdir -p "$dir" \
+ && curl -fsSL --retry 5 --retry-max-time 60 "https://codeload.github.com/Mercor-Intelligence/archipelago/tar.gz/${VERSION}" -o /tmp/archipelago.tar.gz \
+ && extract="$(mktemp -d)" \
+ && tar -xzf /tmp/archipelago.tar.gz -C "$extract" \
+ && cp -a "$extract"/*/agents/. "$dir/" \
+ && rm -rf /tmp/archipelago.tar.gz "$extract" \
+ && UV_PYTHON_INSTALL_DIR="$dir/python" UV_CACHE_DIR=/tmp/uv-cache UV_LINK_MODE=copy \
+      uv sync --project "$dir" --python 3.13 --frozen --no-default-groups --no-install-project \
+ && UV_CACHE_DIR=/tmp/uv-cache UV_LINK_MODE=copy \
+      uv pip install --python "$dir/.venv/bin/python" --no-cache "agent-client-protocol==${ACP_VERSION}" \
+ && rm -rf /tmp/uv-cache \
+ && test -x "$dir/.venv/bin/python" \
+ && chmod -R a+rX "$dir"
+USER 10001
+
 FROM dependencies AS claude-code
 ARG VERSION=2.1.353
 ARG ACP_VERSION=0.119.0
@@ -219,7 +238,7 @@ RUN dir="/var/tmp/vf-prime-agent" \
 USER 10001
 
 FROM dependencies AS rlm
-ARG VERSION=6befbd33a877f01193bbb1227f8346f811d1c13a
+ARG VERSION=d536846044f5a7a3ee1f11f3d3046774124cef2b
 RUN hash=$(printf '%s' "$VERSION" | sha256sum | cut -d' ' -f1) \
  && dir="/var/tmp/vf-rlm-${hash}" \
  && mkdir -p "$dir/checkout" \

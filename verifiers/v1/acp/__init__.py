@@ -96,13 +96,22 @@ class ACPHarness(Harness[ConfigT]):
             return ACPHarnessSession(self, env, config=None)
         # Prepare private state before the client writes any config or credentials.
         paths = [env.agent_dir, f"{env.agent_dir}/.acp"]
-        if not self.needs_workspace_fs and env.workspace.info.workdir:
-            paths.append(env.workspace.info.workdir)
         created = await run_control(
             env.harness, ["mkdir", "-p", "-m", "700", "--", *paths]
         )
         if created.exit_code:
             raise HarnessError(f"cannot create private ACP directory: {created.stderr}")
+        if not self.needs_workspace_fs and (workdir := env.workspace.info.workdir):
+            owner = (
+                env.harness.with_user("root")
+                if getattr(env.harness.backend, "SUPPORTS_USER_SWITCHING", False)
+                else env.harness
+            )
+            created_wd = await run_control(owner, ["mkdir", "-p", "--", workdir])
+            if created_wd.exit_code:
+                raise HarnessError(
+                    f"cannot create ACP working directory {workdir!r}: {created_wd.stderr}"
+                )
         return ACPHarnessSession(self, env, await self.prepare_acp(env))
 
     async def launch(self, env: ExecutionEnv) -> ProgramResult:
