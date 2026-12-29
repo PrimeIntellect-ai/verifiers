@@ -3,7 +3,6 @@
 import argparse
 import asyncio
 import fcntl
-import hashlib
 import json
 import logging
 import os
@@ -262,88 +261,6 @@ def _drain_in_background(fd: int) -> None:
             os.close(copy)
 
 
-_WORKSPACE_REV_MAX_ENTRIES = 512
-_WORKSPACE_REV_MAX_FILE_BYTES = 1_048_576
-_WORKSPACE_REV_TIMEOUT = 1.0
-
-
-def workspace_revision(cwd: str | Path | None = None) -> str | None:
-    """Return a deterministic `git:<head>:<worktree-digest>` fingerprint, or None outside git.
-
-    Captures HEAD plus the exact dirty/untracked worktree state (file contents up to 1 MiB,
-    stat metadata for larger files) so trace analysis can tell whether a later edit modified
-    the workspace after an earlier passing test run.
-    """
-    workdir = str(cwd) if cwd is not None else os.getcwd()
-    try:
-        top = subprocess.run(
-            ["git", "rev-parse", "--show-toplevel", "HEAD"],
-            cwd=workdir,
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-            timeout=_WORKSPACE_REV_TIMEOUT,
-            check=False,
-        )
-        if top.returncode != 0:
-            return None
-        lines = top.stdout.splitlines()
-        if len(lines) < 2:
-            return None
-        root, head = Path(lines[0]), lines[1].strip()
-        status = subprocess.run(
-            ["git", "status", "--porcelain=v1", "-z", "--untracked-files=normal"],
-            cwd=root,
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            timeout=_WORKSPACE_REV_TIMEOUT,
-            check=False,
-        )
-        if status.returncode != 0:
-            return None
-    except (OSError, subprocess.SubprocessError):
-        return None
-
-    entries: list[tuple[bytes, bytes]] = []
-    tokens = status.stdout.split(b"\0")
-    i = 0
-    while i < len(tokens):
-        token = tokens[i]
-        i += 1
-        if not token or len(token) < 4:
-            continue
-        xy = token[:2]
-        rel = token[3:]
-        entries.append((xy, rel))
-        # Renames/copies emit an extra NUL-terminated source path immediately after.
-        if xy[:1] in (b"R", b"C") or xy[1:2] in (b"R", b"C"):
-            i += 1
-    entries.sort()
-
-    digest = hashlib.sha256()
-    digest.update(head.encode("utf-8"))
-    digest.update(b"\0")
-    digest.update(str(len(entries)).encode("ascii"))
-    digest.update(b"\0")
-    for xy, rel in entries[:_WORKSPACE_REV_MAX_ENTRIES]:
-        digest.update(xy)
-        digest.update(b":")
-        digest.update(rel)
-        digest.update(b"\0")
-        try:
-            target = root / os.fsdecode(rel)
-            if target.is_file() and not target.is_symlink():
-                stat = target.stat()
-                if stat.st_size <= _WORKSPACE_REV_MAX_FILE_BYTES:
-                    digest.update(target.read_bytes())
-                else:
-                    digest.update(f"stat:{stat.st_size}:{stat.st_mtime_ns}".encode())
-        except OSError:
-            digest.update(b"<unreadable>")
-        digest.update(b"\0")
-    return f"git:{head[:12]}:{digest.hexdigest()[:16]}"
-
-
 def _run_bash_detailed(command: str) -> tuple[str, dict[str, Any]]:
     started = time.time()
     cwd = os.getcwd()
@@ -440,10 +357,9 @@ def _run_bash_detailed(command: str) -> tuple[str, dict[str, Any]]:
             "status": "ok" if returncode == 0 else "error",
             "exit_code": returncode,
             "timed_out": False,
-            "detached_jobs": held_open,
+            "held_pipes": held_open,
             "cwd": cwd,
             "command": command if isinstance(command, str) else None,
-            "workspace_revision": workspace_revision(cwd),
             "output_bytes": size,
             "truncated": truncated,
             "time": {"start": started, "end": time.time()},
@@ -455,10 +371,9 @@ def _run_bash_detailed(command: str) -> tuple[str, dict[str, Any]]:
             "status": "timeout" if timed_out else "error",
             "exit_code": returncode,
             "timed_out": timed_out,
-            "detached_jobs": held_open,
+            "held_pipes": held_open,
             "cwd": cwd,
             "command": command if isinstance(command, str) else None,
-            "workspace_revision": workspace_revision(cwd),
             "output_bytes": len(text.encode("utf-8")) if size is None else size,
             "truncated": truncated,
             "time": {"start": started, "end": time.time()},
@@ -470,75 +385,34 @@ def run_bash(command: str) -> str:
     return _run_bash_detailed(command)[0]
 
 
-def _run_edit_detailed(
-    path: Any, old_str: Any, new_str: Any
-) -> tuple[str, dict[str, Any]]:
-    started = time.time()
-    cwd = os.getcwd()
-
-    def _error(text: str, resolved: Path | None = None) -> tuple[str, dict[str, Any]]:
-        return text, {
-            "status": "error",
-            "cwd": cwd,
-            "path": str(resolved)
-            if resolved is not None
-            else (path if isinstance(path, str) else None),
-            "file_sha256": None,
-            "workspace_revision": workspace_revision(
-                resolved.parent
-                if resolved is not None and resolved.parent.exists()
-                else cwd
-            ),
-            "output_bytes": len(text.encode("utf-8")),
-            "truncated": False,
-            "time": {"start": started, "end": time.time()},
-        }
-
+def run_edit(path: str, old_str: str, new_str: str) -> str:
     if not isinstance(path, str) or not path:
-        return _error("error: 'path' is required")
+        return "error: 'path' is required"
     if not isinstance(old_str, str) or not isinstance(new_str, str):
-        return _error("error: 'old_str' and 'new_str' must be strings")
+        return "error: 'old_str' and 'new_str' must be strings"
     if not old_str:
         # '' matches everywhere (''.count('') == 1 on an empty file), so it would insert
         # rather than replace — reject it to keep the "exactly once" contract honest.
-        return _error("error: 'old_str' must be a non-empty string")
+        return "error: 'old_str' must be a non-empty string"
     filepath = Path(path)
     if not filepath.is_absolute():
         filepath = Path.cwd() / filepath
     if not filepath.exists():
-        return _error(f"error: {path} not found", filepath)
+        return f"error: {path} not found"
     # Reading/writing can fail on a directory, permissions, or non-text content; return the
     # error as a tool result instead of letting it abort the chat loop.
     try:
         content = filepath.read_text()
     except Exception as e:  # noqa: BLE001 - tool failures are returned to the model
-        return _error(f"error: could not read {path}: {e}", filepath)
+        return f"error: could not read {path}: {e}"
     count = content.count(old_str)
     if count != 1:
-        return _error(
-            f"error: old_str must appear exactly once in {path} (found {count})",
-            filepath,
-        )
-    updated = content.replace(old_str, new_str, 1)
+        return f"error: old_str must appear exactly once in {path} (found {count})"
     try:
-        filepath.write_text(updated)
+        filepath.write_text(content.replace(old_str, new_str, 1))
     except Exception as e:  # noqa: BLE001 - tool failures are returned to the model
-        return _error(f"error: could not write {path}: {e}", filepath)
-    text = f"Edited {path}"
-    return text, {
-        "status": "ok",
-        "cwd": cwd,
-        "path": str(filepath),
-        "file_sha256": hashlib.sha256(updated.encode("utf-8")).hexdigest(),
-        "workspace_revision": workspace_revision(filepath.parent),
-        "output_bytes": len(text.encode("utf-8")),
-        "truncated": False,
-        "time": {"start": started, "end": time.time()},
-    }
-
-
-def run_edit(path: str, old_str: str, new_str: str) -> str:
-    return _run_edit_detailed(path, old_str, new_str)[0]
+        return f"error: could not write {path}: {e}"
+    return f"Edited {path}"
 
 
 def _accumulate_reasoning_details(
@@ -965,17 +839,6 @@ async def gate_tool_call(
     return decision
 
 
-def _tool_result_url(args: argparse.Namespace) -> str:
-    interception_url = getattr(args, "tool_interception_url", "")
-    if interception_url:
-        return interception_url.rstrip("/") + "/result"
-    base_url = getattr(args, "base_url", "")
-    if not base_url:
-        return ""
-    base = base_url.rstrip("/").removesuffix("/v1")
-    return f"{base}/tool/result"
-
-
 async def report_tool_execution(
     client: httpx.AsyncClient | None,
     url: str,
@@ -986,15 +849,19 @@ async def report_tool_execution(
     if client is None or not url:
         return
     try:
-        await client.post(
+        response = await client.post(
             url,
             json=record,
             headers={"Authorization": f"Bearer {api_key}"},
             timeout=5.0,
         )
+        if response.is_error:
+            logging.getLogger(__name__).warning(
+                "tool execution report rejected: status=%s", response.status_code
+            )
     except Exception:
-        logging.getLogger(__name__).debug(
-            "tool execution provenance report failed", exc_info=True
+        logging.getLogger(__name__).warning(
+            "tool execution report failed", exc_info=True
         )
 
 
@@ -1007,7 +874,7 @@ async def run_chat_loop(
     tool_client: httpx.AsyncClient | None,
 ) -> None:
     """Run the tool-calling conversation until a text-only reply or context exhaustion."""
-    result_url = _tool_result_url(args)
+    result_url = getattr(args, "tool_result_url", "")
     while True:
         try:
             completion, messages = await compactor.complete(messages)
@@ -1035,51 +902,39 @@ async def run_chat_loop(
             }
             if args.tool_interception_url:
                 assert tool_client is not None
-                started = time.time()
                 decision = await gate_tool_call(
                     tool_client, args.tool_interception_url, args.api_key, call
                 )
                 if decision["action"] == "deny":
                     denied = bound_tool_message(decision["message"])
                     messages.append(denied)
-                    denied_text = str(denied.get("content", ""))
-                    tool_result_tokens += estimated_tokens(denied_text)
-                    await report_tool_execution(
-                        tool_client,
-                        result_url,
-                        args.api_key,
-                        {
-                            "tool_call_id": call.id,
-                            "tool": name,
-                            "status": "denied",
-                            "output_bytes": len(denied_text.encode("utf-8")),
-                            "truncated": False,
-                            "time": {"start": started, "end": time.time()},
-                        },
+                    tool_result_tokens += estimated_tokens(
+                        str(denied.get("content", ""))
                     )
                     continue
-            started = time.time()
-            meta: dict[str, Any] | None = None
+            bash_meta: dict[str, Any] | None = None
             try:
                 tool_args = json.loads(call.function.arguments or "{}")
             except json.JSONDecodeError as e:
-                content = f"error: invalid JSON in tool arguments ({e}); resend the call with valid JSON"
-                meta = {"status": "error"}
+                content: Any = f"error: invalid JSON in tool arguments ({e}); resend the call with valid JSON"
             else:
                 # Valid JSON can still be a non-object (`[]`, `42`, `null`).
                 if not isinstance(tool_args, dict):
                     content = f"error: tool arguments must be a JSON object, got {type(tool_args).__name__}; resend as an object"
-                    meta = {"status": "error"}
                 elif name in dispatch:
                     content = await call_mcp(servers, dispatch, name, tool_args)
-                    meta = {"status": "error" if content.startswith("error:") else "ok"}
                 elif name == "bash" and args.bash:
-                    content, meta = await asyncio.to_thread(
-                        _run_bash_detailed, tool_args.get("command", "")
-                    )
+                    if result_url:
+                        content, bash_meta = await asyncio.to_thread(
+                            _run_bash_detailed, tool_args.get("command", "")
+                        )
+                    else:
+                        content = await asyncio.to_thread(
+                            run_bash, tool_args.get("command", "")
+                        )
                 elif name == "edit" and args.edit:
-                    content, meta = await asyncio.to_thread(
-                        _run_edit_detailed,
+                    content = await asyncio.to_thread(
+                        run_edit,
                         tool_args.get("path"),
                         tool_args.get("old_str"),
                         tool_args.get("new_str"),
@@ -1092,28 +947,19 @@ async def run_chat_loop(
                         tool_args.get("num_results", 5),
                         args.search_block,
                     )
-                    meta = {"status": "error" if content.startswith("error:") else "ok"}
                 else:
                     content = f"error: unknown tool {name!r}"
-                    meta = {"status": "error"}
-            raw_bytes = len(content.encode("utf-8"))
             tool_message["content"] = content
             tool_message = bound_tool_message(tool_message)
-            bounded_content = str(tool_message["content"])
             messages.append(tool_message)
-            tool_result_tokens += estimated_tokens(bounded_content)
-            record: dict[str, Any] = {
-                "tool_call_id": call.id,
-                "tool": name,
-                "output_bytes": raw_bytes,
-                "truncated": bounded_content != content,
-                "time": {"start": started, "end": time.time()},
-            }
-            if meta is not None:
-                record.update(meta)
-                if bounded_content != content:
-                    record["truncated"] = True
-            await report_tool_execution(tool_client, result_url, args.api_key, record)
+            tool_result_tokens += estimated_tokens(str(tool_message["content"]))
+            if bash_meta is not None:
+                await report_tool_execution(
+                    tool_client,
+                    result_url,
+                    args.api_key,
+                    {"tool_call_id": call.id, "tool": name, **bash_meta},
+                )
         if compactor.reached(completion, tool_result_tokens) and compactable(messages):
             messages = await compactor.compact(messages)
 
@@ -1137,6 +983,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--initial-messages-file", default="")
     parser.add_argument("--mcp-config", default="")
     parser.add_argument("--tool-interception-url", default="")
+    parser.add_argument("--tool-result-url", default="")
     parser.add_argument("--bash", action="store_true")
     parser.add_argument("--compaction", action="store_true")
     parser.add_argument("--summarize-at-tokens", type=int)
@@ -1164,7 +1011,7 @@ async def main() -> None:
             timeout=httpx.Timeout(None, connect=5.0),
             verify=certifi.where(),
         )
-        if args.tool_interception_url or args.base_url
+        if args.tool_interception_url or args.tool_result_url
         else None
     )
     config = json.loads(args.mcp_config or "{}")

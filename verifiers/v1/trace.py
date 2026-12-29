@@ -495,41 +495,35 @@ class ModelCall(BaseModel):
     """Metadata advertised by the ACP harness for this model request."""
 
 
-ToolExecutionStatus = Literal["ok", "error", "timeout", "denied"]
+ToolExecutionStatus = Literal["ok", "error", "timeout"]
 
 
 class ToolExecution(BaseModel):
-    """Structured execution provenance reported out-of-band by a harness tool runner.
+    """Structured subprocess execution diagnostics reported out-of-band by a harness.
 
     Recorded alongside `Trace.calls` without altering `ToolMessage.content` seen by
-    the model, so downstream scoring, diagnostics, and trace analysis can inspect
-    actual exit codes, detached jobs, file hashes, and workspace revisions directly.
+    the model, so offline analysis and diagnostics can inspect actual exit codes,
+    timeouts, held pipes, and output truncation directly.
     """
 
     tool_call_id: str
     """The assistant tool call id this execution corresponds to."""
     tool: str
-    """Name of the tool executed (e.g. `bash`, `edit`, `search`, or an MCP tool)."""
+    """Name of the tool executed (e.g. `bash`)."""
     node: int | None = None
-    """Index into `Trace.nodes` of the issuing assistant message, resolved at ingest."""
+    """Index into `Trace.nodes` of the issuing assistant message, resolved server-side."""
     status: ToolExecutionStatus = "ok"
-    """Normalized execution outcome (`ok`, `error`, `timeout`, or `denied`)."""
+    """Normalized execution outcome (`ok`, `error`, or `timeout`)."""
     exit_code: int | None = None
     """Process exit status for subprocess-backed tools such as `bash`."""
     timed_out: bool = False
     """Whether the tool execution exceeded its timeout and was terminated."""
-    detached_jobs: bool = False
+    held_pipes: bool = False
     """Whether descendant processes kept stdout/stderr pipes open after exit."""
     cwd: str | None = None
     """Working directory in which the tool executed, when applicable."""
     command: str | None = None
     """Shell command executed by `bash`, when applicable."""
-    path: str | None = None
-    """Resolved target file path for file-mutating tools such as `edit`."""
-    file_sha256: str | None = None
-    """SHA-256 hex digest of the target file after a successful write."""
-    workspace_revision: str | None = None
-    """Deterministic git HEAD + dirty worktree fingerprint captured after execution."""
     output_bytes: int | None = None
     """Total raw output size in bytes before any truncation."""
     truncated: bool = False

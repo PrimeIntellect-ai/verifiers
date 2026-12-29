@@ -863,22 +863,33 @@ class InterceptionServer(Interception):
             record = ToolExecution.model_validate(body)
         except (ValueError, ValidationError) as error:
             return web.json_response({"error": str(error)}, status=400)
+        if not record.tool_call_id:
+            return web.json_response(
+                {"error": "tool_call_id must be non-empty"}, status=400
+            )
+        # Always resolve node attribution server-side; ignore caller-supplied values.
+        record.node = None
         with session.waits():
             await session.flowing.wait()
             with session.committing():
-                if record.node is None and record.tool_call_id:
-                    for index in range(len(session.trace.nodes) - 1, -1, -1):
-                        message = session.trace.nodes[index].message
-                        if (
-                            isinstance(message, AssistantMessage)
-                            and message.tool_calls
-                            and any(
-                                call.id == record.tool_call_id
-                                for call in message.tool_calls
-                            )
-                        ):
-                            record.node = index
-                            break
+                for index in range(len(session.trace.nodes) - 1, -1, -1):
+                    message = session.trace.nodes[index].message
+                    if (
+                        isinstance(message, AssistantMessage)
+                        and message.tool_calls
+                        and any(
+                            call.id == record.tool_call_id
+                            for call in message.tool_calls
+                        )
+                    ):
+                        record.node = index
+                        break
+                if any(
+                    existing.node == record.node
+                    and existing.tool_call_id == record.tool_call_id
+                    for existing in session.trace.tool_executions
+                ):
+                    return web.json_response({"ok": True, "duplicate": True})
                 session.trace.tool_executions.append(record)
                 session.trace.notify()
         return web.json_response({"ok": True})
