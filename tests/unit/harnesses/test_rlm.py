@@ -127,3 +127,13 @@ def test_rlm_image_input_is_opt_in():
         _sent_policy(RLMHarnessConfig(id="rlm", vision=True), DockerConfig())["vision"]
         is True
     )
+
+
+@pytest.mark.parametrize(
+    ("network", "expected"),
+    [({}, None), ({"allow": []}, None), ({"block": ["a.com"]}, ["a.com"])],
+)
+def test_rlm_search_hides_only_sites_blocked_by_name(network, expected):
+    config = RLMHarnessConfig(id="rlm", builtin_skills=["search"])
+    contract = _sent_contract(config, DockerConfig(**network))
+    assert contract.get("network_block") == expected
