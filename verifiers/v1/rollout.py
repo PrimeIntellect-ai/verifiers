@@ -48,6 +48,7 @@ from verifiers.v1.runtimes.private_network import tool_vms
 from verifiers.v1.session import (
     RolloutLimits,
     RolloutSession,
+    current_rollout_session,
     hook_boundary,
 )
 from verifiers.v1.state import state_cls
@@ -876,16 +877,20 @@ class Rollout:
                             )
                             else {}
                         )
-                        self._harness_session = await self.harness.session(
-                            self.route.ctx,
-                            self.trace,
-                            self._agent_runtime,
-                            self._endpoint,
-                            self._secret,
-                            self._urls,
-                            harness_data,
-                            **session_kwargs,
-                        )
+                        session_token = current_rollout_session.set(self._session)
+                        try:
+                            self._harness_session = await self.harness.session(
+                                self.route.ctx,
+                                self.trace,
+                                self._agent_runtime,
+                                self._endpoint,
+                                self._secret,
+                                self._urls,
+                                harness_data,
+                                **session_kwargs,
+                            )
+                        finally:
+                            current_rollout_session.reset(session_token)
                         self._harness_session.memory = self._memory
         except TimeoutError as e:
             # Only our expired setup budget owns the timeout; a provider can

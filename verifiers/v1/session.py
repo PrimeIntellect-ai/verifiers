@@ -16,6 +16,7 @@ or the graph.
 
 import asyncio
 import contextlib
+import contextvars
 import copy
 import hashlib
 import inspect
@@ -69,6 +70,12 @@ logger = get_logger(__name__)
 
 MCPProxy = Callable[[str], AbstractAsyncContextManager[str]]
 ToolResultKey = tuple[int | str, str]
+
+current_rollout_session: contextvars.ContextVar["RolloutSession | None"] = (
+    contextvars.ContextVar("vf_rollout_session", default=None)
+)
+"""Active `RolloutSession` during `Harness.session()` setup so meta-harnesses
+(e.g. `TeamHarness`) can register peer-scoped MCP proxies and causal-edge hooks."""
 # These Codex releases give brokered calls an exec-prefixed v4 UUID.
 _CODEX_NESTED_ID = re.compile(
     r"exec-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}"
@@ -474,6 +481,18 @@ class RolloutSession:
     last_request: tuple[list, Messages] = ((), [])
     """The last chat request's raw messages (copied: the server rewrites a body in place) and
     their parse, which the next request's equal prefix reuses instead of parsing again."""
+    last_request_by_peer: dict[str, tuple[list, Messages]] = field(
+        default_factory=dict, repr=False
+    )
+    """Per-peer parse cache for multi-agent team rollouts sharing one session."""
+    on_peer_request: Callable[[str | None], Any] | None = field(
+        default=None, repr=False
+    )
+    """Optional hook called at model request arrival (before upstream inference) for a peer."""
+    on_peer_commit: Callable[[str | None, int, Any], None] | None = field(
+        default=None, repr=False
+    )
+    """Optional hook called inside `committing()` when a peer's model turn commits to `trace`."""
     judge_only: bool = False
     """Serve packaged grader calls without touching the solver graph, limits, or state."""
     network_policy_source: Callable[[], NetworkPolicyConfig] | None = field(
