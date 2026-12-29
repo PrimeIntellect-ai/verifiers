@@ -44,6 +44,10 @@ def tunnel_limiter() -> CreationLimiter:
     return CreationLimiter("prime-tunnel", run_scope(), _TUNNELS_PER_MIN / 60)
 
 
+class _CreateTimedOut(Exception):
+    """The request that creates a tunnel timed out."""
+
+
 async def _keep_serving(client: "TunnelClient", on_gone=None) -> None:
     """Restart frpc whenever requests stop reaching the service through the URL, until the
     registration can't be used any more. The SDK logs its restarts."""
@@ -66,10 +70,13 @@ class PrimeTunnel(Tunnel[PrimeTunnelConfig]):
         """Bridge the host `port` to a public URL via prime_tunnel (frpc). Tunnel creation
         is network-bound and rate-capped (512/min, run-wide via the shared
         `tunnel_limiter`), so transient failures are retried; a terminal one raises
-        `TunnelError`. While held, frpc is restarted if requests stop reaching `port`, which
-        must answer `HEALTH_PATH`. The tunnel is torn down on exit."""
+        `TunnelError`. A create request that timed out is not retried: the service may
+        still finish it, so every retry could leave another unused tunnel. While held, frpc
+        is restarted if requests stop reaching `port`, which must answer `HEALTH_PATH`. The
+        tunnel is torn down on exit."""
+        import httpx
         from prime_tunnel import Tunnel as TunnelClient
-        from prime_tunnel import TunnelAuthError
+        from prime_tunnel import TunnelAuthError, TunnelTimeoutError
 
         from verifiers.v1.errors import TunnelError
         from verifiers.v1.utils.retries import retrying
@@ -78,12 +85,21 @@ class PrimeTunnel(Tunnel[PrimeTunnelConfig]):
         try:
             # Other hosts share the token. Back off through one full rate window.
             async for attempt in retrying(
-                retries=7, give_up=TunnelAuthError, label=label
+                retries=7, give_up=(TunnelAuthError, _CreateTimedOut), label=label
             ):
                 with attempt:
                     client = TunnelClient(local_port=port)
                     async with tunnel_limiter():
-                        url = str(await client.start()).rstrip("/")
+                        try:
+                            url = str(await client.start()).rstrip("/")
+                        except TunnelTimeoutError as e:
+                            # Safe to retry: frpc was slow to connect (no cause, and the
+                            # SDK deletes the tunnel), or the request was never sent.
+                            if e.__cause__ is None or isinstance(
+                                e.__cause__, (httpx.ConnectTimeout, httpx.PoolTimeout)
+                            ):
+                                raise
+                            raise _CreateTimedOut(str(e)) from e
         except Exception as e:
             raise TunnelError(f"{label} failed: {e}") from e
         watch = asyncio.create_task(_keep_serving(client, self.on_gone))
