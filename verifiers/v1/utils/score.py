@@ -80,12 +80,13 @@ def parse_judge_choice(
     allowed = "|".join(map(re.escape, choices_by_upper))
     choice_re = rf"(?<!\w)({allowed})(?!\w)"
     horizontal_space = r"[^\S\n]"
+    md = r"(?:\*\*|__|\*|_)?"
     # Keep trailing whitespace inside each optional group. Adjacent runs of
     # whitespace would retry every possible split when a choice is missing.
     final_choices = re.findall(
-        rf"^{horizontal_space}*FINAL{horizontal_space}+"
-        rf"(?:JUDGMENT|ANSWER|VERDICT){horizontal_space}*"
-        rf"(?:IS{horizontal_space}*)?(?:[:-]{horizontal_space}*)?{choice_re}",
+        rf"^{horizontal_space}*{md}FINAL{horizontal_space}+"
+        rf"(?:JUDGMENT|ANSWER|VERDICT){md}{horizontal_space}*"
+        rf"(?:IS{horizontal_space}*)?(?:[:-]{md}{horizontal_space}*)?{md}{choice_re}",
         text_upper,
         re.MULTILINE,
     )
@@ -95,11 +96,13 @@ def parse_judge_choice(
     if boxed := extract_boxed_answer(text, strict=True).strip():
         text_upper = boxed.upper()
     verdict_re = (
-        rf"(?:^|\n){horizontal_space}*(?:FINAL\s+JUDGMENT|FINAL\s+ANSWER|FINAL\s+VERDICT|"
-        r"JUDGMENT|VERDICT|ANSWER)\s*(?:IS\s*)?(?:[:-]\s*)?"
+        rf"^{horizontal_space}*{md}(?:FINAL\s+JUDGMENT|FINAL\s+ANSWER|FINAL\s+VERDICT|"
+        rf"JUDGMENT|VERDICT|ANSWER){md}\s*(?:IS\s*)?(?:[:-]{md}\s*)?"
     )
 
-    verdict = re.search(verdict_re, text_upper)
+    verdict = None
+    for verdict in re.finditer(verdict_re, text_upper, re.MULTILINE):
+        pass
     if verdict:
         match = re.search(choice_re, text_upper[verdict.end() :])
         return choices_by_upper.get(match.group(1)) if match else None
