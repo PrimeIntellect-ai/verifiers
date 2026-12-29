@@ -6,7 +6,6 @@ import fcntl
 import json
 import logging
 import os
-import re
 import select
 import selectors
 import struct
@@ -801,32 +800,28 @@ async def gate_tool_call(
     return decision
 
 
-_LEAKED_TOOL_RE = re.compile(
-    r"<tool_call>\s*\{|<\|tool_call\|>|<function=[a-zA-Z0-9_.:-]+>"
-)
+def format_recovery_message(choice: Choice, *, has_tools: bool) -> str | None:
+    """Return a recovery prompt for an empty normal-stop reply, else None.
 
-
-def format_recovery_message(
-    message: ChatCompletionMessage, *, has_tools: bool
-) -> str | None:
-    """Return a recovery prompt for an empty reply or leaked raw tool-call markup, else None."""
+    Only triggers on `finish_reason == "stop"` with no refusal, no tool calls, and
+    empty/whitespace content so refusals, length cutoffs, and valid text containing
+    code/markup examples are never nudged.
+    """
+    message = choice.message
+    if choice.finish_reason != "stop":
+        return None
+    if getattr(message, "refusal", None):
+        return None
     if message.tool_calls:
         return None
-    content = (message.content or "").strip()
-    if not content:
-        if has_tools:
-            return (
-                "Your previous response was empty (no text and no tool call). "
-                "Please either call a tool to continue or provide your final answer."
-            )
-        return "Your previous response was empty. Please provide your final answer."
-    if has_tools and _LEAKED_TOOL_RE.search(content):
+    if (message.content or "").strip():
+        return None
+    if has_tools:
         return (
-            "Your previous response contained raw tool-call markup that was not parsed "
-            "as a tool call. Please invoke the tool using the structured tool-calling "
-            "interface, or provide your final plain-text answer without tool-call tags."
+            "Your previous response was empty (no text and no tool call). "
+            "Please either call a tool to continue or provide your final answer."
         )
-    return None
+    return "Your previous response was empty. Please provide your final answer."
 
 
 async def run_chat_loop(
@@ -852,22 +847,22 @@ async def run_chat_loop(
             if compacting or not is_context_overflow(error):
                 raise
             return
-        message = completion.choices[0].message
+        choice = completion.choices[0]
+        message = choice.message
         messages.append(message.model_dump(exclude_none=True))
         if not message.tool_calls:
-            feedback = (
-                format_recovery_message(message, has_tools=bool(compactor.tools))
-                if format_retries < max_format_retries
-                else None
-            )
+            if max_format_retries <= 0:
+                return
+            feedback = format_recovery_message(choice, has_tools=bool(compactor.tools))
             if feedback is None:
                 return
+            if format_retries >= max_format_retries:
+                raise CompactionFormatViolation(
+                    f"empty reply persisted after {max_format_retries} recovery retries"
+                )
             format_retries += 1
+            # Do not compact on the recovery turn so the model sees the nudge verbatim.
             messages.append({"role": "user", "content": feedback})
-            if compactor.reached(
-                completion, estimated_tokens(feedback)
-            ) and compactable(messages):
-                messages = await compactor.compact(messages)
             continue
         tool_result_tokens = 0
         for call in message.tool_calls:

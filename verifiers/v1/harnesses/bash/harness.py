@@ -50,9 +50,10 @@ class BashHarnessConfig(HarnessConfig):
     for a fixed threshold, and `null` (`"None"` in TOML) to disable it."""
 
     max_format_retries: NonNegativeInt = 0
-    """Maximum nonfatal recovery nudges per rollout when a model turn emits an empty reply
-    or leaked raw tool-call markup instead of a parsed tool call. 0 (default) disables
-    recovery and keeps existing termination behavior."""
+    """Maximum nonfatal recovery nudges per rollout when a model emits an empty
+    normal-stop reply (`finish_reason == 'stop'`, no refusal, no text, and no tool
+    calls). Exhausting retries stops the rollout with `format_violation`. 0 (default)
+    disables recovery and keeps existing termination behavior."""
 
 
 class BashHarness(Harness[BashHarnessConfig]):
