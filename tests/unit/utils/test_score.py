@@ -126,3 +126,37 @@ def test_parse_judge_choice_uses_last_verdict_marker() -> None:
         )
         is None
     )
+    # Earlier single-line "Final judgment:" must not beat a later multiline "Final judgment:" or "Verdict:"
+    assert (
+        vf.parse_judge_choice(
+            "Final judgment: yes (initial hypothesis)\n"
+            "Step 2 fails on closer inspection.\n"
+            "Final judgment:\nno",
+            choices=("yes", "no"),
+        )
+        == "no"
+    )
+    assert (
+        vf.parse_judge_choice(
+            "Final judgment: yes (initial hypothesis)\n"
+            "Step 2 fails on closer inspection.\n"
+            "Verdict: no",
+            choices=("yes", "no"),
+        )
+        == "no"
+    )
+    # Markdown headings before verdict markers (both single-line and multiline)
+    assert (
+        vf.parse_judge_choice(
+            "Answer: The candidate claims yes.\n### Final judgment: no",
+            choices=("yes", "no"),
+        )
+        == "no"
+    )
+    assert (
+        vf.parse_judge_choice(
+            "Answer: The candidate claims yes.\n## **Verdict**:\nno",
+            choices=("yes", "no"),
+        )
+        == "no"
+    )
