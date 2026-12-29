@@ -67,7 +67,7 @@ async def run(task) -> vf.Trace:
     [
         (None, []),
         (vf.NetworkPolicyConfig(allow=["example.com"]), ["example.com"]),
-        (vf.NetworkPolicyConfig(), HOSTS),
+        (vf.NetworkPolicyConfig(allow=["*"]), HOSTS),
     ],
     ids=["undeclared", "one-host", "open"],
 )

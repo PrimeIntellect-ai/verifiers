@@ -2,17 +2,13 @@
 
 from fnmatch import fnmatchcase
 from glob import has_magic
-from itertools import product
 from pathlib import PurePosixPath
 from typing import Annotated, Any, Literal, Self, TypeVar
 
 from pydantic import Field, SerializeAsAny, field_validator, model_validator
 from pydantic_config import BaseConfig
 
-from verifiers.v1.utils.network import (
-    network_rule_matches,
-    parse_network_rule,
-)
+from verifiers.v1.utils.network import network_rule_matches
 
 
 class BindMount(BaseConfig):
@@ -76,22 +72,33 @@ def intersect_network_hosts(left: str, right: str) -> str:
 
 class NetworkPolicyConfig(BaseConfig):
     """What a box may reach. A runtime's own rules, a task's (`TaskData.network`) and a
-    task's scoring (`ScoringConfig.network`) all use it; a task's policy combines with its
-    runtime's rules: allowlists intersect and blocklists merge."""
+    task's scoring (`ScoringConfig.network`) all use it. A task's policy replaces its
+    runtime's rules."""
 
-    allow: list[str] = Field(default_factory=lambda: ["*"])
-    """Destinations allowed during execution; `*` is unrestricted and `[]` is
-    framework-only."""
+    allow: list[str] = Field(default_factory=list)
+    """Destinations allowed during execution; `[]` (the default) is framework-only and
+    `*` is unrestricted. A blocklist without an allowlist allows the rest."""
     block: list[str] = Field(default_factory=list)
     """Denied destinations; bare domains include subdomains, `*.` excludes the base
     domain, and any `*` makes the policy framework-only."""
+
+    @model_validator(mode="before")
+    @classmethod
+    def _blocklist_alone_allows_the_rest(cls, data: Any) -> Any:
+        if isinstance(data, dict) and data.get("block") and "allow" not in data:
+            return {**data, "allow": ["*"]}
+        return data
 
     @model_validator(mode="after")
     def validate_network_policy(self) -> Self:
         if not self.allow or "*" in self.block:
             # Empty allowlists and wildcard blocks both mean framework-only access.
+            # The canonical form stays unset, or `merge_defaults` would copy it into
+            # every override merged onto this config.
+            fields_set = set(self.model_fields_set)
             self.allow = []
             self.block = ["*"]
+            object.__setattr__(self, "__pydantic_fields_set__", fields_set)
         elif self.allow != ["*"] and self.block:
             raise ValueError(
                 "non-empty concrete allow and block egress lists are mutually exclusive"
@@ -110,46 +117,10 @@ class NetworkPolicyConfig(BaseConfig):
         ) and any(network_rule_matches(rule, scheme, host, port) for rule in self.allow)
 
     def with_task_network_policy(self, network: "NetworkPolicyConfig") -> Self:
-        values = self.model_dump()
-        # Intersection must not erase syntax the runtime cannot enforce.
-        task = type(self).model_validate(
-            {**values, "allow": network.allow, "block": network.block}
+        """This runtime with the task's policy in place of its own rules."""
+        return type(self).model_validate(
+            {**self.model_dump(), "allow": network.allow, "block": network.block}
         )
-        allow, block = task.allow, task.block
-        if "*" in allow:
-            allow = self.allow
-        elif "*" not in self.allow:
-            intersection = []
-            for left, right in product(allow, self.allow):
-                if left == right:
-                    intersection.append(left)
-                    continue
-                a, a_host, a_port = parse_network_rule(left)
-                b, b_host, b_port = parse_network_rule(right)
-                # Bare paths can be provider-specific CIDRs, not URL paths to discard.
-                if any(
-                    not url.hostname or (url.path and not url.scheme) for url in (a, b)
-                ):
-                    raise ValueError(
-                        f"cannot intersect network rules {left!r} and {right!r}"
-                    )
-                if (
-                    len({a.scheme, b.scheme} - {""}) > 1
-                    or len({a_port, b_port} - {None}) > 1
-                ):
-                    continue
-                host = intersect_network_hosts(a_host, b_host)
-                if not host:
-                    continue
-                scheme = a.scheme or b.scheme
-                port = a_port if a_port is not None else b_port
-                authority = f"[{host}]" if ":" in host else host
-                if port is not None:
-                    authority = f"{authority}:{port}"
-                intersection.append(f"{scheme}://{authority}" if scheme else authority)
-            allow = list(dict.fromkeys(intersection))
-        block = list(dict.fromkeys([*block, *self.block]))
-        return type(self).model_validate({**values, "allow": allow, "block": block})
 
 
 class SubprocessConfig(BaseConfig):

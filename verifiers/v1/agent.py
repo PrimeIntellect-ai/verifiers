@@ -125,7 +125,7 @@ def _check_borrowed_placement(
     be honored. Reject requirements that cannot be applied to the running box; an
     image mismatch on a container only warns, since sharing its world is the point."""
     validate_artifact_mounts(runtime.config, (a.source for a in task.data.artifacts))
-    task_policy = task.data.network.network_restricted
+    task_policy = task.data.network is not None and task.data.network.network_restricted
     base_policy = base_config if isinstance(base_config, NetworkPolicyConfig) else None
     if task_policy or (base_policy is not None and base_policy.network_restricted):
         config = runtime.config

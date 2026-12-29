@@ -385,7 +385,9 @@ class RolloutSession:
     route: ModelRoute
     """Where its model turns go; `ctx` is the route's current context."""
     trace: Trace
-    network_policy: NetworkPolicyConfig = field(default_factory=NetworkPolicyConfig)
+    network_policy: NetworkPolicyConfig = field(
+        default_factory=lambda: NetworkPolicyConfig(allow=["*"])
+    )
     """The resolved execution policy, including task-level restrictions."""
     trace_stops: list[Callable] = field(default_factory=list)
     limits: RolloutLimits = field(default_factory=RolloutLimits)

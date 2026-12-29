@@ -428,7 +428,7 @@ class DockerBackend(RuntimeBackend):
         # one sends its egress through it too, open until prepare_execution applies the
         # policy.
         await self._start_proxy(
-            NetworkPolicy(NetworkPolicyConfig(), [], allow_non_global=True)
+            NetworkPolicy(NetworkPolicyConfig(allow=["*"]), [], allow_non_global=True)
             if self._restricted
             else NetworkPolicy(NetworkPolicyConfig(allow=[]), [])
         )
@@ -536,7 +536,7 @@ class DockerBackend(RuntimeBackend):
             return
         if routes is None:
             self._proxy.policy = NetworkPolicy(
-                NetworkPolicyConfig(), [], allow_non_global=True
+                NetworkPolicyConfig(allow=["*"]), [], allow_non_global=True
             )
             if self._cut:
                 await self._net_admin(
