@@ -259,10 +259,19 @@ fn spawn(launch: &Launch, files: &Files, signals: SigSet) -> Result<(Child, Opti
     cmd.arg0(argv0)
         .args(&launch.argv[1..])
         .current_dir(&launch.cwd);
-    // Cleanup stops unfinished command trees (`marker:seq`) while preserving
-    // background services left behind by commands that exited normally.
+    // ExecutionConnection supplies a hex UUID and a numeric sequence outside
+    // the launch request. Keep the cleanup tag unambiguous for process reaping.
     if let Ok(marker) = std::env::var("VF_EXEC_ID") {
-        let seq = std::env::var("VF_EXEC_SEQ").ok().filter(|s| !s.is_empty());
+        ensure!(
+            marker.len() == 32 && marker.bytes().all(|b| b.is_ascii_hexdigit()),
+            "invalid workspace execution marker"
+        );
+        let seq = std::env::var("VF_EXEC_SEQ")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .map(|s| s.parse::<u64>())
+            .transpose()
+            .context("invalid workspace execution sequence")?;
         cmd.env_remove("VF_EXEC_SEQ");
         let value = match (launch.keep_detached, seq) {
             (true, Some(seq)) => format!("{marker}:{seq}"),

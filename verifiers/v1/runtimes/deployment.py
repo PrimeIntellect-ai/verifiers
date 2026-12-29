@@ -27,7 +27,12 @@ from verifiers.v1.runtimes import (
     RuntimeConfig,
     provision_runtime,
 )
-from verifiers.v1.runtimes.base import Snapshot, register, require_separate_harness
+from verifiers.v1.runtimes.base import (
+    Snapshot,
+    WorkspaceNetworkRestoreError,
+    register,
+    require_separate_harness,
+)
 from verifiers.v1.runtimes.compose import ComposeSpec
 from verifiers.v1.trace import HARNESS, WORKSPACE, tool_snapshot_key
 from verifiers.v1.utils.aio import run_shielded
@@ -253,6 +258,9 @@ class Deployment:
     async def _release_resources(self) -> None:
         try:
             await self.resources.aclose()
+        except WorkspaceNetworkRestoreError:
+            # The owner may continue using this box after the borrower exits.
+            raise
         except Exception:
             logger.warning("Failed to tear down deployment resources", exc_info=True)
 

@@ -7,7 +7,6 @@ import atexit
 import base64
 import contextlib
 import io
-import logging
 import os
 import shlex
 import time
@@ -349,6 +348,10 @@ def require_separate_harness(
         )
 
 
+class WorkspaceNetworkRestoreError(SandboxError):
+    """A borrowed workspace may still have the borrower's egress permissions."""
+
+
 InfoT = TypeVar("InfoT", bound="RuntimeInfo")
 
 
@@ -663,11 +666,10 @@ class RuntimeBackend(ABC, Generic[InfoT]):
                     if restore is not None:
                         try:
                             await self._apply_workspace_network(restore)
-                        except Exception:
-                            logger.warning(
-                                "Failed to restore borrowed workspace egress",
-                                exc_info=logger.isEnabledFor(logging.DEBUG),
-                            )
+                        except Exception as exc:
+                            raise WorkspaceNetworkRestoreError(
+                                f"Failed to restore borrowed workspace egress: {exc}"
+                            ) from exc
 
     async def _apply_workspace_network(self, policy: NetworkPolicyConfig) -> None:
         # The caller holds the lock across the provider update. Multiple borrows,

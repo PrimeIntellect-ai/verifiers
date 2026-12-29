@@ -32,15 +32,16 @@ async def capacity():
     return int(info.stdout) / 1024**3
 
 
-@pytest.mark.parametrize("committed", [False, True])
-async def test_docker_failed_reservation_preserves_error(
-    capacity, monkeypatch, committed
-):
+@pytest.mark.parametrize("commit", ["never", "before_cleanup", "after_cleanup"])
+async def test_docker_failed_reservation_preserves_error(capacity, monkeypatch, commit):
     docker = docker_memory._docker
+    create = None
 
     async def fail_create(*args):
+        nonlocal create
         if args[:2] == ("volume", "create") and args[-1] != "vf-memory-lock":
-            if committed:
+            create = args
+            if commit == "before_cleanup":
                 await docker(*args)
             raise SandboxError("lost create reply")
         return await docker(*args)
@@ -50,6 +51,9 @@ async def test_docker_failed_reservation_preserves_error(
         with pytest.raises(SandboxError, match="lost create reply"):
             async with docker_memory.reserve_memory(workspace=1):
                 pytest.fail("reservation should have failed")
+    if commit == "after_cleanup":
+        assert create is not None
+        await docker(*create)
     async with docker_memory.reserve_memory(workspace=int(capacity * 1024**3)):
         pass
 

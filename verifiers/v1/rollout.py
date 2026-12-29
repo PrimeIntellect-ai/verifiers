@@ -49,6 +49,7 @@ from verifiers.v1.runtimes import (
     make_backend,
 )
 from verifiers.v1.runtimes.backends import scoped_prime
+from verifiers.v1.runtimes.base import WorkspaceNetworkRestoreError
 from verifiers.v1.runtimes.deployment import HarnessSpec
 from verifiers.v1.runtimes.docker_memory import tool_containers
 from verifiers.v1.runtimes.execution import ExecutionConnection
@@ -1571,6 +1572,8 @@ class Rollout:
             if self.deployment is not None:
                 drop.update(self.deployment.stray_snapshots())
             await self._discard(drop)
+        except WorkspaceNetworkRestoreError as exc:
+            self.fail(SandboxError(str(exc)), stage="teardown")
         except Exception:
             logger.warning("Failed to tear down runtime", exc_info=True)
 

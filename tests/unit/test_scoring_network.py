@@ -79,6 +79,21 @@ async def test_workspace_wildcard_keeps_control_plane_blocked(monkeypatch):
             pytest.fail("a concrete allowlist must exclude the evaluator")
 
 
+async def test_failed_workspace_restore_fails_borrower_cleanup(monkeypatch):
+    backend = DockerBackend(vf.DockerConfig(allow=[]))
+    prepare = AsyncMock(side_effect=[None, None, SandboxError("policy update failed")])
+    monkeypatch.setattr(backend, "prepare_execution", prepare)
+    routes = ["https://api.example.org"]
+    async with backend.workspace_network(PYPI, routes, borrowed=False):
+        borrower = backend.deploy(borrowed_runtime=backend.bind())
+        await borrower.resources.enter_async_context(
+            backend.workspace_network(vf.NetworkPolicyConfig(), routes, borrowed=True)
+        )
+        with pytest.raises(SandboxError, match="policy update failed"):
+            await borrower.close()
+        assert prepare.await_args.args[1].allow == PYPI.allow
+
+
 async def test_set_network_enforces_a_policy_or_lifts_it():
     backend = Backend(vf.DockerConfig(allow=[]))
     runtime = Runtime(cast(RuntimeBackend, backend))

@@ -2,6 +2,7 @@
 
 import asyncio
 import math
+import os
 import subprocess
 import time
 import uuid
@@ -23,6 +24,9 @@ DEFAULT_WORKSPACE_GIB = 2
 _LOCK = "vf-memory-lock"
 _LABEL = "verifiers.memory"
 _CLI_TIMEOUT = 10
+# Only failed creates in this process can be retried on a later admission.
+# An empty reservation owned by another launcher may still be starting up.
+_UNCONFIRMED: dict[tuple[int, str], Callable[[], None]] = {}
 
 
 def workspace_bytes(memory: float) -> int:
@@ -123,7 +127,8 @@ def _release(lease: str, *, created: bool) -> bool:
     if not created:
         volumes = docker("volume", "ls", "-q", f"--filter=name=^{lease}$")
         if lease not in volumes.splitlines():
-            return True
+            # A timed-out request can still complete after this lookup.
+            return False
     # Docker rm and Compose down are best effort. Even stopped containers can restart.
     remaining = docker("ps", "-aq", f"--filter=label={_LABEL}={lease}")
     if remaining:
@@ -151,6 +156,7 @@ async def reserve_memory(
         )
     requested = workspace + harness + services
     lease = f"vf-memory-{uuid.uuid4().hex}"
+    owner = os.getpid()
     label = f"{_LABEL}={lease}"
     created = False
     unregister: Callable[[], None] | None = None
@@ -158,6 +164,7 @@ async def reserve_memory(
     def release() -> None:
         nonlocal unregister
         if unregister is not None and _release(lease, created=created):
+            _UNCONFIRMED.pop((owner, lease), None)
             unregister()
             unregister = None
 
@@ -168,6 +175,11 @@ async def reserve_memory(
         if holder != lease:
             return holder
         try:
+            for name in list(leases):
+                if retry := _UNCONFIRMED.get((owner, name)):
+                    await asyncio.to_thread(retry)
+                    if (owner, name) not in _UNCONFIRMED:
+                        del leases[name]
             reserved = sum(int(size) for size in leases.values())
             available = max(0, total - reserved)
             if requested > available:
@@ -221,6 +233,9 @@ async def reserve_memory(
                 logger.warning(
                     "Could not check failed Docker reservation %s", lease, exc_info=True
                 )
+            finally:
+                if not created and unregister is not None:
+                    _UNCONFIRMED[owner, lease] = release
 
 
 @asynccontextmanager
