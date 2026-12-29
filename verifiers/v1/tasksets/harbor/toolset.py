@@ -92,6 +92,8 @@ class HarborMCPAdapter(Toolset[HarborMCPConfig]):
                         "VF_CONFIG",
                         "VF_STATE_URL",
                         "VF_STATE_SECRET",
+                        "VF_STATE_FILE",
+                        "TOOL_SERVICE_MCP_SECRET",
                         "MCP_HOST",
                         "MCP_PORT",
                         "MCP_PORT_FILE",
