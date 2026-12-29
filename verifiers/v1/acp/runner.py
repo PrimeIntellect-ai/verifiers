@@ -98,11 +98,13 @@ class ACPSession(Client):
             if args is None:
                 args = self.tool_inputs.get((session_id, call_id))
             try:
-                # Pi wraps extension confirmations in a UI permission call.
+                name = getattr(tool_call, "name", None)
+                # Pi's UI permission call carries the original tool in its message.
                 match args:
                     case {"method": "confirm"} if call_id.startswith("pi-ui-"):
-                        call_id, args = args["title"], json.loads(args["message"])
-                name = getattr(tool_call, "name", None)
+                        call_id = args["title"]
+                        tool = json.loads(args["message"])
+                        name, args = tool["name"], tool["arguments"]
                 verdict = await self.gate.tool(call_id, name, args)
                 decision = verdict["action"]
             except Exception as error:  # noqa: BLE001 - an unreachable gate lets nothing run
