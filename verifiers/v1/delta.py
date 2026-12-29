@@ -34,6 +34,7 @@ LIST_FIELDS = (
     "calls",
     "request_rewrites",
     "response_rewrites",
+    "tool_executions",
 )
 """Append-only: each delta carries the items past the sent count. Lists the library replaces
 (`errors` on a retry, `extra_usage` on a rescore) are scalars instead, re-sent whole."""

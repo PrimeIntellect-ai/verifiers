@@ -274,6 +274,7 @@ def _copy_trace_for_grading(trace: Trace) -> Trace:
             "checkpoints": list(trace.checkpoints),
             "request_rewrites": list(trace.request_rewrites),
             "response_rewrites": list(trace.response_rewrites),
+            "tool_executions": list(trace.tool_executions),
         }
     )
     result._on_change = None
