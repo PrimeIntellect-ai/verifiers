@@ -6,6 +6,7 @@ import fcntl
 import json
 import logging
 import os
+import re
 import select
 import selectors
 import struct
@@ -800,6 +801,34 @@ async def gate_tool_call(
     return decision
 
 
+_LEAKED_TOOL_RE = re.compile(
+    r"<tool_call>\s*\{|<\|tool_call\|>|<function=[a-zA-Z0-9_.:-]+>"
+)
+
+
+def format_recovery_message(
+    message: ChatCompletionMessage, *, has_tools: bool
+) -> str | None:
+    """Return a recovery prompt for an empty reply or leaked raw tool-call markup, else None."""
+    if message.tool_calls:
+        return None
+    content = (message.content or "").strip()
+    if not content:
+        if has_tools:
+            return (
+                "Your previous response was empty (no text and no tool call). "
+                "Please either call a tool to continue or provide your final answer."
+            )
+        return "Your previous response was empty. Please provide your final answer."
+    if has_tools and _LEAKED_TOOL_RE.search(content):
+        return (
+            "Your previous response contained raw tool-call markup that was not parsed "
+            "as a tool call. Please invoke the tool using the structured tool-calling "
+            "interface, or provide your final plain-text answer without tool-call tags."
+        )
+    return None
+
+
 async def run_chat_loop(
     args: argparse.Namespace,
     compactor: "Compactor",
@@ -809,6 +838,8 @@ async def run_chat_loop(
     tool_client: httpx.AsyncClient | None,
 ) -> None:
     """Run the tool-calling conversation until a text-only reply or context exhaustion."""
+    format_retries = 0
+    max_format_retries = getattr(args, "max_format_retries", 0)
     while True:
         try:
             completion, messages = await compactor.complete(messages)
@@ -824,7 +855,20 @@ async def run_chat_loop(
         message = completion.choices[0].message
         messages.append(message.model_dump(exclude_none=True))
         if not message.tool_calls:
-            return
+            feedback = (
+                format_recovery_message(message, has_tools=bool(compactor.tools))
+                if format_retries < max_format_retries
+                else None
+            )
+            if feedback is None:
+                return
+            format_retries += 1
+            messages.append({"role": "user", "content": feedback})
+            if compactor.reached(
+                completion, estimated_tokens(feedback)
+            ) and compactable(messages):
+                messages = await compactor.compact(messages)
+            continue
         tool_result_tokens = 0
         for call in message.tool_calls:
             name = call.function.name
@@ -908,6 +952,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--compaction", action="store_true")
     parser.add_argument("--summarize-at-tokens", type=int)
     parser.add_argument("--compaction-attempts", type=int, default=COMPACTION_ATTEMPTS)
+    parser.add_argument("--max-format-retries", type=int, default=0)
     parser.add_argument("--edit", action="store_true")
     parser.add_argument("--search", action="store_true")
     parser.add_argument("--search-block", type=json.loads, default=[])
