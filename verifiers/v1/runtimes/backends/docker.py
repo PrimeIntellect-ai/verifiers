@@ -133,7 +133,7 @@ async def image_workdir(image: str) -> str:
     return await _checked(reason, *inspect) or "/app"
 
 
-async def _image_has_dir(image: str, path: str) -> bool:
+async def _image_has_dir(image: str, path: str, limits: list[str]) -> bool:
     """Check whether `path` already exists in `image` before a volume masks it."""
     inspect = ("image", "inspect", "--format={{.Id}}", image)
     result = await cli("docker", *inspect)
@@ -144,13 +144,13 @@ async def _image_has_dir(image: str, path: str) -> bool:
         image_id = result.stdout.strip()
     key = (image_id, path)
     if key not in _IMAGE_DIRS:
-        out = await _checked(
-            f"Cannot inspect workdir {path} in {image}",
-            "run",
+        out = await _run(
+            f"inspect workdir {path} in {image}",
             "--rm",
             "--network=none",
+            *limits,
             "--entrypoint=sh",
-            image,
+            image_id,
             "-c",
             'if [ -d "$1" ]; then echo present; else echo missing; fi',
             "image-dir",
@@ -346,9 +346,14 @@ class DockerBackend(RuntimeBackend[DockerRuntimeInfo]):
         # Engine names are global; cleanup must never target a caller's existing container.
         name = self._container = f"vf-{uuid.uuid4().hex}"
         config = self.config
-        options = ["--detach", f"--name={name}", "--entrypoint=sleep"]
+        limits = []
         if self.memory_label:
-            options.append(f"--label={self.memory_label}")
+            limits.append(f"--label={self.memory_label}")
+        if config.cpu is not None:
+            limits.append(f"--cpus={config.cpu}")
+        if config.memory is not None:
+            limits.append(f"--memory={config.memory}g")
+        options = ["--detach", f"--name={name}", "--entrypoint=sleep", *limits]
         options.extend(["--network=bridge", f"--publish=127.0.0.1::{SERVICE_PORT}"])
         if not _LINUX:
             options.append(f"--add-host={_HOST_ALIAS}:host-gateway")
@@ -359,10 +364,6 @@ class DockerBackend(RuntimeBackend[DockerRuntimeInfo]):
                 "--security-opt=no-new-privileges",
                 "--sysctl=net.ipv6.conf.all.disable_ipv6=1",
             ]
-        if config.cpu is not None:
-            options.append(f"--cpus={config.cpu}")
-        if config.memory is not None:
-            options.append(f"--memory={config.memory}g")
         gpu_type, gpu_count = parse_gpu(config.gpu)
         if gpu_count:
             options.append(f"--gpus={gpu_count}")
@@ -387,7 +388,7 @@ class DockerBackend(RuntimeBackend[DockerRuntimeInfo]):
             else:
                 if self._owns_workspace_volume:
                     claim_volume_workdir = not await _image_has_dir(
-                        config.image, target
+                        config.image, target, limits
                     )
                 # Only the workspace image can seed an empty volume.
                 flags = () if self._owns_workspace_volume else ("volume-nocopy",)

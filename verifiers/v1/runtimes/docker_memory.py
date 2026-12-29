@@ -4,7 +4,6 @@ import asyncio
 import math
 import os
 import subprocess
-import time
 import uuid
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
@@ -21,7 +20,6 @@ logger = get_logger(__name__)
 
 GIB = 1024**3
 DEFAULT_WORKSPACE_GIB = 2
-_LOCK = "vf-memory-lock"
 _LABEL = "verifiers.memory"
 _CLI_TIMEOUT = 10
 # Only failed creates in this process can be retried on a later admission.
@@ -85,24 +83,19 @@ async def _docker(*args: str) -> str:
         raise SandboxError("Docker runtime requires the `docker` CLI") from exc
 
 
-async def _try_lock(owner: str) -> dict[str, str]:
-    # Named local volumes are create-if-absent. A losing create also succeeds,
-    # but cannot change the winner's label. Only that owner may remove the lock.
-    try:
-        await _docker("volume", "create", f"--label={_LABEL}={owner}", _LOCK)
-        records = await _docker(
-            "volume",
-            "ls",
-            f"--filter=label={_LABEL}",
-            '--format={{.Name}} {{.Label "verifiers.memory"}}',
-        )
-        return dict(line.split() for line in records.splitlines())
-    except (SandboxError, OSError, ValueError):
-        # A lost reply does not mean the daemon rolled back our create.
-        owned = await _docker("volume", "ls", "-q", f"--filter=label={_LABEL}={owner}")
-        if owned == _LOCK:
-            await _docker("volume", "rm", _LOCK)
-        raise
+async def _reservations() -> dict[str, int]:
+    records = await _docker(
+        "volume",
+        "ls",
+        f"--filter=label={_LABEL}",
+        '--format={{.Name}} {{.Label "verifiers.memory"}}',
+    )
+    # Older clients could leave a non-budget lock volume on the daemon.
+    return {
+        name: int(size)
+        for name, size in (line.split() for line in records.splitlines())
+        if name != "vf-memory-lock"
+    }
 
 
 def _release(lease: str, *, created: bool) -> bool:
@@ -163,64 +156,67 @@ async def reserve_memory(
 
     def release() -> None:
         nonlocal unregister
-        if unregister is not None and _release(lease, created=created):
-            _UNCONFIRMED.pop((owner, lease), None)
-            unregister()
-            unregister = None
-
-    async def try_acquire() -> str:
-        nonlocal created, unregister
-        leases = await _try_lock(lease)
-        holder = leases.pop(_LOCK, "")
-        if holder != lease:
-            return holder
         try:
-            for name in list(leases):
-                if retry := _UNCONFIRMED.get((owner, name)):
-                    await asyncio.to_thread(retry)
-                    if (owner, name) not in _UNCONFIRMED:
-                        del leases[name]
-            reserved = sum(int(size) for size in leases.values())
-            available = max(0, total - reserved)
-            if requested > available:
-                raise SandboxError(
-                    f"Docker requested {requested / GIB:.2f} GiB "
-                    f"(harness {harness / GIB:g}, workspace {workspace / GIB:g}, services {services / GIB:g}); "
-                    f"{available / GIB:.2f} GiB available on the daemon "
-                    f"({total / GIB:.2f} GiB total, {reserved / GIB:.2f} GiB reserved). "
-                    "Lower runtime.memory or concurrency, or increase Docker's memory allocation."
-                )
-            unregister = register_after_cleanup(release)
-            await _docker(
-                "volume",
-                "create",
-                f"--label={_LABEL}={requested}",
-                f"--label=verifiers.run={run_scope()}",
-                lease,
-            )
-            created = True
-            return lease
+            if unregister is not None and _release(lease, created=created):
+                _UNCONFIRMED.pop((owner, lease), None)
+                unregister()
+                unregister = None
         finally:
-            try:
-                await _docker("volume", "rm", _LOCK)
-            except (SandboxError, OSError):
-                if created:
-                    raise
-                logger.warning("Could not release Docker memory lock", exc_info=True)
+            if not created and unregister is not None:
+                _UNCONFIRMED[owner, lease] = release
 
+    def check_capacity(leases: dict[str, int]) -> None:
+        reserved = sum(leases.values())
+        available = max(0, total - reserved)
+        if requested > available:
+            raise SandboxError(
+                f"Docker requested {requested / GIB:.2f} GiB "
+                f"(harness {harness / GIB:g}, workspace {workspace / GIB:g}, services {services / GIB:g}); "
+                f"{available / GIB:.2f} GiB available on the daemon "
+                f"({total / GIB:.2f} GiB total, {reserved / GIB:.2f} GiB reserved). "
+                "Lower runtime.memory or concurrency, or increase Docker's memory allocation."
+            )
+
+    async def acquire() -> None:
+        nonlocal created, unregister
+        unregister = register_after_cleanup(release)
+        await _docker(
+            "volume",
+            "create",
+            f"--label={_LABEL}={requested}",
+            f"--label=verifiers.run={run_scope()}",
+            lease,
+        )
+        created = True
+
+    before = await _reservations()
+    for name in list(before):
+        # Claim the retry before awaiting so two admissions cannot remove it twice.
+        if retry := _UNCONFIRMED.pop((owner, name), None):
+            await run_shielded(asyncio.to_thread(retry))
+            if (owner, name) not in _UNCONFIRMED:
+                del before[name]
+    check_capacity(before)
     try:
-        # Shield each write transaction, not the wait behind other launches.
-        # A healthy owner can spend four CLI calls acquiring and releasing the
-        # lock. Only time out if the same owner has made no progress for longer.
-        previous = None
-        while (holder := await run_shielded(try_acquire())) != lease:
-            if holder != previous:
-                previous = holder
-                deadline = time.monotonic() + 5 * _CLI_TIMEOUT
-            elif time.monotonic() >= deadline:
+        # Publish first, then verify. The last publisher must see every still-live
+        # reservation, so no two clients can spend the same free bytes. A crash
+        # can strand only the caller's own budget, never a daemon-wide mutex.
+        await run_shielded(acquire())
+        retries = 10
+        while True:
+            current = await _reservations()
+            if current.pop(lease, None) != requested:
                 raise SandboxError(
-                    f"Docker memory admission busy; check volume {_LOCK} for a stale lock"
+                    "Docker memory reservation disappeared during admission"
                 )
+            if requested + sum(current.values()) <= total:
+                break
+            # Only one concurrent contender waits briefly for the rest to roll
+            # back. Never ignore another lease, even if its owner looks stalled.
+            competitors = current.keys() - before.keys()
+            if not competitors or lease > min(competitors) or not retries:
+                check_capacity(current)
+            retries -= 1
             await asyncio.sleep(0.1)
         yield label
     finally:
@@ -233,9 +229,6 @@ async def reserve_memory(
                 logger.warning(
                     "Could not check failed Docker reservation %s", lease, exc_info=True
                 )
-            finally:
-                if not created and unregister is not None:
-                    _UNCONFIRMED[owner, lease] = release
 
 
 @asynccontextmanager

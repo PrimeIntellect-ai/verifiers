@@ -161,6 +161,8 @@ async def collect_tail(
     """Drain continuously but retain only the last `limit` bytes (default 10 MiB)."""
     data = bytearray()
     async for chunk in stream:
+        if limit <= 0:
+            continue
         data.extend(chunk[-limit:])
         del data[:-limit]
     return data
@@ -646,7 +648,7 @@ class RuntimeBackend(ABC, Generic[InfoT]):
             async with self._workspace_network_lock:
                 if borrowed and not self._workspace_routes:
                     self._borrowed_base_policy = NetworkPolicyConfig(
-                        **network_fields(self.config)
+                        **network_fields(self.active_network or self.config)
                     )
                 self._workspace_routes[key] = (policy, tuple(routes))
                 await self._apply_workspace_network(policy)
@@ -704,6 +706,7 @@ class RuntimeBackend(ABC, Generic[InfoT]):
         # The config describes task requirements; the trace records the applied rules.
         self.config = self.config.model_copy(update=network_fields(policy))
         self.info = self.info.model_copy(update=network_fields(effective))
+        self.active_network = policy
 
     async def lost(self) -> RuntimeLoss | None:
         """The provider's report that this runtime is gone; None while it runs, and

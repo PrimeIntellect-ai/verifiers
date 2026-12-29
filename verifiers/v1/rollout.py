@@ -1816,6 +1816,9 @@ class Rollout:
                     trace.stop_condition,
                 )
             await self._finalize_remote_session()
+            # The final flush can deliver an abort whose original reply was lost.
+            if not self._failed and self._session.aborted is not None:
+                self.fail(self._session.aborted, stage="agent")
             skip = self._scoring_skip()
             if self._failed or trace.stop_condition not in (None, "agent_completed"):
                 await self._close_harness()

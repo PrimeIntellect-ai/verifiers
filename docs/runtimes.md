@@ -296,7 +296,7 @@ Verifiers checks the daemon's `docker info` memory total, less other Verifiers r
 
 Verifiers stores reservations in empty Docker volumes labeled `verifiers.memory`. It releases each reservation after Docker confirms that all associated containers are gone, including on failed or cancelled starts. Do not prune these volumes while runs are active.
 
-If teardown fails or a process crashes, check `docker volume ls --filter label=verifiers.memory` for stale reservations or `vf-memory-lock`. For each reservation, use `docker ps -a --filter label=verifiers.memory=<volume-name>` to find any remaining containers. Remove a stale volume only after confirming that no launches or containers still depend on it.
+If teardown fails or a process crashes, check `docker volume ls --filter label=verifiers.memory` for stale reservations. For each reservation, use `docker ps -a --filter label=verifiers.memory=<volume-name>` to find any remaining containers. Remove a stale volume only after confirming that no launches or containers still depend on it.
 
 ## Network policies
 

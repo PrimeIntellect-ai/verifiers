@@ -39,7 +39,7 @@ async def test_docker_failed_reservation_preserves_error(capacity, monkeypatch, 
 
     async def fail_create(*args):
         nonlocal create
-        if args[:2] == ("volume", "create") and args[-1] != "vf-memory-lock":
+        if args[:2] == ("volume", "create"):
             create = args
             if commit == "before_cleanup":
                 await docker(*args)
