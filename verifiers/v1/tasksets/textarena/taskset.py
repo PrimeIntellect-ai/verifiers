@@ -54,9 +54,9 @@ class TextArenaData(vf.TaskData):
 
 class TextArenaTask(vf.Task[TextArenaData, vf.State, vf.TaskConfig]):
     def passed(self, trace: vf.Trace) -> bool:
-        # TextArena rewards a win above 0 (a loss or failed puzzle at or below it).
+        # The puzzles award partial credit even when the player runs out of turns.
         reward = trace.rewards.get("game_reward")
-        return reward is not None and reward.score > 0
+        return reward is not None and reward.score == 1.0
 
 
 class TextArenaEnvConfig(vf.EnvConfig):
