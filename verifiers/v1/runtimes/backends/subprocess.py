@@ -72,6 +72,9 @@ def signal_process(process: Process, signal_: signal.Signals) -> None:
 
 
 class SubprocessProcess(RuntimeProcess):
+    stdout: AsyncIterator[bytes]
+    stderr: AsyncIterator[bytes]
+
     def __init__(self, process: Process) -> None:
         self._process = process
         assert process.stdout is not None
@@ -103,7 +106,7 @@ class SubprocessProcess(RuntimeProcess):
 _SCRIPTS = ScriptCache()
 
 
-class SubprocessBackend(RuntimeBackend):
+class SubprocessBackend(RuntimeBackend[SubprocessRuntimeInfo]):
     is_local: ClassVar[bool] = True
     # Share prepared script environments across the worker's per-rollout runtimes.
     scripts_dir: ClassVar[str] = str(CACHE_DIR / "runtimes" / "scripts")

@@ -424,8 +424,7 @@ def _can_gang(backends: list[PrimeBackend]) -> bool:
     )
 
 
-class PrimeBackend(RuntimeBackend):
-    info: PrimeRuntimeInfo
+class PrimeBackend(RuntimeBackend[PrimeRuntimeInfo]):
     SUPPORTS_TASK_IMAGES: ClassVar[bool] = True
     SUPPORTS_USER_SWITCHING: ClassVar[bool] = True
     SUPPORTS_STOP_CONFIRMATION: ClassVar[bool] = True

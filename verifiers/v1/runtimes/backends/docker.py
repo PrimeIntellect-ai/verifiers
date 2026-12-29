@@ -166,6 +166,9 @@ class ContainerProcess(RuntimeProcess):
     """A process attached through the CLI client. The client does not forward signals,
     so the container runtime delivers them directly to the inner process group."""
 
+    stdout: AsyncIterator[bytes]
+    stderr: AsyncIterator[bytes]
+
     def __init__(self, process: RuntimeProcess, runtime: Runtime, pid: int) -> None:
         self._process = process
         self._runtime = runtime.backend.bind(env={}).with_user(runtime.user)
@@ -204,10 +207,9 @@ class ContainerProcess(RuntimeProcess):
             )
 
 
-class DockerBackend(RuntimeBackend):
+class DockerBackend(RuntimeBackend[DockerRuntimeInfo]):
     """A container reached through the docker CLI: every operation is an `exec`."""
 
-    info: DockerRuntimeInfo
     SUPPORTS_TASK_IMAGES: ClassVar[bool] = True
     SUPPORTS_USER_SWITCHING: ClassVar[bool] = True
     SUPPORTS_STOP_CONFIRMATION: ClassVar[bool] = True

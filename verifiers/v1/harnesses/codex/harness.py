@@ -8,7 +8,7 @@ from typing import Literal
 
 import tomli_w
 
-from verifiers.v1.acp import ACPConfig, ACPHarness, ACPTurn
+from verifiers.v1.acp import ACPConfig, ACPHarness, ACPTurn, JsonObject
 from verifiers.v1.configs.harness import HarnessConfig, PinnedVersion
 from verifiers.v1.errors import HarnessError
 from verifiers.v1.harness import ExecutionEnv
@@ -106,7 +106,7 @@ class CodexHarness(ACPHarness[CodexHarnessConfig]):
         system_prompt, prompt = self.resolve_prompt(env.data)
         process_env = await self.build_env(env)
         versions = {"version": self.config.version, "acp_version": ACP_VERSION}
-        air = {"version": 1, "capabilities": ["sessionFailure"]}
+        air: JsonObject = {"version": 1, "capabilities": ["sessionFailure"]}
         hook = str(GATE_HANDLER["command"])
         launches = [
             [shell, flag, hook]

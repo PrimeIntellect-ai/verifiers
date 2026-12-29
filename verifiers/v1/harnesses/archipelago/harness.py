@@ -56,11 +56,10 @@ class ArchipelagoHarnessConfig(HarnessConfig):
 
 
 class _ArchipelagoSession(ACPHarnessSession):
-    harness: "ArchipelagoHarness"
-
     async def _run(
         self, messages: Messages | None, attached: dict[str, Any] | None
     ) -> ProgramResult:
+        assert isinstance(self.harness, ArchipelagoHarness)
         failed = False
         try:
             result = await super()._run(messages, attached)

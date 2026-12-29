@@ -14,7 +14,7 @@ from pydantic import (
 )
 from pydantic_config import BaseConfig
 
-from verifiers.v1.acp import ACPConfig, ACPHarness, ACPTurn
+from verifiers.v1.acp import ACPConfig, ACPHarness, ACPTurn, JsonObject
 from verifiers.v1.configs.harness import HarnessConfig
 from verifiers.v1.configs.runtime import NetworkPolicyConfig
 from verifiers.v1.harness import ExecutionEnv
@@ -288,11 +288,11 @@ class RLMHarness(ACPHarness[RLMHarnessConfig]):
             python = python_worker_command(f"{directory}/venv")
         worker_argv = ["env", f"RLM_HOME={home}", *python, "-m", "rlm.execution"]
         process_env = {**config.resolved_env, "RLM_HOME": home}
-        provider = {"base_url": env.endpoint, "api_key": env.secret}
+        provider: JsonObject = {"base_url": env.endpoint, "api_key": env.secret}
         if config.provider_max_retries is not None:
             provider["max_retries"] = config.provider_max_retries
         appends = (system_prompt, config.append_to_system_prompt, self._python_skills)
-        payload = {
+        payload: JsonObject = {
             "session_id": env.trace.id,
             "model": env.ctx.model,
             "provider": provider,
@@ -303,8 +303,8 @@ class RLMHarness(ACPHarness[RLMHarnessConfig]):
             "leaf_append_to_system_prompt": config.leaf_append_to_system_prompt,
             "skills": list(config.builtin_skills),
             "kernel_env": dict(env.workspace.env),
-            "execution_command": await stdio_gate_command(
-                env, worker_argv, protocol="rlm"
+            "execution_command": list(
+                await stdio_gate_command(env, worker_argv, protocol="rlm")
             ),
             "execution_cwd": env.workspace.info.workdir,
             "search_api_key": process_env.get("SERPER_API_KEY"),

@@ -17,7 +17,7 @@ from abc import ABC, abstractmethod
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, ClassVar
+from typing import TYPE_CHECKING, Any, ClassVar, Generic, TypeVar
 from urllib.parse import urlsplit
 
 from pydantic import BaseModel
@@ -104,8 +104,14 @@ class RuntimeLoss:
 class RuntimeProcess(ABC):
     """A process whose stdio streams across a runtime boundary."""
 
-    stdout: AsyncIterator[bytes]
-    stderr: AsyncIterator[bytes]
+    # Providers may store streams directly or open a new reader on access.
+    if TYPE_CHECKING:
+
+        @property
+        def stdout(self) -> AsyncIterator[bytes]: ...
+
+        @property
+        def stderr(self) -> AsyncIterator[bytes]: ...
 
     @abstractmethod
     async def write(self, data: bytes) -> None:
@@ -343,7 +349,10 @@ def require_separate_harness(
         )
 
 
-class RuntimeBackend(ABC):
+InfoT = TypeVar("InfoT", bound="RuntimeInfo")
+
+
+class RuntimeBackend(ABC, Generic[InfoT]):
     """Provider implementation for one container, VM, or local execution environment.
 
     A backend implements `start`, `exec`, `write`, and `cleanup` or `teardown`, and
@@ -384,7 +393,7 @@ class RuntimeBackend(ABC):
     """Whether `snapshot` captures the box's memory with its files, so a new box
     continues the processes of the old one (`restore_config`, `attach`)."""
 
-    info: RuntimeInfo
+    info: InfoT
 
     def __init__(self, name: str | None = None) -> None:
         self.name = name or f"vf-{uuid.uuid4().hex[:12]}"
