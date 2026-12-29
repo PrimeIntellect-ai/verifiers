@@ -74,6 +74,7 @@ class PrimeTunnel(Tunnel[PrimeTunnelConfig]):
         still finish it, so every retry could leave another unused tunnel. While held, frpc
         is restarted if requests stop reaching `port`, which must answer `HEALTH_PATH`. The
         tunnel is torn down on exit."""
+        import httpx
         from prime_tunnel import Tunnel as TunnelClient
         from prime_tunnel import TunnelTimeoutError
 
@@ -91,9 +92,11 @@ class PrimeTunnel(Tunnel[PrimeTunnelConfig]):
                         try:
                             url = str(await client.start()).rstrip("/")
                         except TunnelTimeoutError as e:
-                            # Only a request timeout has a cause. When frpc is slow
-                            # to connect, the SDK deletes the tunnel: safe to retry.
-                            if e.__cause__ is None:
+                            # Safe to retry: frpc was slow to connect (no cause, and the
+                            # SDK deletes the tunnel), or the request was never sent.
+                            if e.__cause__ is None or isinstance(
+                                e.__cause__, (httpx.ConnectTimeout, httpx.PoolTimeout)
+                            ):
                                 raise
                             raise _CreateTimedOut(str(e)) from e
         except Exception as e:

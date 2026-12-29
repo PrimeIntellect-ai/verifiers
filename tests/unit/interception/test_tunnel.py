@@ -85,9 +85,20 @@ def starts(tunnel, monkeypatch):
     return state
 
 
-async def test_create_request_that_timed_out_is_not_retried(tunnel, starts):
+@pytest.mark.parametrize(
+    "error, expected",
+    [
+        # The service may still create the tunnel, and nobody would know its ID.
+        (httpx.ReadTimeout, 1),
+        # The request never reached the service.
+        (httpx.ConnectTimeout, 4),
+    ],
+)
+async def test_create_request_is_retried_only_if_it_was_never_sent(
+    tunnel, starts, error, expected
+):
     def time_out(request):
-        raise httpx.ReadTimeout("slow", request=request)
+        raise error("slow", request=request)
 
     sdk = TunnelClient(api_key="test")
     sdk._client = httpx.AsyncClient(transport=httpx.MockTransport(time_out))
@@ -98,7 +109,7 @@ async def test_create_request_that_timed_out_is_not_retried(tunnel, starts):
     with pytest.raises(TunnelError, match="Request timed out"):
         async with tunnel.expose(1234):
             pass
-    assert starts.count == 1
+    assert starts.count == expected
 
 
 async def test_frpc_that_was_slow_to_connect_is_retried(tunnel, starts):
