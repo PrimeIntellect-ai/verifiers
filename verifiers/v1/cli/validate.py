@@ -488,6 +488,26 @@ async def _validate_task(task: Task, config: ValidateConfig) -> ResultRow:
     )
 
 
+def _check_unique_task_keys(tasks: Sequence[Task]) -> None:
+    """Enforce `Task.key` uniqueness before running validation checks."""
+    positions_by_key: dict[str, list[int]] = defaultdict(list)
+    for position, task in enumerate(tasks):
+        idx = task.data.idx if task.data.idx is not None else position
+        positions_by_key[task.key].append(idx)
+    duplicates = {key: idxs for key, idxs in positions_by_key.items() if len(idxs) > 1}
+    if not duplicates:
+        return
+    sample = ", ".join(
+        f"{key[:12]} (idx={idxs})" for key, idxs in list(duplicates.items())[:5]
+    )
+    extra = f" (+{len(duplicates) - 5} more)" if len(duplicates) > 5 else ""
+    raise ValueError(
+        f"Task keys must be unique within a taskset; found duplicate keys: "
+        f"{sample}{extra}. Set distinct TaskData.id values or override Task.key "
+        "to distinguish identical rows."
+    )
+
+
 async def run_validate(config: ValidateConfig) -> list[dict]:
     with preparing_taskset():
         taskset = vf.load_taskset(config.taskset).select(config.select)
@@ -496,6 +516,7 @@ async def run_validate(config: ValidateConfig) -> list[dict]:
                 f"{type(taskset).__name__} is infinite - bound the run with -n"
             )
         tasks = list(taskset)
+    _check_unique_task_keys(tasks)
     if isinstance(config.runtime, vf.SubprocessConfig) and any(
         type(t).NEEDS_CONTAINER or t.data.image for t in tasks
     ):
