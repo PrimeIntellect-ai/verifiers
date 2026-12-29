@@ -64,8 +64,6 @@ from verifiers.v1.utils.logging import get_logger
 logger = get_logger(__name__)
 
 CACHE = Path.home() / ".cache" / "harbor"
-PRIME_TASKSET = re.compile(r"[^/@\s]+/[^/@\s]+@[1-9][0-9]*")
-PRIME_HUB_INSTALL_HINT = "uv add prime-hub"
 HARBOR_INSTALL_HINT = "uv sync --python 3.12 --extra harbor"
 REWARD_JSON = "/logs/verifier/reward.json"
 MAX_REWARD_BYTES = 1024 * 1024
@@ -101,10 +99,9 @@ class HarborConfig(TasksetConfig):
     """Optional Harbor `--registry-path` selector. Local unless `repo` is also set."""
     registry_url: str | None = None
     """Optional Harbor `--registry-url` selector for a raw registry.json URL."""
-    prime_taskset: str | None = None
-    """A taskset release stored on the Prime Hub, as "owner/name@release", downloaded
-    with the `prime-hub` package in place of `dataset`. The release is always pinned: the
-    latest one can't be reproduced."""
+    path: Path | None = None
+    """A local folder of Harbor tasks, read in place of downloading `dataset`: every
+    folder under it that holds a `task.toml` is a task."""
     tasks: list[str] | None = None
     """Optional subset of task names to load (None = all)."""
     ignore_timeouts: bool = True
@@ -136,13 +133,8 @@ class HarborConfig(TasksetConfig):
 
     @model_validator(mode="after")
     def _one_source(self) -> "HarborConfig":
-        release = self.prime_taskset
-        if release is None:
+        if self.path is None:
             return self
-        if not PRIME_TASKSET.fullmatch(release):
-            raise ValueError(
-                f"prime_taskset {release!r} must pin a release: owner/name@release"
-            )
         # Compared by value: a run's saved config names every field, defaults too.
         others = []
         if self.dataset != type(self).model_fields["dataset"].default:
@@ -151,8 +143,8 @@ class HarborConfig(TasksetConfig):
         others += [name for name in selectors if getattr(self, name) is not None]
         if others:
             raise ValueError(
-                "prime_taskset names where the tasks come from, so it can't be "
-                f"combined with {', '.join(others)}"
+                "path names where the tasks come from, so it can't be combined with "
+                f"{', '.join(others)}"
             )
         return self
 
@@ -726,35 +718,8 @@ def harbor_cli() -> str:
     return harbor_bin
 
 
-def download_prime_taskset(release: str, output_dir: Path) -> None:
-    """Download a pinned Prime Hub taskset release into `output_dir`, each task checked
-    against the hashes the release pins."""
-    try:
-        from prime_hub import (  # ty: ignore[import-not-found]
-            HubClient,
-            PrimeHubError,
-        )
-    except ImportError as exc:
-        raise RuntimeError(
-            "A Prime Hub taskset is downloaded with the `prime-hub` package. "
-            f"Install it with: `{PRIME_HUB_INSTALL_HINT}`"
-        ) from exc
-    taskset, _, number = release.rpartition("@")
-    owner, _, name = taskset.partition("/")
-    try:
-        with HubClient() as hub:
-            report = hub.tasksets.download(owner, name, output_dir, release=int(number))
-            report.raise_for_failures()
-    except PrimeHubError as exc:
-        raise RuntimeError(f"Prime Hub download failed for {release!r}: {exc}") from exc
-
-
 def cache_dir(config: HarborConfig) -> Path:
-    selected = config.dataset
-    selector_parts = [selected]
-    if config.prime_taskset is not None:
-        selected = config.prime_taskset
-        selector_parts = ["prime_taskset", selected]
+    selector_parts = [config.dataset]
     if config.repo is not None:
         selector_parts.extend(("repo", config.repo))
     if config.registry_path is not None:
@@ -769,7 +734,7 @@ def cache_dir(config: HarborConfig) -> Path:
 
     # The readable prefix alone cannot distinguish e.g. org/data_set from
     # org/data@set. Never trust an older directory without a selector digest.
-    prefix = re.sub(r"[^A-Za-z0-9_-]", "_", selected)[:64]
+    prefix = re.sub(r"[^A-Za-z0-9_-]", "_", config.dataset)[:64]
     digest = hashlib.sha256(json.dumps(selector_parts).encode()).hexdigest()
     return CACHE / "verifiers-v2" / f"{prefix}-{digest}"
 
@@ -807,25 +772,22 @@ def dataset_dir(config: HarborConfig) -> Path:
     # Publish only a complete CLI export to the cache.
     with tempfile.TemporaryDirectory(dir=out.parent) as temp:
         export_dir = Path(temp) / "export"
-        if config.prime_taskset is not None:
-            download_prime_taskset(config.prime_taskset, export_dir)
-        else:
-            command = download_command(config, export_dir)
-            try:
-                subprocess.run(command, check=True, capture_output=True, text=True)
-            except subprocess.CalledProcessError as exc:
-                message = (
-                    f"Harbor download failed for {config.dataset!r} with exit code "
-                    f"{exc.returncode}"
-                )
-                outputs = [
-                    output.strip()
-                    for output in (exc.stdout, exc.stderr)
-                    if isinstance(output, str) and output.strip()
-                ]
-                if output := "\n".join(outputs):
-                    message = f"{message}:\n{output}"
-                raise RuntimeError(message) from exc
+        command = download_command(config, export_dir)
+        try:
+            subprocess.run(command, check=True, capture_output=True, text=True)
+        except subprocess.CalledProcessError as exc:
+            message = (
+                f"Harbor download failed for {config.dataset!r} with exit code "
+                f"{exc.returncode}"
+            )
+            outputs = [
+                output.strip()
+                for output in (exc.stdout, exc.stderr)
+                if isinstance(output, str) and output.strip()
+            ]
+            if output := "\n".join(outputs):
+                message = f"{message}:\n{output}"
+            raise RuntimeError(message) from exc
         try:
             export_dir.rename(out)
         except OSError:
@@ -833,6 +795,14 @@ def dataset_dir(config: HarborConfig) -> Path:
                 return out
             raise
     return out
+
+
+def local_dir(path: Path) -> Path:
+    """The local folder `path` names, read where it is."""
+    root = path.expanduser().resolve()
+    if not root.is_dir():
+        raise ValueError(f"path {str(path)!r} is not a folder")
+    return root
 
 
 def resolve_image(
@@ -1139,7 +1109,8 @@ def make_tar(directory: Path) -> bytes:
 
 class HarborTaskset(Taskset[HarborTask, HarborConfig]):
     def load(self) -> Iterator[HarborTask]:
-        root = dataset_dir(self.config)
+        path = self.config.path
+        root = local_dir(path) if path is not None else dataset_dir(self.config)
         task_dirs = [
             toml_path.parent
             for toml_path in sorted(root.rglob("task.toml"))

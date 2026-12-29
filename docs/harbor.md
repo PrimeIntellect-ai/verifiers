@@ -25,7 +25,7 @@ class TerminalBench2Taskset(
     pass
 ```
 
-`dataset` accepts a Harbor Hub ID such as `org/name@ref` (you can pin a tag, revision, or digest to keep the dataset fixed), or a bare `name@version` paired with `repo`, `registry_path`, or `registry_url` when loading from a custom registry. `prime_taskset` downloads a pinned taskset release from the Prime Hub instead (`owner/name@release`), with the `prime-hub` package. All of these settings live under `env.taskset`, including `tasks` for filtering specific task names.
+`dataset` accepts a Harbor Hub ID such as `org/name@ref` (you can pin a tag, revision, or digest to keep the dataset fixed), or a bare `name@version` paired with `repo`, `registry_path`, or `registry_url` when loading from a custom registry. `path` reads a local folder of Harbor tasks instead, with nothing downloaded: every folder under it that holds a `task.toml` is a task. All of these settings live under `env.taskset`, including `tasks` for filtering specific task names.
 
 Verifiers caches the downloaded export by the full dataset reference and registry settings under `~/.cache/harbor/verifiers-v2`. The first load after upgrading downloads a new copy. Older cache directories are left untouched. Pin a revision or digest if you need a reproducible export.
 
