@@ -9,6 +9,7 @@ from pydantic import PositiveInt
 from pydantic_config import BaseConfig
 
 from verifiers.v1.clients import ModelContext
+from verifiers.v1.configs.agent import AgentConfig
 from verifiers.v1.configs.harness import HarnessConfig
 from verifiers.v1.dialects.chat import message_to_wire
 from verifiers.v1.harnesses.utils import compaction, core, mcp
@@ -54,9 +55,16 @@ class CompactionConfig(BaseConfig):
     summary must be a complete, tool-free text reply, or it is resampled. When no attempt
     gives one, the rollout stops as a `format_violation` (`compaction_failed` when the
     conversation cannot be made to fit). Set 1 for training without summary resampling."""
+    budget_notice: bool = True
+    """Append a one-line checkpoint counter and remaining turn/token/time budget notice to
+    the post-compaction handoff message when compaction fires."""
 
 
-def compaction_args(compaction: CompactionConfig | None) -> list[str]:
+def compaction_args(
+    compaction: CompactionConfig | None,
+    *,
+    agent_config: AgentConfig | None = None,
+) -> list[str]:
     """Chat-program flags for a compaction policy; `None` leaves compaction off."""
     if compaction is None:
         return []
@@ -65,6 +73,17 @@ def compaction_args(compaction: CompactionConfig | None) -> list[str]:
         args.append(f"--summarize-at-tokens={compaction.summarize_at_tokens}")
     if compaction.max_attempts is not None:
         args.append(f"--compaction-attempts={compaction.max_attempts}")
+    if compaction.budget_notice:
+        args.append("--compaction-budget-notice")
+        if agent_config is not None:
+            if agent_config.max_turns is not None:
+                args.append(f"--max-turns={agent_config.max_turns}")
+            if agent_config.max_output_tokens is not None:
+                args.append(f"--max-output-tokens={agent_config.max_output_tokens}")
+            if agent_config.max_total_tokens is not None:
+                args.append(f"--max-total-tokens={agent_config.max_total_tokens}")
+            if agent_config.timeout.rollout is not None:
+                args.append(f"--rollout-timeout={agent_config.timeout.rollout}")
     return args
 
 

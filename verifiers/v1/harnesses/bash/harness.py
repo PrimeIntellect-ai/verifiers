@@ -84,7 +84,7 @@ class BashHarness(Harness[BashHarnessConfig]):
         args = ["--bash"]
         if tool_interception_url:
             args.append(f"--tool-interception-url={tool_interception_url}")
-        args += compaction_args(self.config.compaction)
+        args += compaction_args(self.config.compaction, agent_config=trace.agent.config)
         if self.config.edit:
             args.append("--edit")
         if self.config.search:

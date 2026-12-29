@@ -908,6 +908,11 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--compaction", action="store_true")
     parser.add_argument("--summarize-at-tokens", type=int)
     parser.add_argument("--compaction-attempts", type=int, default=COMPACTION_ATTEMPTS)
+    parser.add_argument("--compaction-budget-notice", action="store_true")
+    parser.add_argument("--max-turns", type=int)
+    parser.add_argument("--max-output-tokens", type=int)
+    parser.add_argument("--max-total-tokens", type=int)
+    parser.add_argument("--rollout-timeout", type=float)
     parser.add_argument("--edit", action="store_true")
     parser.add_argument("--search", action="store_true")
     parser.add_argument("--search-block", type=json.loads, default=[])
@@ -960,6 +965,11 @@ async def main() -> None:
             args.compaction,
             args.summarize_at_tokens,
             args.compaction_attempts,
+            budget_notice=args.compaction_budget_notice,
+            max_turns=args.max_turns,
+            max_output_tokens=args.max_output_tokens,
+            max_total_tokens=args.max_total_tokens,
+            rollout_timeout=args.rollout_timeout,
         )
         if compactor.enabled and compactor.threshold is None:
             compactor.threshold = await discover_threshold(client, args.model)

@@ -46,7 +46,7 @@ class NullHarness(Harness[NullHarnessConfig]):
         tool_interception_url: str | None = None,
     ) -> ProgramResult:
         system_prompt, prompt = self.resolve_prompt(data)
-        args = compaction_args(self.config.compaction)
+        args = compaction_args(self.config.compaction, agent_config=trace.agent.config)
         if tool_interception_url:
             args.append(f"--tool-interception-url={tool_interception_url}")
         return await launch_chat_program(

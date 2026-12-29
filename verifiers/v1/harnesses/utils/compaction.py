@@ -1,5 +1,6 @@
 """Tool-output bounding and context compaction for bundled chat programs."""
 
+import time
 from typing import TYPE_CHECKING
 
 from openai import APIError, APIStatusError, AsyncOpenAI
@@ -158,19 +159,93 @@ def context_tokens(completion) -> int:
     return (usage.prompt_tokens or 0) + (usage.completion_tokens or 0)
 
 
+def _format_duration(seconds: float) -> str:
+    remaining = max(0, round(seconds))
+    if remaining >= 60:
+        minutes, secs = divmod(remaining, 60)
+        return f"~{minutes}m {secs}s" if secs else f"~{minutes}m"
+    return f"~{remaining}s"
+
+
+def format_budget_notice(
+    compaction_count: int,
+    *,
+    turns_used: int = 0,
+    max_turns: int | None = None,
+    output_tokens_used: int = 0,
+    max_output_tokens: int | None = None,
+    total_tokens_used: int = 0,
+    max_total_tokens: int | None = None,
+    elapsed_seconds: float | None = None,
+    timeout_seconds: float | None = None,
+) -> str:
+    """Compact status line reporting checkpoint number and remaining rollout budgets."""
+    parts: list[str] = []
+    if max_turns is not None:
+        parts.append(f"turns remaining: {max(0, max_turns - turns_used)}/{max_turns}")
+    if max_output_tokens is not None:
+        rem_out = max(0, max_output_tokens - output_tokens_used)
+        parts.append(f"output tokens remaining: ~{rem_out:,}/{max_output_tokens:,}")
+    if max_total_tokens is not None:
+        rem_tot = max(0, max_total_tokens - total_tokens_used)
+        parts.append(f"total tokens remaining: ~{rem_tot:,}/{max_total_tokens:,}")
+    if timeout_seconds is not None and elapsed_seconds is not None:
+        rem_sec = max(0.0, timeout_seconds - elapsed_seconds)
+        parts.append(f"time remaining: {_format_duration(rem_sec)}")
+    header = f"Context checkpoint #{compaction_count}"
+    return f"[{header} — {', '.join(parts)}]" if parts else f"[{header}]"
+
+
 class Compactor:
     """Compact once and retry once when a model turn exhausts its context."""
 
-    def __init__(self, client, model, tools, enabled, threshold, attempts):
+    def __init__(
+        self,
+        client,
+        model,
+        tools,
+        enabled,
+        threshold,
+        attempts,
+        *,
+        budget_notice: bool = False,
+        max_turns: int | None = None,
+        max_output_tokens: int | None = None,
+        max_total_tokens: int | None = None,
+        rollout_timeout: float | None = None,
+    ):
         self.client = client
         self.model = model
         self.tools = tools
         self.enabled = enabled
         self.threshold = threshold
         self.attempts = attempts
+        self.budget_notice = budget_notice
+        self.max_turns = max_turns
+        self.max_output_tokens = max_output_tokens
+        self.max_total_tokens = max_total_tokens
+        self.rollout_timeout = rollout_timeout
         self.compacted = False
+        self.compaction_count = 0
+        self.turns_used = 0
+        self.output_tokens_used = 0
+        self.total_tokens_used = 0
+        self._prev_seq_tokens = 0
+        self._start_time = time.monotonic()
         self.last_good = 0
         """Length of the fallback prefix. Adding a checkpoint can still overflow."""
+
+    def _record_usage(self, completion) -> None:
+        self.turns_used += 1
+        usage = completion.usage
+        if usage is None:
+            return
+        prompt_tok = usage.prompt_tokens or 0
+        comp_tok = usage.completion_tokens or 0
+        new_input = max(0, prompt_tok - self._prev_seq_tokens)
+        self.output_tokens_used += comp_tok
+        self.total_tokens_used += new_input + comp_tok
+        self._prev_seq_tokens = prompt_tok + comp_tok
 
     def reached(self, completion, extra_tokens: int = 0) -> bool:
         return (
@@ -201,6 +276,7 @@ class Compactor:
                     ) from error
                 raise
         else:
+            self._record_usage(completion)
             choice = completion.choices[0]
             if not self.reached(completion):
                 # This exact prompt was accepted below the threshold.
@@ -219,6 +295,7 @@ class Compactor:
                     "the rebuilt conversation still overflows"
                 ) from error
             raise
+        self._record_usage(completion)
         return completion, messages
 
     async def compact(self, messages: list[dict]) -> list[dict]:
@@ -248,6 +325,7 @@ class Compactor:
                     ) from error
                 base = messages[: self.last_good]
                 continue
+            self._record_usage(completion)
             replies += 1
             choice = completion.choices[0]
             message = choice.message
@@ -256,7 +334,21 @@ class Compactor:
             # is resampled like an empty one, and so is one the length limit cut off.
             text = (message.content or "").strip()
             if choice.finish_reason == "stop" and not message.tool_calls and text:
+                self.compaction_count += 1
                 framed = POST_COMPACTION_FRAMING + "\n\n" + text
+                if self.budget_notice:
+                    notice = format_budget_notice(
+                        self.compaction_count,
+                        turns_used=self.turns_used,
+                        max_turns=self.max_turns,
+                        output_tokens_used=self.output_tokens_used,
+                        max_output_tokens=self.max_output_tokens,
+                        total_tokens_used=self.total_tokens_used,
+                        max_total_tokens=self.max_total_tokens,
+                        elapsed_seconds=time.monotonic() - self._start_time,
+                        timeout_seconds=self.rollout_timeout,
+                    )
+                    framed = framed + "\n\n" + notice
                 rebuilt = [
                     message for message in base if message.get("role") == "system"
                 ]
@@ -266,6 +358,7 @@ class Compactor:
                 # Keep their calls and results together, with the original IDs.
                 rebuilt.extend(messages[len(base) :])
                 self.compacted = True
+                self._prev_seq_tokens = 0
                 return rebuilt
         raise CompactionFormatViolation(
             f"no usable summary after {self.attempts} attempts"
