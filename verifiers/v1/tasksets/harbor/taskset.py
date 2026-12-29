@@ -730,7 +730,10 @@ def download_prime_taskset(release: str, output_dir: Path) -> None:
     """Download a pinned Prime Hub taskset release into `output_dir`, each task checked
     against the hashes the release pins."""
     try:
-        from prime_hub import HubClient, PrimeHubError
+        from prime_hub import (  # ty: ignore[import-not-found]
+            HubClient,
+            PrimeHubError,
+        )
     except ImportError as exc:
         raise RuntimeError(
             "A Prime Hub taskset is downloaded with the `prime-hub` package. "
