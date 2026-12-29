@@ -1,195 +1,171 @@
-"""Context compaction reports checkpoint count and remaining rollout budgets."""
+"""Host-authoritative opt-in budget notices on post-compaction handoff messages."""
 
-from types import SimpleNamespace
-
-from verifiers.v1.configs.agent import AgentConfig, TimeoutConfig
-from verifiers.v1.harnesses.utils import compaction
-from verifiers.v1.harnesses.utils.compaction import (
-    POST_COMPACTION_FRAMING,
-    Compactor,
-    format_budget_notice,
+import verifiers.v1 as vf
+from verifiers.v1.clients import EvalClientConfig
+from verifiers.v1.graph import MessageNode
+from verifiers.v1.harnesses.bash.harness import BashHarnessConfig
+from verifiers.v1.harnesses.utils.compaction import POST_COMPACTION_FRAMING
+from verifiers.v1.harnesses.utils.launch import CompactionConfig
+from verifiers.v1.session import (
+    ModelContext,
+    ModelRoute,
+    RolloutLimits,
+    RolloutSession,
+    format_compaction_budget_notice,
 )
-from verifiers.v1.harnesses.utils.launch import (
-    CHAT_PROGRAM_SOURCE,
-    CompactionConfig,
-    compaction_args,
-)
+from verifiers.v1.trace import ModelCall, TraceTask
+from verifiers.v1.types import AssistantMessage, Request, Usage, UserMessage
 
 
-def _fake_completion(
-    content: str,
+def _make_trace_with_usage(
     *,
-    prompt_tokens: int,
-    completion_tokens: int,
-    finish_reason: str = "stop",
-):
-    message = SimpleNamespace(content=content, tool_calls=None)
-    choice = SimpleNamespace(message=message, finish_reason=finish_reason)
-    usage = SimpleNamespace(
-        prompt_tokens=prompt_tokens, completion_tokens=completion_tokens
+    turns: int = 2,
+    input_tokens: int = 1200,
+    output_tokens: int = 300,
+) -> vf.Trace:
+    trace = vf.Trace(
+        agent=vf.AgentInfo(config=vf.AgentConfig()),
+        task=TraceTask(type="Task", data=vf.TaskData(idx=0, prompt="solve")),
     )
-    return SimpleNamespace(choices=[choice], usage=usage)
-
-
-def test_format_budget_notice_variants():
-    assert format_budget_notice(1) == "[Context checkpoint #1]"
-    assert (
-        format_budget_notice(
-            2,
-            turns_used=10,
-            max_turns=24,
-            output_tokens_used=23_800,
-            max_output_tokens=72_000,
-            total_tokens_used=50_000,
-            max_total_tokens=200_000,
-            elapsed_seconds=155.0,
-            timeout_seconds=345.0,
+    parent: int | None = None
+    per_in = input_tokens // max(1, turns)
+    per_out = output_tokens // max(1, turns)
+    for i in range(turns):
+        trace.nodes.append(
+            MessageNode(parent=parent, message=UserMessage(content=f"u{i}"))
         )
-        == "[Context checkpoint #2 — turns remaining: 14/24, "
-        "output tokens remaining: ~48,200/72,000, "
-        "total tokens remaining: ~150,000/200,000, "
-        "time remaining: ~3m 10s]"
-    )
-    # Over-budget values clamp cleanly at 0 and short times format in seconds.
-    assert (
-        format_budget_notice(
-            3,
-            turns_used=30,
-            max_turns=24,
-            elapsed_seconds=310.0,
-            timeout_seconds=345.0,
+        parent = len(trace.nodes) - 1
+        trace.nodes.append(
+            MessageNode(
+                parent=parent,
+                message=AssistantMessage(content=f"a{i}"),
+                sampled=True,
+            )
         )
-        == "[Context checkpoint #3 — turns remaining: 0/24, time remaining: ~35s]"
+        parent = len(trace.nodes) - 1
+        prompt_tokens = per_in * (i + 1) + per_out * i
+        trace.calls.append(
+            ModelCall(
+                node=parent,
+                usage=Usage(
+                    prompt_tokens=prompt_tokens,
+                    completion_tokens=per_out,
+                    total_tokens=prompt_tokens + per_out,
+                ),
+            )
+        )
+    return trace
+
+
+def _make_session(
+    trace: vf.Trace,
+    *,
+    limits: RolloutLimits,
+    budget_notice: bool,
+    time_remaining_s: float | None = None,
+) -> RolloutSession:
+    return RolloutSession(
+        route=ModelRoute(
+            ModelContext(
+                model="test-model",
+                client=EvalClientConfig(base_url="http://127.0.0.1:9/v1"),
+            )
+        ),
+        trace=trace,
+        limits=limits,
+        compaction_budget_notice=budget_notice,
+        time_remaining=(lambda: time_remaining_s)
+        if time_remaining_s is not None
+        else None,
     )
 
 
-async def test_compactor_tracks_incremental_usage_and_emits_budget_notice(monkeypatch):
-    replies = iter(
-        [
-            # Turn 1: prompt=100, comp=50 -> total=150, prev_seq=150
-            _fake_completion("step 1", prompt_tokens=100, completion_tokens=50),
-            # Turn 2: prompt=200 (+50 new input), comp=60 -> total=260, output=110
-            _fake_completion("step 2", prompt_tokens=200, completion_tokens=60),
-            # Compaction 1 summary: prompt=270 (+10 new input), comp=40 -> total=310, output=150
-            _fake_completion("summary one", prompt_tokens=270, completion_tokens=40),
-            # Post-compaction turn: prompt=80 (fresh prefix after reset -> +80 new), comp=30 -> total=420, output=180
-            _fake_completion("step 3", prompt_tokens=80, completion_tokens=30),
-            # Compaction 2 summary: prompt=120 (+10 new), comp=20 -> total=450, output=200
-            _fake_completion("summary two", prompt_tokens=120, completion_tokens=20),
-        ]
-    )
+def test_compaction_budget_notice_is_opt_in() -> None:
+    assert CompactionConfig().budget_notice is False
+    assert BashHarnessConfig().compaction is not None
+    assert BashHarnessConfig().compaction.budget_notice is False
+    assert CompactionConfig(budget_notice=True).budget_notice is True
 
-    async def fake_chat(*args, **kwargs):
-        return next(replies)
 
-    monkeypatch.setattr(compaction, "chat", fake_chat, raising=False)
-    now = [1000.0]
-    monkeypatch.setattr(compaction.time, "monotonic", lambda: now[0])
-
-    compactor = Compactor(
-        client=None,
-        model="test-model",
-        tools=[],
-        enabled=True,
-        threshold=1000,
-        attempts=3,
-        budget_notice=True,
-        max_turns=20,
+def test_format_compaction_budget_notice_matches_rollout_limits() -> None:
+    trace = _make_trace_with_usage(turns=2, input_tokens=1000, output_tokens=200)
+    limits = RolloutLimits(
+        max_turns=10,
+        max_input_tokens=5000,
         max_output_tokens=1000,
-        max_total_tokens=2000,
-        rollout_timeout=300.0,
+        max_total_tokens=6000,
     )
-    messages = [
-        {"role": "system", "content": "sys"},
-        {"role": "user", "content": "task"},
-    ]
-    _, messages = await compactor.complete(messages)
-    messages.append({"role": "assistant", "content": "step 1"})
-    _, messages = await compactor.complete(messages)
-    messages.append({"role": "assistant", "content": "step 2"})
-
-    now[0] = 1060.0
-    rebuilt = await compactor.compact(messages)
-    assert compactor.compaction_count == 1
-    assert compactor.turns_used == 3
-    assert compactor.output_tokens_used == 150
-    assert compactor.total_tokens_used == 310
-    assert rebuilt[0] == {"role": "system", "content": "sys"}
-    expected_1 = (
-        POST_COMPACTION_FRAMING
-        + "\n\nsummary one\n\n"
-        + "[Context checkpoint #1 — turns remaining: 17/20, "
-        "output tokens remaining: ~850/1,000, "
-        "total tokens remaining: ~1,690/2,000, "
-        "time remaining: ~4m]"
+    assert limits.reached(trace) is None
+    notice = format_compaction_budget_notice(1, limits, trace, time_remaining_s=185.0)
+    assert notice.startswith("[Context checkpoint #1 — ")
+    assert f"{10 - trace.num_turns} of 10 turns remaining" in notice
+    assert (
+        f"{5000 - trace.num_input_tokens:,} of 5,000 input tokens remaining" in notice
     )
-    assert rebuilt[1] == {"role": "user", "content": expected_1}
-
-    _, rebuilt = await compactor.complete(rebuilt)
-    rebuilt.append({"role": "assistant", "content": "step 3"})
-    now[0] = 1120.0
-    rebuilt_2 = await compactor.compact(rebuilt)
-    assert compactor.compaction_count == 2
-    assert compactor.turns_used == 5
-    assert compactor.output_tokens_used == 200
-    assert compactor.total_tokens_used == 450
-    assert rebuilt_2[1]["content"].startswith(
-        POST_COMPACTION_FRAMING + "\n\nsummary two\n\n[Context checkpoint #2 — "
+    assert (
+        f"{1000 - trace.num_output_tokens:,} of 1,000 output tokens remaining" in notice
     )
-    assert "turns remaining: 15/20" in rebuilt_2[1]["content"]
-    assert "total tokens remaining: ~1,550/2,000" in rebuilt_2[1]["content"]
-    assert "time remaining: ~3m" in rebuilt_2[1]["content"]
+    assert (
+        f"{6000 - trace.num_total_tokens:,} of 6,000 total tokens remaining" in notice
+    )
+    assert "~3m 5s remaining" in notice
+
+    # Without any configured caps or timer, falls back to checkpoint counter only.
+    assert (
+        format_compaction_budget_notice(2, RolloutLimits(), trace)
+        == "[Context checkpoint #2]"
+    )
+
+    # Exceeded caps clamp cleanly at 0 rather than reporting negative numbers.
+    tight = RolloutLimits(max_turns=1, max_input_tokens=10)
+    assert tight.reached(trace) == "max_turns"
+    clamped = format_compaction_budget_notice(3, tight, trace, time_remaining_s=-5.0)
+    assert "0 of 1 turns remaining" in clamped
+    assert "0 of 10 input tokens remaining" in clamped
+    assert "~0s remaining" in clamped
 
 
-async def test_compactor_omits_notice_when_disabled(monkeypatch):
-    async def fake_chat(*args, **kwargs):
-        return _fake_completion(
-            "plain summary", prompt_tokens=100, completion_tokens=20
-        )
+async def test_session_rewrite_request_injects_budget_notice_when_enabled() -> None:
+    trace = _make_trace_with_usage(turns=2, input_tokens=1000, output_tokens=200)
+    handoff = UserMessage(content=f"{POST_COMPACTION_FRAMING}Summary of progress.")
+    req = Request(messages=[handoff])
 
-    monkeypatch.setattr(compaction, "chat", fake_chat, raising=False)
-    compactor = Compactor(
-        client=None,
-        model="test-model",
-        tools=[],
-        enabled=True,
-        threshold=1000,
-        attempts=3,
+    # Disabled (default): leaves handoff completely untouched.
+    disabled = _make_session(
+        trace,
+        limits=RolloutLimits(max_turns=10),
         budget_notice=False,
+        time_remaining_s=90.0,
     )
-    rebuilt = await compactor.compact(
-        [{"role": "user", "content": "task"}, {"role": "assistant", "content": "work"}]
-    )
-    assert rebuilt == [
-        {"role": "user", "content": POST_COMPACTION_FRAMING + "\n\nplain summary"}
-    ]
+    out_off, rewrites_off, stop_off = await disabled.rewrite_request(req)
+    assert out_off == req
+    assert rewrites_off == []
+    assert stop_off is None
 
+    # Enabled: appends authoritative host notice while keeping POST_COMPACTION_FRAMING prefix.
+    enabled = _make_session(
+        trace,
+        limits=RolloutLimits(max_turns=10, max_input_tokens=4000),
+        budget_notice=True,
+        time_remaining_s=90.0,
+    )
+    out_on, rewrites_on, stop_on = await enabled.rewrite_request(req)
+    assert rewrites_on == []
+    assert stop_on is None
+    content = out_on.messages[0].content
+    assert isinstance(content, str)
+    assert content.startswith(POST_COMPACTION_FRAMING)
+    assert "[Context checkpoint #1 — 8 of 10 turns remaining" in content
+    assert "~1m 30s remaining]" in content
+    assert enabled.compaction_checkpoints == 1
 
-def test_compaction_args_and_bundled_program():
-    agent = AgentConfig(
-        max_turns=24,
-        max_output_tokens=72_000,
-        max_total_tokens=256_000,
-        timeout=TimeoutConfig(rollout=345.0),
-    )
-    args = compaction_args(CompactionConfig(), agent_config=agent)
-    assert "--compaction" in args
-    assert "--compaction-budget-notice" in args
-    assert "--max-turns=24" in args
-    assert "--max-output-tokens=72000" in args
-    assert "--max-total-tokens=256000" in args
-    assert "--rollout-timeout=345.0" in args
+    # Re-running on an already-stamped message is idempotent.
+    out_again, _, _ = await enabled.rewrite_request(out_on)
+    assert out_again == out_on
+    assert enabled.compaction_checkpoints == 1
 
-    disabled_args = compaction_args(
-        CompactionConfig(budget_notice=False), agent_config=agent
-    )
-    assert disabled_args == ["--compaction"]
-
-    # Bundled script compiles and exposes format_budget_notice cleanly.
-    program: dict = {"__name__": "chat_program"}
-    exec(  # noqa: S102
-        compile(CHAT_PROGRAM_SOURCE, "chat_program.py", "exec"), program
-    )
-    assert program["format_budget_notice"](1, turns_used=4, max_turns=10) == (
-        "[Context checkpoint #1 — turns remaining: 6/10]"
-    )
+    # Checkpoint / restore preserves compaction_checkpoints count.
+    snap = enabled.checkpoint()
+    enabled.compaction_checkpoints = 99
+    enabled.restore(snap)
+    assert enabled.compaction_checkpoints == 1

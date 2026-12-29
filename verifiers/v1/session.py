@@ -348,6 +348,51 @@ class RolloutLimits:
         )
 
 
+def _format_remaining_time(seconds: float) -> str:
+    remaining = max(0, int(seconds))
+    if remaining >= 3600:
+        hours, rem = divmod(remaining, 3600)
+        return f"{hours}h {rem // 60}m"
+    if remaining >= 60:
+        minutes, secs = divmod(remaining, 60)
+        return f"{minutes}m {secs}s"
+    return f"{remaining}s"
+
+
+def format_compaction_budget_notice(
+    checkpoint: int,
+    limits: RolloutLimits,
+    trace: Trace,
+    *,
+    time_remaining_s: float | None = None,
+) -> str:
+    """Format an authoritative remaining-budget notice matching `RolloutLimits.reached`."""
+    parts: list[str] = []
+    if limits.max_turns is not None:
+        rem_turns = max(0, limits.max_turns - trace.num_turns)
+        parts.append(f"{rem_turns} of {limits.max_turns} turns remaining")
+    if limits.max_input_tokens is not None:
+        rem_in = max(0, limits.max_input_tokens - trace.num_input_tokens)
+        parts.append(
+            f"{rem_in:,} of {limits.max_input_tokens:,} input tokens remaining"
+        )
+    if limits.max_output_tokens is not None:
+        rem_out = max(0, limits.max_output_tokens - trace.num_output_tokens)
+        parts.append(
+            f"{rem_out:,} of {limits.max_output_tokens:,} output tokens remaining"
+        )
+    if limits.max_total_tokens is not None:
+        rem_total = max(0, limits.max_total_tokens - trace.num_total_tokens)
+        parts.append(
+            f"{rem_total:,} of {limits.max_total_tokens:,} total tokens remaining"
+        )
+    if time_remaining_s is not None:
+        parts.append(f"~{_format_remaining_time(time_remaining_s)} remaining")
+    if not parts:
+        return f"[Context checkpoint #{checkpoint}]"
+    return f"[Context checkpoint #{checkpoint} — {', '.join(parts)}]"
+
+
 @dataclass
 class IdempotentRequest:
     """One buffered model request shared by its original call and retries."""
@@ -401,6 +446,13 @@ class RolloutSession:
     """Whether the harness asks `/tool` before executing each call (see
     `Harness.SUPPORTS_TOOL_INTERCEPTION`). Without that gate a pre-execution rewrite
     cannot be enforced, so it ends the rollout instead of letting the call run."""
+    compaction_budget_notice: bool = False
+    """When True, append an authoritative remaining-budget notice to each new
+    post-compaction handoff user message."""
+    time_remaining: Callable[[], float | None] | None = field(default=None, repr=False)
+    """Host callback returning remaining active agent time in seconds, or None."""
+    compaction_checkpoints: int = 0
+    """Number of post-compaction handoff notices stamped so far on this session."""
     client: Client | None = None
     """The model client serving this rollout's turns. The interception server gives it the
     server-owned client for its route's endpoint config (one per distinct config) at
@@ -559,6 +611,7 @@ class RolloutSession:
             "codex_threads": list(self.codex_threads.items()),
             "codex_compactions": list(self.codex_compactions.items()),
             "codex_non_compactions": sorted(self.codex_non_compactions),
+            "compaction_checkpoints": self.compaction_checkpoints,
             "delegated_denials": sorted(self.delegated_denials),
             "open_legacy_execs": [
                 (node, call, cell)
@@ -608,6 +661,7 @@ class RolloutSession:
         self.codex_threads.update(data.get("codex_threads", []))
         self.codex_compactions.update(data.get("codex_compactions", []))
         self.codex_non_compactions.update(data.get("codex_non_compactions", []))
+        self.compaction_checkpoints = int(data.get("compaction_checkpoints", 0))
         self.delegated_denials.update(
             (node, call_id) for node, call_id in data.get("delegated_denials", [])
         )
@@ -992,6 +1046,35 @@ class RolloutSession:
                 return stop.__name__, info
         return None
 
+    def _inject_compaction_budget_notice(
+        self, request: Request, tail_start: int
+    ) -> Request:
+        messages = list(request.messages)
+        changed = False
+        for position in range(tail_start, len(messages)):
+            message = messages[position]
+            if (
+                isinstance(message, UserMessage)
+                and isinstance(message.content, str)
+                and message.content.startswith(POST_COMPACTION_FRAMING)
+                and "[Context checkpoint #" not in message.content
+            ):
+                self.compaction_checkpoints += 1
+                time_left = (
+                    self.time_remaining() if self.time_remaining is not None else None
+                )
+                notice = format_compaction_budget_notice(
+                    self.compaction_checkpoints,
+                    self.limits,
+                    self.trace,
+                    time_remaining_s=time_left,
+                )
+                messages[position] = message.model_copy(
+                    update={"content": f"{message.content}\n\n{notice}"}
+                )
+                changed = True
+        return request.model_copy(update={"messages": messages}) if changed else request
+
     async def rewrite_request(
         self,
         request: Request,
@@ -1008,11 +1091,13 @@ class RolloutSession:
         request = self.pin_tool_results(request, dialect, known_path)
         if node is None and dialect == "responses" and self.open_legacy_execs:
             self._observe_legacy_cells(native_request, known_path)
+        tail_start = graph.message_prefix_len(self.trace, request.messages, dialect)
+        if self.compaction_budget_notice:
+            request = self._inject_compaction_budget_notice(request, tail_start)
         if not self.request_interceptors and (not run_stops or not self.request_stops):
             return request, [], None
         tool_keys = self.tool_result_keys(request, dialect, known_path)
         candidates: set[int] = set()
-        tail_start = graph.message_prefix_len(self.trace, request.messages, dialect)
         if self.request_interceptors:
             prepared_users = self.prepared_users.copy()
             for position in range(tail_start, len(request.messages)):
