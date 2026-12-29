@@ -37,7 +37,7 @@ rm -f "$patch"
 git add -A
 add_rc=$?
 # With no pathspec this would unstage everything. Exclusions are best effort.
-if [ "$#" -gt 0 ]; then git reset -q -- "$@"; fi
+if [ "$#" -gt 0 ]; then git --literal-pathspecs reset -q -- "$@"; fi
 
 # POSIX sh reports only the last pipeline status. Return Git's status on fd 3.
 diff_rc=$(
