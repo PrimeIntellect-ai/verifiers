@@ -364,7 +364,8 @@ async def test_session_end_keeps_services_and_stops_attached_commands(
     # Simulate an ungraceful worker crash (SIGKILL of `vf-worker exec` itself):
     # `_STOP` must still reap the attached `setsid()` command group while keeping
     # finished commands' background and daemonized services alive.
-    for pid_key, w in bridge.workers.items():
+    # Waiting for a killed worker can let its client release it from the bridge.
+    for pid_key, w in list(bridge.workers.items()):
         if w.name == "process" and pid_key != "unread-svc":
             await w.process.kill()
             await w.process.wait()
