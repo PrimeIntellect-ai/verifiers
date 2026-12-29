@@ -45,7 +45,13 @@ def read_environment(
             continue
         source = build.get("dockerfile_inline")
         if source is None:
-            source = read(root / build["context"] / build["dockerfile"])
+            path = root / build["context"] / build["dockerfile"]
+            # BuildKit also looks for the lowercase default in the same directory.
+            if path.name == "Dockerfile" and not path.exists():
+                fallback = path.with_name("dockerfile")
+                if fallback.is_file():
+                    path = fallback
+            source = read(path)
         files[name] = parse_dockerfile(
             source, build_args=build_args(build), target=build.get("target")
         )
