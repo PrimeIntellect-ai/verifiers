@@ -5,6 +5,7 @@ import math
 import shutil
 import sys
 import uuid
+from contextlib import AsyncExitStack
 
 import pytest
 
@@ -97,6 +98,35 @@ async def test_docker_rejects_oversized_pair_before_seeding_volume(capacity):
     assert f"{capacity:.2f} GiB available" in trace.last_error.message
     assert trace.agent.runtime is not None and trace.agent.runtime.id is None
     assert trace.agent.harness_runtime is None
+
+
+async def test_docker_concurrent_admission_keeps_both_fitting_leases(
+    capacity, monkeypatch
+):
+    # Force all three preflights and publications to finish before any verification.
+    ready = asyncio.Barrier(3)
+    docker = docker_memory._docker
+
+    async def publish_together(*args):
+        if args[:2] != ("volume", "create"):
+            return await docker(*args)
+        await asyncio.wait_for(ready.wait(), 15)
+        result = await docker(*args)
+        await asyncio.wait_for(ready.wait(), 15)
+        return result
+
+    monkeypatch.setattr(docker_memory, "_docker", publish_together)
+    half = int(capacity * 1024**3) // 2
+    async with AsyncExitStack() as stack:
+        results = await asyncio.gather(
+            *(
+                stack.enter_async_context(docker_memory.reserve_memory(workspace=half))
+                for _ in range(3)
+            ),
+            return_exceptions=True,
+        )
+        assert sum(isinstance(result, str) for result in results) == 2, results
+        assert sum(isinstance(result, SandboxError) for result in results) == 1, results
 
 
 async def test_docker_concurrent_admission_and_release(capacity):

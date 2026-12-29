@@ -4,6 +4,7 @@ import asyncio
 import math
 import os
 import subprocess
+import time
 import uuid
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
@@ -202,7 +203,9 @@ async def reserve_memory(
         # reservation, so no two clients can spend the same free bytes. A crash
         # can strand only the caller's own budget, never a daemon-wide mutex.
         await run_shielded(acquire())
-        retries = 10
+        # A peer needs one list to decide, then a container check and a volume
+        # removal to roll back. Allow a full CLI timeout for each plus scheduling.
+        deadline = time.monotonic() + 4 * _CLI_TIMEOUT
         while True:
             current = await _reservations()
             if current.pop(lease, None) != requested:
@@ -211,12 +214,16 @@ async def reserve_memory(
                 )
             if requested + sum(current.values()) <= total:
                 break
-            # Only one concurrent contender waits briefly for the rest to roll
-            # back. Never ignore another lease, even if its owner looks stalled.
-            competitors = current.keys() - before.keys()
-            if not competitors or lease > min(competitors) or not retries:
+            # Keep existing leases first, then fit as many simultaneous launches
+            # as possible, smallest first with the UUID breaking ties. Priority
+            # only decides who waits. Admission always counts every live lease.
+            ahead = sum(
+                size
+                for name, size in current.items()
+                if name in before or (size, name) < (requested, lease)
+            )
+            if requested + ahead > total or time.monotonic() >= deadline:
                 check_capacity(current)
-            retries -= 1
             await asyncio.sleep(0.1)
         yield label
     finally:
