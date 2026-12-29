@@ -1,10 +1,11 @@
 """Scoring and rollout-control decorators."""
 
-import asyncio
 import inspect
 import math
 from collections.abc import Callable, Iterable
 from typing import Any, TypeVar, get_origin, get_type_hints, overload
+
+from verifiers.v1.utils.concurrency import gather_owned
 
 F = TypeVar("F", bound=Callable[..., Any])
 
@@ -42,8 +43,13 @@ def invoke(fn: Callable[..., Any], available: dict[str | type, Any]) -> Any:
 async def invoke_all(
     fns: list[Callable[..., Any]], available: dict[str, Any]
 ) -> list[Any]:
-    """Invoke scoring handlers concurrently, including empty and singleton lists."""
-    return await asyncio.gather(*(invoke(fn, available) for fn in fns))
+    """Invoke scoring handlers concurrently, including empty and singleton lists.
+
+    Every handler is joined before a failure propagates: a plain gather
+    returns as soon as one scorer raises, leaving siblings to record
+    rewards on a sealed trace or run against a torn-down runtime.
+    """
+    return await gather_owned(invoke(fn, available) for fn in fns)
 
 
 def seed(scores: dict[str, Any], names: Iterable[str]) -> None:
