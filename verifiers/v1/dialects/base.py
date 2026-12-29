@@ -255,11 +255,16 @@ def openai_error_status(error: object) -> int:
         value = str(error.get(field))
         if re.fullmatch(r"[45][0-9]{2}", value):
             return int(value)
-    code = error.get("code") or error.get("type")
-    if code in ("rate_limit_exceeded", "rate_limit_error"):
-        return 429
-    if code in ("invalid_prompt", "context_length_exceeded", "invalid_request_error"):
-        return 400
+    for field in ("code", "type"):
+        value = error.get(field)
+        if value in ("rate_limit_exceeded", "rate_limit_error"):
+            return 429
+        if value in (
+            "invalid_prompt",
+            "context_length_exceeded",
+            "invalid_request_error",
+        ):
+            return 400
     return 502
 
 
