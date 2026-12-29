@@ -5,7 +5,7 @@ import pytest
 from prime_sandboxes import SandboxNotRunningError
 
 from verifiers.v1.errors import SandboxError
-from verifiers.v1.runtimes import PrimeBackend, PrimeConfig
+from verifiers.v1.runtimes import PrimeBackend, PrimeConfig, Snapshot
 from verifiers.v1.runtimes.backends import prime
 
 
@@ -135,7 +135,7 @@ def test_a_lost_pause_resumes_only_a_box_that_may_be_paused(
                 raise lookup
             return SimpleNamespace(status=lookup)
 
-    async def resume(self):
+    async def resume(self, peers, network_checkpoint):
         calls.append("resume")
 
     async def scenario():
@@ -166,7 +166,7 @@ def test_a_snapshot_is_named_before_the_box_stops(monkeypatch, taken_fails):
         async def wait_for_pause(self, sandbox_id, timeout_seconds):
             calls.append("paused")
 
-    async def resume(self):
+    async def resume(self, peers, network_checkpoint):
         calls.append("resume")
 
     def taken(snapshot):
@@ -188,5 +188,119 @@ def test_a_snapshot_is_named_before_the_box_stops(monkeypatch, taken_fails):
             assert (await backend.snapshot(taken)).id == "ck1"
             assert calls == ["pause", "taken:ck1", "paused", "resume"]
         assert backend._awake.is_set()
+
+    asyncio.run(scenario())
+
+
+def test_teardown_retries_transient_delete_errors(monkeypatch):
+    calls: list[str] = []
+
+    async def no_sleep(_):
+        return None
+
+    async def release(_):
+        calls.append("released")
+
+    class FlakyDeleteClient:
+        async def delete(self, sandbox_id):
+            calls.append(f"delete:{sandbox_id}")
+            if len([c for c in calls if c.startswith("delete:")]) == 1:
+                raise RuntimeError(
+                    "HTTP 500: Failed to dispatch sandbox cleanup request"
+                )
+
+    async def scenario():
+        monkeypatch.setattr(asyncio, "sleep", no_sleep)
+        monkeypatch.setattr(prime, "ensure_prime_auth", lambda: None)
+        monkeypatch.setattr(prime, "_release_client", release)
+        backend = PrimeBackend(PrimeConfig())
+        backend._client = FlakyDeleteClient()
+        backend.info.id = "sb1"
+        await backend.teardown()
+
+    asyncio.run(scenario())
+    assert calls == ["delete:sb1", "delete:sb1", "released"]
+
+
+def test_discard_retries_transient_errors_but_not_conflict(monkeypatch):
+    calls: list[str] = []
+
+    async def no_sleep(_):
+        return None
+
+    class FlakyCheckpointClient:
+        async def delete_checkpoint(self, checkpoint_id):
+            calls.append(checkpoint_id)
+            if checkpoint_id == "ck-500" and calls.count("ck-500") == 1:
+                raise RuntimeError("HTTP 500: transient failure")
+            if checkpoint_id == "ck-409":
+                raise RuntimeError(
+                    "HTTP 409: Checkpoint is required as the parent of an active sandbox"
+                )
+            if checkpoint_id == "ck-404":
+                raise RuntimeError("HTTP 404: not found")
+
+    async def scenario():
+        monkeypatch.setattr(asyncio, "sleep", no_sleep)
+        monkeypatch.setattr(prime, "ensure_prime_auth", lambda: None)
+        monkeypatch.setattr(prime, "_lease_client", lambda: FlakyCheckpointClient())
+        monkeypatch.setattr(prime, "_release_client", lambda _: asyncio.sleep(0))
+        return await PrimeBackend.discard(
+            [Snapshot(id="ck-500"), Snapshot(id="ck-409"), Snapshot(id="ck-404")]
+        )
+
+    deleted = asyncio.run(scenario())
+    assert deleted == ["ck-500", "ck-404"]
+    assert calls == ["ck-500", "ck-500", "ck-409", "ck-404"]
+
+
+def test_write_and_read_retry_transient_transfer_errors(monkeypatch):
+    from pathlib import Path
+
+    from prime_sandboxes import SandboxDiskFullError, SandboxFileNotFoundError
+
+    uploads: list[str] = []
+    downloads: list[str] = []
+
+    async def no_sleep(_):
+        return None
+
+    class FlakyTransferClient:
+        async def upload_bytes(self, sandbox_id, path, data, filename):
+            uploads.append(path)
+            if path == "/tmp/transient" and uploads.count(path) == 1:
+                raise RuntimeError("Upload failed: ")
+            if path == "/tmp/full":
+                raise SandboxDiskFullError("disk full")
+
+        async def download_file(self, sandbox_id, path, local_path):
+            downloads.append(path)
+            if path == "/tmp/transient" and downloads.count(path) == 1:
+                raise RuntimeError("Download failed: connection reset")
+            if path == "/tmp/missing":
+                raise SandboxFileNotFoundError("not found")
+            Path(local_path).write_bytes(b"ok")
+
+    async def scenario():
+        monkeypatch.setattr(asyncio, "sleep", no_sleep)
+        monkeypatch.setattr(prime, "ensure_prime_auth", lambda: None)
+        backend = PrimeBackend(PrimeConfig())
+        backend._client = FlakyTransferClient()
+        backend.info.id = "sb1"
+        rt = backend.bind().with_user(None)
+
+        await backend.write(rt, "/tmp/transient", b"hi")
+        assert uploads.count("/tmp/transient") == 2
+
+        with pytest.raises(SandboxError, match="disk full"):
+            await backend.write(rt, "/tmp/full", b"hi")
+        assert uploads.count("/tmp/full") == 1
+
+        assert await backend.read(rt, "/tmp/transient") == b"ok"
+        assert downloads.count("/tmp/transient") == 2
+
+        with pytest.raises(SandboxError, match="not found"):
+            await backend.read(rt, "/tmp/missing")
+        assert downloads.count("/tmp/missing") == 1
 
     asyncio.run(scenario())

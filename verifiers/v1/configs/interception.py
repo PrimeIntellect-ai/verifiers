@@ -37,7 +37,7 @@ class CustomTunnelConfig(BaseTunnelConfig):
         self.url = self.url.rstrip("/")
 
 
-# Discriminated on `type` so the CLI selects with `--interception.tunnel.type prime|custom`.
+# Discriminated on `type` so the CLI selects with `--env.interception.tunnel.type prime|custom`.
 TunnelConfig = Annotated[
     PrimeTunnelConfig | CustomTunnelConfig, Field(discriminator="type")
 ]
@@ -81,7 +81,7 @@ class ElasticInterceptionPoolConfig(BaseInterceptionConfig):
     1 = a server (+ tunnel) per rollout."""
 
 
-# Discriminated on `type` so the CLI selects with `--interception.type server|static|elastic`.
+# Discriminated on `type` so the CLI selects with `--env.interception.type server|static|elastic`.
 InterceptionConfig = Annotated[
     InterceptionServerConfig
     | StaticInterceptionPoolConfig

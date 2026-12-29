@@ -49,10 +49,12 @@ async def mcp_client(spec: dict[str, Any]) -> AsyncIterator["Client"]:
 
 
 class MCPConnection:
-    """One rollout-owned client, with operations serialized across reconnects.
+    """One rollout-owned client, reconnecting on failure.
 
-    The SDK's AnyIO contexts enter and exit in the owner task, even when discovery
-    runs under wait_for or a tool call is cancelled by another task.
+    Expects one in-flight operation at a time; callers that run tool calls
+    concurrently must coordinate around it. The SDK's AnyIO contexts enter and
+    exit in the owner task, even when discovery runs under wait_for or a tool
+    call is cancelled by another task.
     """
 
     def __init__(self, spec: dict[str, Any]):
@@ -63,7 +65,6 @@ class MCPConnection:
         self.task: asyncio.Task[None] | None = None
         self.ready: asyncio.Future[Client] | None = None
         self.cancel_scope: CancelScope | None = None
-        self.lock = asyncio.Lock()
         self.run = AsyncRetrying(
             stop=stop_after_attempt(MCP_CALL_ATTEMPTS),
             wait=wait_exponential_jitter(initial=0.5, max=30),
@@ -92,7 +93,6 @@ class MCPConnection:
                 await stack.aclose()
 
     async def _run(self, operation: Callable[["Client"], Awaitable[T]]) -> T:
-        await self.lock.acquire()
         try:
             if self.task is None or self.task.done():
                 self.ready = asyncio.get_running_loop().create_future()
@@ -106,8 +106,6 @@ class MCPConnection:
         except BaseException as error:
             await self.aclose(abort=isinstance(error, asyncio.CancelledError))
             raise
-        finally:
-            self.lock.release()
 
     async def aclose(self, *, abort: bool = False) -> None:
         if self.task is None:

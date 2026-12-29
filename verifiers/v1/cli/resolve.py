@@ -32,8 +32,8 @@ def plugin_errors():
 def with_positional_taskset(
     argv: list[str], flag: str = "--env.taskset.id"
 ) -> list[str]:
-    """A leading bare token is the taskset id — `eval gsm8k` == `eval --env.taskset.id
-    gsm8k` (the taskset-first CLIs `validate`/`debug` pass their own root flag)."""
+    """A leading bare token is the taskset id — `vf-run gsm8k` == `vf-run --env.taskset.id
+    gsm8k` (the taskset-first CLIs `vf-validate`/`vf-debug` pass their own root flag)."""
     if argv and not argv[0].startswith(("-", "@")):
         return [flag, argv[0], *argv[1:]]
     return argv

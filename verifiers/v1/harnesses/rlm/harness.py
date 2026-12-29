@@ -58,23 +58,31 @@ class CompactionConfig(BaseConfig):
     """Context compaction policy for the RLM agent loop."""
 
     summarize_at_tokens: PositiveInt | None = None
-    """Compact at this token count. When unset, compact when 16k tokens remain below the
-    model context window when the provider advertises it."""
+    """Compact at this token count. When unset, compact when the summary budget plus 8k
+    tokens remain below the model context window when the provider advertises it."""
+    summary_budget_tokens: PositiveInt | None = None
+    """Longest accepted summary, reasoning included; `None` = nano-rlm's default (24,576).
+    In training mode a longer summary ends the rollout with a format violation."""
     max_compactions: PositiveInt | None = None
     """Compactions per session before the engine stops compacting; `None` =
     nano-rlm's default."""
     max_attempts: PositiveInt | None = None
     """Summary-generation attempts within one compaction cycle; `None` =
-    nano-rlm's default (5). Set 1 for training without summary resampling."""
+    nano-rlm's default (5). Training mode uses one attempt."""
 
 
 class RLMHarnessConfig(HarnessConfig):
     dialect: Literal["chat_completions"] = "chat_completions"
     version: str = Field(
-        default="8ca926cdd64fd7725b78cf95a4e1667315d3b1f6", min_length=1
+        default="d536846044f5a7a3ee1f11f3d3046774124cef2b", min_length=1
     )
     """Git ref (branch, tag, or commit) of nano-rlm to install. Must know every
     field this harness puts on the wire, i.e. be at least the default ref."""
+    training_mode: bool = True
+    """Use one compaction attempt and disable automatic continuation nudges and
+    runtime coaching. A normal stop with an empty reply ends with a format
+    violation. Set false to allow summary retries, continuation nudges, and
+    runtime coaching."""
     max_depth: NonNegativeInt | None = None
     """Recursion depth RLM may spawn sub-agents to; `None` = nano-rlm's default (1).
     Set 0 to disable recursion."""
@@ -84,6 +92,9 @@ class RLMHarnessConfig(HarnessConfig):
     builtin_tools: list[BuiltinTool] | None = None
     """Native tool selection; None uses nano-rlm's default and is omitted from the
     runtime contract. Explicit selection requires a nano-rlm ref supporting it."""
+    vision: bool = False
+    """Send images from IPython and MCP tools to a vision-capable model. Requires a
+    nano-rlm version with the vision execution policy."""
     compaction: CompactionConfig | bool | None = None
     """Context compaction: a `[compaction]` section (or `true`) enables it with the
     given settings, `false` disables it (an overflowing session then fails), and
@@ -216,11 +227,16 @@ class RLMHarness(ACPHarness[RLMHarnessConfig]):
             "max_total_tokens": self.config.max_total_tokens or None,
             "max_tool_output_bytes": self.config.max_tool_output_bytes,
         }
+        if self.config.vision:
+            policy_knobs["vision"] = True
+        if self.config.training_mode:
+            policy_knobs["training_mode"] = True
         if isinstance(compaction, bool):
             policy_knobs["compaction"] = compaction
         elif compaction is not None:
             policy_knobs["compaction"] = True
             policy_knobs["summarize_at_tokens"] = compaction.summarize_at_tokens
+            policy_knobs["summary_budget_tokens"] = compaction.summary_budget_tokens
             policy_knobs["max_compactions"] = compaction.max_compactions
             policy_knobs["max_compaction_attempts"] = compaction.max_attempts
         appends = [

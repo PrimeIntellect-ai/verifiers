@@ -109,10 +109,18 @@ A rollout takes snapshots only when all of these hold. Otherwise a retry starts 
 
 - The runtime takes memory snapshots (`SUPPORTS_MEMORY_SNAPSHOTS`: prime).
 - The harness runs detached from the host (`SUPPORTS_MEMORY_RESTORE`: every built-in harness but browser-use).
-- The rollout runs in a box of its own, not in a borrowed one.
-- The rollout has no tool servers, no shared tools and no services of its own. They reach the host at an address that does not follow the box to its restore.
+- The rollout runs in a box of its own, or in a borrowed box (an agentic judge in the box of the run it scores) that is not on a private network.
+- Each of the rollout's tool servers runs on a Prime VM of its own (a Prime `runtime` on its toolset, beside a Prime box), or the rollout has none. The rollout has no shared tools and no services of its own: they reach the host at an address that does not follow the box to its restore.
 
-A retry also starts over when a restore fails before the restored attempt's first new turn. Every snapshot is deleted once the run is final. Set `--no-env.agent.checkpoint` to turn it off.
+A tool server on a VM of its own is snapshotted with the box in one pause of their private network, and restored beside it with its memory. The harness reaches each tool server VM through a relay in the box at `127.0.0.1`, so its connections survive a restore. The snapshot waits until no call between the box and a tool server VM is open, for at most 60 s, and the relays send no new call until the stop ends. These limits remain:
+
+- A tool server that changes its state on its own (a timer, a background job) can change it while the box and its VMs stop one after the other.
+- A restore does not undo what a tool server or the box did outside: a write to an outside service before the restore stays.
+- After a restore, a tool server VM has a new address: its own connections to outside services break, and it must open new ones.
+- After a restore, the clocks of the box and its VMs jump forward: a session or token that expires by time may have expired.
+- Traffic from the box to a tool server VM that bypasses the relay (a shell command that calls the VM by its LAN name) is not held, and after a restore that name reaches no VM.
+
+A retry also starts over when a restore fails before the restored attempt's first new turn. When the run ends, the rollout deletes the snapshots it still owns. Set `--no-env.agent.checkpoint` to turn checkpointing off.
 
 ```toml
 [env.agent.checkpoint]
@@ -120,4 +128,22 @@ A retry also starts over when a restore fails before the restored attempt's firs
 keep = "last"  # snapshots kept while the rollout runs: "last", or every k-th plus the newest
 ```
 
-An owner that outlives its process, such as a training run that stops and resumes, saves its running rollouts instead of waiting for a failure. `verifiers.v1.restore.save_all()` takes a memory snapshot of every running rollout of the process now and returns the trace of each as plain data the owner stores. The trace holds everything a restore needs, on the entry of its checkpoint. A later process continues a rollout from its saved trace with `RunSlot(task, id=..., restore=trace)` (or `Agent.run(task, restore=trace)`): same trace, a new box, and the harness program still running. With `hold=True`, a save can take ownership of a recent periodic snapshot within the configured interval. A resume then repeats work since that capture. Each snapshot transfers to one owner. Fresh captures reset the periodic timer. The owner holds these snapshots; it deletes them with `PrimeBackend.discard` once nothing will restore them. A saved trace continues one rollout: an episode with more than one agent run cannot continue from the trace of one of them, and starts over.
+### Continuing a run in another process
+
+Use explicit imports for checkpoints and artifacts. Loading `Agent` imports the checkpoint module, which can replace the artifact function at `vf.restore`.
+
+```python
+from verifiers.v1.restore import episode_restore_point, release_all, save_all
+from verifiers.v1.utils.artifacts import restore as restore_artifacts
+```
+
+`await save_all(skipped)` returns a list of saved traces for this process. Pass an empty dictionary as `skipped` to count omissions by reason. A rollout without an active harness segment or a usable snapshot can be missing from the list. With `timeout`, late saves return their snapshots to the rollout.
+
+- **One rollout.** Store its trace and pass it to `RunSlot(task, id=..., restore=trace)` or `Agent.run(task, restore=trace)`. The harness continues in a new box.
+- **An episode.** Unpack `point, reason = episode_restore_point(slot, saved)`, where `saved` is the list from `save_all`. If `point` is `None`, `reason` explains why the episode must start over. Examples include an interaction or a running call that made turns but has no saved trace. Otherwise, use `RunSlot(task, id=..., restore=point)`. The environment replays its program. Finished calls return their saved traces, running calls resume, and calls that had yet to start run fresh. A saved agentic judge resumes in the box it borrowed and the parent resumes scoring there.
+
+With `hold=True`, saved rollouts wait for `release_all()` or the watchdog. A save can reuse a recent periodic snapshot within the configured interval, so resuming repeats work done since that capture. A fresh capture resets the periodic timer. The caller owns every snapshot it receives, including any the episode leaves out. Delete those snapshots with `PrimeBackend.discard` when they are no longer needed.
+
+A transferred rollout keeps the retries it has already spent. Retry counters follow the matching criteria of each rule, even if you reorder rules or adjust their limits. The default budget has its own counter. A failed restore of an offered snapshot still permits a fresh start in a new box.
+
+New episode restore points compare the task class, data, task configuration and effective scoring policy before replaying a call. A mismatch restarts the episode. Older points retain their original checks and lack retry counts. Start fresh if the grading policy changed since an older save.

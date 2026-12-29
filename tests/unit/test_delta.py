@@ -159,7 +159,9 @@ async def test_a_rewound_trace_restarts_its_delta_stream():
     async with streamer:
         streamer.watch(trace)
         add_turn(trace, "t1")
-        ckpt = vf.Checkpoint(id="c1", snapshot=vf.Snapshot(id="c1"), node=1)
+        ckpt = vf.Checkpoint(
+            id="c1", snapshots={"workspace": vf.Snapshot(id="c1")}, node=1
+        )
         trace.checkpoints.append(ckpt)
         add_turn(trace, "t2")
         await settle()

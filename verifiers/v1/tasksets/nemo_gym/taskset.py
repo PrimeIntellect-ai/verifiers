@@ -67,6 +67,11 @@ class NeMoGymTask(Task[NeMoGymData, NeMoGymState, NeMoGymTaskConfig]):
             state.mcp_url = f"{state.resources_url}/{metadata['url_path'].lstrip('/')}"
             state.mcp_headers = state.headers | metadata["headers"]
 
+    def passed(self, trace: Trace) -> bool:
+        # NeMo Gym verifiers score a solved task 1; a partial score passes only at full credit.
+        reward = trace.rewards.get("nemo_gym")
+        return reward is not None and reward.score >= 1.0
+
     @reward(weight=1.0)
     async def nemo_gym(self, trace: Trace) -> float:
         state = trace.state

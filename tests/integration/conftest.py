@@ -34,10 +34,25 @@ CI_RETRIES = RetryConfig(
     rules=[
         *(
             RetryRule(type=error_type, max_retries=2)
-            for error_type in ("ProviderError", "InterceptionError", "HarnessError")
+            for error_type in (
+                "ProviderError",
+                "InterceptionError",
+                "HarnessError",
+                "RelayError",
+            )
         ),
-        # The Prime API reports a transient outage as a Connect "unavailable" status.
-        RetryRule(type="SandboxError", message=r"\(unavailable\)", max_retries=2),
+        # Transient Prime sandbox platform errors: unavailable RPCs, VM creation
+        # burst limits, terminated sandbox streams, and gateway upload hiccups.
+        RetryRule(
+            type="SandboxError",
+            message=(
+                r"\(unavailable\)"
+                r"|HTTP 429:"
+                r"|process stream RPC failed \(not_found\): The sandbox has been terminated"
+                r"|Upload failed:"
+            ),
+            max_retries=2,
+        ),
     ]
 )
 
@@ -208,6 +223,10 @@ async def scripted_model():
 
     from verifiers.v1.dialects.anthropic import AnthropicDialect
     from verifiers.v1.dialects.chat import ChatDialect
+    from verifiers.v1.dialects.gemini_generate_content import (
+        GeminiGenerateContentDialect,
+    )
+    from verifiers.v1.dialects.gemini_interactions import GeminiInteractionsDialect
     from verifiers.v1.dialects.responses import ResponsesDialect
 
     def chat(model: str) -> dict:
@@ -262,10 +281,51 @@ async def scripted_model():
             "usage": {"input_tokens": 1, "output_tokens": 1},
         }
 
+    def gemini(model: str) -> dict:
+        return {
+            "id": "int_scripted",
+            "object": "interaction",
+            "model": model,
+            "status": "completed",
+            "steps": [
+                {"type": "model_output", "content": [{"type": "text", "text": "OK"}]}
+            ],
+            "usage": {
+                "total_input_tokens": 1,
+                "total_output_tokens": 1,
+                "total_tokens": 2,
+            },
+        }
+
+    def gemini_generate_content(model: str) -> dict:
+        return {
+            "responseId": "resp_scripted",
+            "modelVersion": model,
+            "candidates": [
+                {
+                    "index": 0,
+                    "content": {"role": "model", "parts": [{"text": "OK"}]},
+                    "finishReason": "STOP",
+                }
+            ],
+            "usageMetadata": {
+                "promptTokenCount": 1,
+                "candidatesTokenCount": 1,
+                "totalTokenCount": 2,
+            },
+        }
+
     routes = [
         ("/chat/completions", ChatDialect(), chat),
         ("/responses", ResponsesDialect(), responses),
         ("/messages", AnthropicDialect(), anthropic),
+        ("/interactions", GeminiInteractionsDialect(), gemini),
+        (":generateContent", GeminiGenerateContentDialect(), gemini_generate_content),
+        (
+            ":streamGenerateContent",
+            GeminiGenerateContentDialect(),
+            gemini_generate_content,
+        ),
     ]
 
     async def answer(request: web.Request) -> web.StreamResponse:
@@ -275,8 +335,8 @@ async def scripted_model():
             for suffix, dialect, build in routes
             if request.path.endswith(suffix)
         )
-        raw = build(str(body.get("model", "scripted")))
-        if not dialect.streaming(body):
+        raw = build(str(dialect.request_model(request, body) or "scripted"))
+        if not dialect.streaming(body, request.path):
             return web.json_response(raw)
         response = web.StreamResponse(headers={"Content-Type": "text/event-stream"})
         await response.prepare(request)
@@ -294,5 +354,79 @@ async def scripted_model():
     port = site._server.sockets[0].getsockname()[1]
     try:
         yield {"base_url": f"http://127.0.0.1:{port}/v1"}
+    finally:
+        await runner.cleanup()
+
+
+# The scripted engine's tokenizer and MoE shape; routing row `i` holds `i % 251`.
+ENGINE_MODEL = "Qwen/Qwen3-0.6B"
+ENGINE_ROUTING = (2, 2)  # (layers, top_k)
+
+
+@pytest.fixture
+async def scripted_engine():
+    """A deterministic vLLM `/inference/v1/generate` engine for the train client: every call
+    samples "DETERMINISTIC_BLOCK", with MoE routing for each forwarded position (the last
+    sampled token never is), in the compact JSON vLLM sends. Yields a train client config
+    pointing at it."""
+    import base64
+    import json
+
+    import numpy as np
+    from aiohttp import web
+    from transformers import AutoTokenizer
+
+    reply = AutoTokenizer.from_pretrained(ENGINE_MODEL).encode(
+        "DETERMINISTIC_BLOCK", add_special_tokens=False
+    )
+
+    async def generate(request: web.Request) -> web.Response:
+        body = await request.json()
+        prompt = body["token_ids"]
+        completion = [*reply, body["sampling_params"]["stop_token_ids"][0]]
+        rows = len(prompt) + len(completion) - 1
+        routing = np.broadcast_to(
+            (np.arange(rows) % 251).astype(np.uint8)[:, None, None],
+            (rows, *ENGINE_ROUTING),
+        )
+        choice = {
+            "token_ids": completion,
+            "logprobs": {
+                "content": [
+                    {"token": f"token_id:{token}", "logprob": -0.5}
+                    for token in completion
+                ]
+            },
+            "finish_reason": "stop",
+            "routed_experts": {
+                "data": base64.b64encode(routing.tobytes()).decode(),
+                "shape": [rows, *ENGINE_ROUTING],
+                "start": 0,
+            },
+        }
+        usage = {
+            "prompt_tokens": len(prompt),
+            "completion_tokens": len(completion),
+            "total_tokens": len(prompt) + len(completion),
+        }
+        payload = {"request_id": "gen-scripted", "choices": [choice], "usage": usage}
+        return web.Response(
+            body=json.dumps(payload, separators=(",", ":")),
+            content_type="application/json",
+        )
+
+    app = web.Application()
+    app.router.add_post("/inference/v1/generate", generate)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    site = web.TCPSite(runner, "127.0.0.1", 0)
+    await site.start()
+    port = site._server.sockets[0].getsockname()[1]
+    try:
+        yield {
+            "type": "train",
+            "base_url": f"http://127.0.0.1:{port}/v1",
+            "renderer_model_name": ENGINE_MODEL,
+        }
     finally:
         await runner.cleanup()

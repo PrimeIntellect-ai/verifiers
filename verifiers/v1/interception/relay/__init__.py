@@ -6,7 +6,10 @@ swaps the harness's bearer tokens for the upstream's, so the host can move the h
 to a new URL or new secrets without the harness noticing: `Relay.reroute`.
 
 Each rollout runs its own relay, under `RELAY_ROOT/<name>` and on a port of its own, so
-rollouts that share a box never share one.
+rollouts that share a box never share one. A rollout that can continue from a memory
+snapshot also reaches each tool server VM through a relay of its own (`direct`): the
+harness's connections then end in the box, and a restore moves only the relay. The host
+holds those relays while it snapshots the box with its tool server VMs (`Relay.hold`).
 """
 
 from __future__ import annotations
@@ -14,6 +17,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import math
 import shlex
 import time
 import uuid
@@ -29,12 +33,43 @@ RELAY_SOURCE = (Path(__file__).resolve().parent / "server.py").read_text()
 RELAY_ROOT = "/tmp/vf-relay"
 RELAY_START_SECONDS = 60
 """How long a launched relay gets to accept connections."""
+RELEASE_ATTEMPTS = 5
+"""Attempts to end a relay's hold, 1 s apart and doubling: about 15 s in all."""
 
 
-def relay_config(upstream: str, tokens: dict[str, str]) -> bytes:
-    """A relay's config file: the upstream base URL, and the harness's tokens mapped to
-    the upstream's."""
+def route_config(upstream: str, tokens: dict[str, str]) -> bytes:
+    """Where a process in a VM reaches the host: the upstream base URL, and named
+    tokens for it. A relay maps the harness's tokens to the upstream's."""
     return json.dumps({"upstream": upstream, "tokens": tokens}).encode()
+
+
+def read_route(path: str) -> tuple[str, dict[str, str]]:
+    """The upstream and tokens of a route config (`route_config`)."""
+    with open(path) as f:
+        route = json.load(f)
+    return route["upstream"], route["tokens"]
+
+
+async def write_route(
+    runtime: Runtime,
+    path: str,
+    upstream: str,
+    tokens: dict[str, str],
+    *,
+    then: str = "",
+) -> None:
+    """Move whatever in `runtime` reads the route config at `path` to `upstream`, as
+    after the host moved: a relay, or a tool server that reads it on each call. Written
+    whole, then moved, so a reader never sees a partial config; `then` runs after the
+    move in the same call (a relay's reload)."""
+    staged = f"{path}.next"
+    await runtime.write(staged, route_config(upstream, tokens))
+    move = f"mv {shlex.quote(staged)} {shlex.quote(path)}"
+    result = await runtime.run(["sh", "-c", f"{move} && {then}" if then else move], {})
+    if result.exit_code:
+        raise RelayError(
+            f"the route at {path} did not move: {result.stderr.strip()[-500:]}"
+        )
 
 
 class Relay:
@@ -44,11 +79,19 @@ class Relay:
     `stop` ends it."""
 
     def __init__(
-        self, runtime: Runtime, name: str, *, running: dict[str, str] | None = None
+        self,
+        runtime: Runtime,
+        name: str,
+        *,
+        running: dict[str, str] | None = None,
+        direct: bool = False,
     ) -> None:
         """`running` is the `state` of a relay the box already runs (a box restored
-        from a memory snapshot): nothing is launched, and `connect` moves that relay."""
+        from a memory snapshot): nothing is launched, and `connect` moves that relay.
+        `direct` launches one for an upstream the box reaches without a tunnel
+        (`server.py`)."""
         self.runtime = runtime
+        self.direct = direct
         self.dir = f"{RELAY_ROOT}/{name}" if running is None else running["dir"]
         self.url = "" if running is None else running["url"]
         """The base URL the harness reaches the interception server at, once launched."""
@@ -83,18 +126,31 @@ class Relay:
         """Where the relay appends the reason for each request it gives up on."""
         return f"{self.dir}/failures"
 
+    @property
+    def hold_path(self) -> str:
+        """Present while the host holds the relay (`hold`)."""
+        return f"{self.dir}/hold"
+
+    @property
+    def drained_path(self) -> str:
+        """Present while the relay is held and has no request open."""
+        return f"{self.dir}/drained"
+
     async def _start(self) -> None:
         # Each launch reads its port from a file of its own: a relay an earlier attempt
         # left in the box can never answer for this one.
         ready = f"{self.dir}/port-{uuid.uuid4().hex}"
         # The gateway creates the directory. Nothing listens on port 9 (discard).
         await self.runtime.write(
-            self.config_path, relay_config("http://127.0.0.1:9", {})
+            self.config_path, route_config("http://127.0.0.1:9", {})
         )
         program = await self.runtime.prepare_uv_script(RELAY_SOURCE, activate=False)
         self._installed.set()
         args = ["--config", self.config_path, "--port", "0", "--ready", ready]
         args += ["--failures", self.failures_path]
+        if self.direct:
+            args += ["--direct", "--hold", self.hold_path]
+            args += ["--drained", self.drained_path]
         await self.runtime.run_background(
             [*program, *args, "--pid", self.pid_path], {}, log=f"{self.dir}/relay.log"
         )
@@ -158,17 +214,55 @@ class Relay:
             await self._write_config(upstream, tokens)
 
     async def _write_config(self, upstream: str, tokens: dict[str, str]) -> None:
-        # Written whole, then moved: the relay must never read a partial config.
-        staged = f"{self.config_path}.next"
-        await self.runtime.write(staged, relay_config(upstream, tokens))
-        config, pid = shlex.quote(self.config_path), shlex.quote(self.pid_path)
-        reload = f'mv {shlex.quote(staged)} {config} && kill -HUP "$(cat {pid})"'
-        result = await self.runtime.run(["sh", "-c", reload], {})
-        if result.exit_code:
-            raise RelayError(
-                f"the relay did not reload: {result.stderr.strip()[-500:]}"
+        pid = shlex.quote(self.pid_path)
+        try:
+            await write_route(
+                self.runtime,
+                self.config_path,
+                upstream,
+                tokens,
+                then=f'kill -HUP "$(cat {pid})"',
             )
+        except RelayError as e:
+            raise RelayError(f"the relay did not reload: {e}") from e
         self.upstream, self.tokens = upstream, tokens
+
+    async def hold(self, timeout: float) -> bool:
+        """Make the relay send no new request upstream, and wait up to `timeout`
+        seconds until no tool call is open. False when one still is. The relay stays held
+        until `release`, also in a box that a snapshot taken meanwhile restores."""
+        pid, drained = shlex.quote(self.pid_path), shlex.quote(self.drained_path)
+        script = (
+            f"touch {shlex.quote(self.hold_path)} || exit 2; "
+            f'kill -USR1 "$(cat {pid})" || exit 2; '
+            f"end=$(($(date +%s) + {math.ceil(timeout)})); "
+            f"until [ -e {drained} ]; do "
+            '[ "$(date +%s)" -ge "$end" ] && exit 1; sleep 0.05; done'
+        )
+        result = await self.runtime.run(["sh", "-c", script], {})
+        if result.exit_code == 2:
+            raise RelayError(f"the relay did not hold: {result.stderr.strip()[-500:]}")
+        return result.exit_code == 0
+
+    async def release(self, *, attempts: int = RELEASE_ATTEMPTS) -> None:
+        """End a `hold`. Retried: a relay left held sends none of the harness's calls
+        again."""
+        pid, hold = shlex.quote(self.pid_path), shlex.quote(self.hold_path)
+        delay = 1.0
+        for attempt in range(attempts):
+            try:
+                result = await self.runtime.run(
+                    ["sh", "-c", f'rm -f {hold} && kill -USR1 "$(cat {pid})"'], {}
+                )
+                if not result.exit_code:
+                    return
+                error = result.stderr.strip()[-500:]
+            except Exception as e:  # noqa: BLE001 - raised after the last attempt
+                error = repr(e)
+            if attempt + 1 < attempts:
+                await asyncio.sleep(delay)
+                delay *= 2
+        raise RelayError(f"the relay did not release: {error}")
 
     async def failure(self) -> RelayError | None:
         """The relay's failure, if it gave up on a request or exited; for a harness that

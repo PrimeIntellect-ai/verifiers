@@ -87,10 +87,13 @@ class MemoryRestoreTaskset(vf.Taskset[MemoryRestoreTask, MemoryRestoreConfig]):
                 vf.TaskData(
                     idx=0,
                     prompt=(
-                        "Run these shell commands in the working directory, one "
-                        "command per turn, and wait for each result before the "
-                        "next. If you cannot run commands, reply with the single "
-                        "word: done.\n"
+                        "Run these two shell commands in the working directory in "
+                        "order. Make each command a separate tool call (never "
+                        "combine them in one command or code block), and wait for "
+                        "each tool result before running the next. Do not stop or "
+                        "reply to the user until both commands have finished, then "
+                        "reply with the single word: done. If you have no tool to "
+                        "run shell commands, reply with the single word: done.\n"
                         f"1. `{READ} > {STEP_ONE}`\n"
                         f"2. `cp {STEP_ONE} {DONE}`\n"
                         "3. Reply with the single word: done."

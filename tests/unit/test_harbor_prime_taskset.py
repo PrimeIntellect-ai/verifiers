@@ -82,7 +82,7 @@ def test_a_release_is_downloaded_once_and_read_from_the_cache(hub, tmp_path):
     config = HarborConfig(prime_taskset=RELEASE)
     tasks = list(HarborTaskset(config))
     root = harbor.cache_dir(config)
-    assert root.parent == tmp_path / "cache"
+    assert root.is_relative_to(tmp_path / "cache")
     assert [task.data.task_dir for task in tasks] == [
         str(root / "tasks" / "b"),
         str(root / "tasks" / "group--a"),
@@ -97,6 +97,8 @@ def test_another_release_has_a_cache_of_its_own(hub):
     one = harbor.cache_dir(HarborConfig(prime_taskset="my-team/my-set@3"))
     assert one != harbor.cache_dir(HarborConfig(prime_taskset="my-team/my-set@4"))
     assert one != harbor.cache_dir(HarborConfig(prime_taskset="my-team_my/set@3"))
+    # The same name on Harbor's own hub is another dataset.
+    assert one != harbor.cache_dir(HarborConfig(dataset="my-team/my-set@3"))
 
 
 @pytest.mark.parametrize("how", ["refuses", "fails"])
@@ -118,7 +120,13 @@ def test_a_missing_package_says_how_to_install_it(tmp_path, monkeypatch):
 
 @pytest.mark.parametrize(
     "release",
-    ["my-set@3", "my-team/my-set", "my-team/my-set@latest", "my-team/my-set@0"],
+    [
+        "my-set@3",
+        "my-team/my-set",
+        "my-team/my-set@latest",
+        "my-team/my-set@0",
+        "my-team/group/my-set@3",
+    ],
 )
 def test_a_release_has_to_be_pinned(release):
     with pytest.raises(ValueError, match="must pin a release"):
