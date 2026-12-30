@@ -1417,7 +1417,8 @@ def _simplify_exact_sums(node: _Expr, deadline: float) -> _Expr:
                 terms.append((sgn, _simplify_exact_sums(cur, deadline)))
         exact_sum = Fraction(0)
         has_exact = False
-        symbolic_terms: list[tuple[int, _Expr]] = []
+        term_counts: dict[_Expr, int] = {}
+        term_order: list[_Expr] = []
         for sgn, term in terms:
             val = _eval_exact(term, deadline)
             if val is not None:
@@ -1426,10 +1427,25 @@ def _simplify_exact_sums(node: _Expr, deadline: float) -> _Expr:
                     exact_sum = cand
                     has_exact = True
                     continue
-            symbolic_terms.append((sgn, term))
+            if term not in term_counts:
+                term_order.append(term)
+                term_counts[term] = sgn
+            else:
+                term_counts[term] += sgn
+        symbolic_terms: list[tuple[int, _Expr]] = []
+        for term in term_order:
+            cnt = term_counts[term]
+            if cnt == 0:
+                continue
+            sgn = 1 if cnt > 0 else -1
+            mag = abs(cnt)
+            if mag == 1:
+                symbolic_terms.append((sgn, term))
+            else:
+                symbolic_terms.append(
+                    (sgn, ("*", _frac_to_num_node(Fraction(mag)), term))
+                )
         rebuilt: _Expr | None = None
-        if has_exact and (exact_sum != 0 or not symbolic_terms):
-            rebuilt = _frac_to_num_node(exact_sum)
         for sgn, term in symbolic_terms:
             if rebuilt is None:
                 rebuilt = term if sgn > 0 else ("neg", term)
@@ -1437,7 +1453,14 @@ def _simplify_exact_sums(node: _Expr, deadline: float) -> _Expr:
                 rebuilt = ("+", rebuilt, term)
             else:
                 rebuilt = ("-", rebuilt, term)
-        assert rebuilt is not None
+        if has_exact and (exact_sum != 0 or rebuilt is None):
+            const_node = _frac_to_num_node(exact_sum)
+            if rebuilt is None:
+                rebuilt = const_node
+            else:
+                rebuilt = ("+", rebuilt, const_node)
+        if rebuilt is None:
+            return ("num", 0.0, "0")
         return rebuilt
     if tag == "func":
         return ("func", node[1], _simplify_exact_sums(node[2], deadline))
