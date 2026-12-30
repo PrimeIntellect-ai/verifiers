@@ -1,8 +1,12 @@
 """Train client: renders prompts to token ids and calls a vLLM generate endpoint."""
 
 import asyncio
+import base64
+import hashlib
 import json
+import os
 import threading
+from collections import OrderedDict
 from collections.abc import AsyncIterator, Callable, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
@@ -360,6 +364,78 @@ class ElasticRendererPool:
             slot.load -= 1
 
 
+_PREFIX_ROUTING_ENV = "PRIME_ENFORCE_PREFIX_ROUTING"
+_PREFIX_ROUTING_TAIL_ENV = "PRIME_PREFIX_ROUTING_TAIL_WINDOW"
+_DEFAULT_PREFIX_ROUTING_TAIL = 1088
+_MAX_TRACKED_ROUTING_SESSIONS = 16384
+
+
+def _prefix_lineage_hash(
+    nodes: tuple[int, ...], lens: tuple[int, ...], cutoff: int
+) -> str:
+    h = hashlib.blake2b(digest_size=8)
+    pos = 0
+    for nid, nlen in zip(nodes, lens):
+        take = min(nlen, cutoff - pos)
+        if take <= 0:
+            break
+        h.update(f"{nid}:{take};".encode())
+        pos += take
+        if pos >= cutoff:
+            break
+    return h.hexdigest()
+
+
+def _common_prefix_len(
+    prev: tuple[tuple[int, ...], tuple[int, ...], int] | None,
+    cur_nodes: tuple[int, ...],
+    cur_lens: tuple[int, ...],
+    n_valid: int,
+) -> int:
+    if prev is None:
+        return 0
+    prev_nodes, prev_lens, prev_n_valid = prev
+    common = 0
+    for pn, pl, cn, cl in zip(prev_nodes, prev_lens, cur_nodes, cur_lens):
+        if pn != cn or pl != cl:
+            break
+        common += cl
+    return min(common, prev_n_valid, n_valid)
+
+
+def _slice_prefix_routes(
+    turn: PendingTurn, prompt_ids: list[int], start: int, n_valid: int
+) -> tuple[str, int, str] | None:
+    """Verify prefix token alignment on [start : n_valid) and slice E1[start : n_valid) in one pass."""
+    chunks: list[np.ndarray] = []
+    pos = 0
+    for nid in turn.prefix_node_ids:
+        node = turn.trace.nodes[nid]
+        if node.routed_experts is None:
+            return None
+        toks = np.asarray(node.token_ids, dtype=np.int64)
+        n_len = min(len(toks), node.routed_experts.shape[0])
+        if pos == 0 and n_len > 0 and int(prompt_ids[0]) != int(toks[0]):
+            return None
+        if pos + n_len > start and pos < n_valid:
+            lo, hi = max(0, start - pos), min(n_len, n_valid - pos)
+            if not np.array_equal(
+                np.asarray(prompt_ids[pos + lo : pos + hi], dtype=np.int64),
+                toks[lo:hi],
+            ):
+                return None
+            chunks.append(node.routed_experts[lo:hi])
+        pos += n_len
+        if pos >= n_valid:
+            break
+    if pos < n_valid or not chunks:
+        return None
+    arr = np.ascontiguousarray(
+        chunks[0] if len(chunks) == 1 else np.concatenate(chunks, axis=0)
+    )
+    return base64.b64encode(arr.tobytes()).decode("ascii"), arr.shape[0], arr.dtype.name
+
+
 class TrainClient(Client):
     """Renders prompts to token ids and calls a vLLM `/inference/v1/generate` engine.
 
@@ -370,6 +446,9 @@ class TrainClient(Client):
     def __init__(self, config: TrainClientConfig) -> None:
         self.config = config
         self.client = build_async_openai(config)
+        self._forced_routes_sent: OrderedDict[
+            str, tuple[tuple[int, ...], tuple[int, ...], int]
+        ] = OrderedDict()
         # The per-request model is only known at call time; a config that pins the renderer
         # model can warm now, which is every training run (prime-rl always pins it).
         if config.renderer_model_name is not None:
@@ -503,6 +582,56 @@ class TrainClient(Client):
                 # A bridge lists only the images of the tail; the engine needs all of them.
                 media = (await slot.run(render)).media
 
+            pending_routing: (
+                tuple[str, tuple[int, ...], tuple[int, ...], int] | None
+            ) = None
+            if (
+                os.environ.get(_PREFIX_ROUTING_ENV) == "1"
+                and turn is not None
+                and turn.prefix_node_ids
+            ):
+                n_valid = max(turn.path_len - 1, 0)
+                if n_valid > 0 and len(prompt_attribution.token_ids) >= n_valid:
+                    sid = session_id or f"trace-{id(turn.trace)}"
+                    cur_nodes = tuple(turn.prefix_node_ids)
+                    cur_lens = tuple(
+                        len(turn.trace.nodes[nid].token_ids) for nid in cur_nodes
+                    )
+                    tail_w = int(
+                        os.environ.get(
+                            _PREFIX_ROUTING_TAIL_ENV, str(_DEFAULT_PREFIX_ROUTING_TAIL)
+                        )
+                    )
+                    common = _common_prefix_len(
+                        self._forced_routes_sent.get(sid), cur_nodes, cur_lens, n_valid
+                    )
+                    tail_start = (n_valid // tail_w) * tail_w if tail_w > 0 else n_valid
+                    delta_start = min(common, tail_start)
+                    sliced = _slice_prefix_routes(
+                        turn, prompt_attribution.token_ids, delta_start, n_valid
+                    )
+                    if sliced is not None:
+                        b64, n_delta, dtype = sliced
+                        cur_hash = _prefix_lineage_hash(cur_nodes, cur_lens, n_valid)
+                        base_hash = (
+                            _prefix_lineage_hash(cur_nodes, cur_lens, delta_start)
+                            if delta_start > 0
+                            else None
+                        )
+                        extra_args = {
+                            **(sampling_params.get("extra_args") or {}),
+                            "prl_forced_routes": b64,
+                            "prl_forced_routes_n": n_delta,
+                            "prl_forced_routes_start": delta_start,
+                            "prl_forced_routes_sid": sid,
+                            "prl_forced_routes_hash": cur_hash,
+                            "prl_forced_routes_dtype": dtype,
+                        }
+                        if base_hash is not None:
+                            extra_args["prl_forced_routes_base_hash"] = base_hash
+                        sampling_params["extra_args"] = extra_args
+                        pending_routing = (sid, cur_nodes, cur_lens, n_valid)
+
             try:
                 result = await generate(
                     client=self.client,
@@ -518,11 +647,25 @@ class TrainClient(Client):
                     else None,
                 )
             except OverlongPromptError as e:
+                if pending_routing is not None:
+                    self._forced_routes_sent.pop(pending_routing[0], None)
                 # The renderer's pre-flight overflow never reached the provider: a
                 # deterministic 400, so the harness SDK never retries it.
                 raise ProviderError(str(e), status_code=400) from e
             except OpenAIError as e:
+                if pending_routing is not None:
+                    self._forced_routes_sent.pop(pending_routing[0], None)
                 raise model_error(e) from e
+            except Exception:
+                if pending_routing is not None:
+                    self._forced_routes_sent.pop(pending_routing[0], None)
+                raise
+            if pending_routing is not None:
+                sid, cur_nodes, cur_lens, nv = pending_routing
+                self._forced_routes_sent[sid] = (cur_nodes, cur_lens, nv)
+                self._forced_routes_sent.move_to_end(sid)
+                while len(self._forced_routes_sent) > _MAX_TRACKED_ROUTING_SESSIONS:
+                    self._forced_routes_sent.popitem(last=False)
         response = response_from_generate(
             result, model, prompt_attribution, bridged_turn, mm_token_type_id_map
         )
