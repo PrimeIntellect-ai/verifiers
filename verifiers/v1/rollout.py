@@ -2007,12 +2007,22 @@ class Rollout:
                                     else None,
                                 )
                             except TimeoutError:
-                                self.timeout("scoring")
-                                self.fail(
-                                    TaskError(
-                                        "verification exceeded its scoring deadline"
+                                # Only the scoring deadline is ours: the verifier's
+                                # setup limit can expire before it.
+                                if (
+                                    scoring_deadline is not None
+                                    and loop.time() >= scoring_deadline
+                                ):
+                                    self.timeout("scoring")
+                                    self.fail(
+                                        TaskError(
+                                            "verification exceeded its scoring deadline"
+                                        )
                                     )
-                                )
+                                else:
+                                    self.fail(
+                                        TaskError("verifier setup exceeded its timeout")
+                                    )
                         else:
                             with (
                                 scoring_transaction(trace)

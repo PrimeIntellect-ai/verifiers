@@ -63,3 +63,48 @@ async def test_scoring_timeout_fails_the_rollout(runtime, mode, deadline) -> Non
     assert trace.is_timeout and trace.stop_condition == "scoring_timeout"
     assert not trace.ok
     assert [e.type for e in trace.errors] == ["TaskError"]
+
+
+class SlowStaging(vf.Task):
+    """A verifier whose staging outlasts its setup limit."""
+
+    async def stage_verifier(self, trace, runtime) -> None:
+        await asyncio.sleep(60)
+
+    @vf.reward
+    async def solved(self, trace) -> float:
+        return 1.0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("setup", "scoring", "scoring_timeout"),
+    [(5, None, False), (30, 5, True)],
+    ids=["setup-limit-first", "scoring-deadline-first"],
+)
+async def test_verifier_setup_timeout_is_not_a_scoring_timeout(
+    setup, scoring, scoring_timeout
+) -> None:
+    if not docker_available():
+        pytest.skip("needs a reachable Docker daemon")
+    agent = vf.Agent(
+        vf.AgentConfig(
+            model="unused",
+            runtime=vf.DockerConfig(image="python:3.11-slim"),
+            timeout=TimeoutConfig(setup=setup, scoring=scoring),
+            scoring=vf.ScoringConfig(
+                mode="isolated", retries=vf.RetryConfig(max_retries=0)
+            ),
+        )
+    )
+    agent.harness = EchoHarness(vf.HarnessConfig())
+
+    trace = await agent.run(SlowStaging(vf.TaskData(idx=0, prompt="go")))
+
+    assert not trace.ok
+    assert (trace.stop_condition == "scoring_timeout") is scoring_timeout
+    assert [e.message for e in trace.errors] == [
+        "verification exceeded its scoring deadline"
+        if scoring_timeout
+        else "verifier setup exceeded its timeout"
+    ]
