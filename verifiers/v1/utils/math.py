@@ -1219,7 +1219,8 @@ def _has_decimal_literal(node: _Expr) -> bool:
         cur = stack.pop()
         tag = cur[0]
         if tag == "num":
-            if "." in cur[2]:
+            raw = cur[2]
+            if "." in raw or "e" in raw or "E" in raw:
                 return True
         elif tag in ("neg", "fact"):
             stack.append(cur[1])
@@ -1261,8 +1262,14 @@ def _exprs_equivalent(a_norm: str, b_norm: str, deadline: float) -> bool:
         if exact_a is not None and exact_b is not None:
             if exact_a == exact_b:
                 return True
-            if _has_decimal_literal(ast_a) or _has_decimal_literal(ast_b):
-                return abs(exact_a - exact_b) * 1_000_000 <= max(
+            if (
+                (exact_a.denominator != 1 or exact_b.denominator != 1)
+                and exact_a != 0
+                and exact_b != 0
+                and (_has_decimal_literal(ast_a) or _has_decimal_literal(ast_b))
+            ):
+                diff = abs(exact_a - exact_b)
+                return diff <= Fraction(1, 2_000_000) and diff * 100 <= max(
                     abs(exact_a), abs(exact_b)
                 )
             return False
