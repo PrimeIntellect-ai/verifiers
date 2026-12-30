@@ -320,7 +320,9 @@ class _UVProcess:
             env.update(self.env_vars)
 
         try:
-            self._process = await asyncio.create_subprocess_exec(*command, env=env)
+            self._process = await asyncio.create_subprocess_exec(
+                *command, env=env, cwd=project_path
+            )
         except OSError as exc:
             await run_shielded(self.stop())
             raise RuntimeError(f"Failed to launch `uv run`: {exc}") from exc
@@ -391,6 +393,7 @@ class _DockerProcess:
             ) from exc
 
         bind_port = self.port or _find_free_port()
+        deadline = time.monotonic() + self.context_timeout_s
         slug = re.sub(r"[^a-zA-Z0-9_.-]+", "-", self.image).strip("-")[:40] or "env"
         name = f"openenv-{slug}-{os.getpid()}-{bind_port}"
         cmd = [
@@ -407,18 +410,45 @@ class _DockerProcess:
                 cmd.extend(["-e", f"{key}={value}"])
         cmd.append(self.image)
 
+        self._container_id = name
+        proc: asyncio.subprocess.Process | None = None
         try:
-            result = await asyncio.to_thread(
-                subprocess.run, cmd, capture_output=True, text=True, check=True
+            proc = await asyncio.create_subprocess_exec(
+                *cmd,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
             )
-        except subprocess.CalledProcessError as exc:
-            raise RuntimeError(
-                f"Failed to start Docker container ({exc.returncode}): {exc.stderr}"
+            stdout, stderr = await asyncio.wait_for(
+                proc.communicate(),
+                timeout=max(0.0, deadline - time.monotonic()),
+            )
+        except TimeoutError as exc:
+            if proc is not None and proc.returncode is None:
+                proc.kill()
+                with suppress(TimeoutError, OSError):
+                    await run_shielded(asyncio.wait_for(proc.wait(), timeout=5.0))
+            await run_shielded(self.stop())
+            raise TimeoutError(
+                f"Timed out starting Docker container {name!r} after {self.context_timeout_s:.1f}s"
             ) from exc
-        self._container_id = str(result.stdout).strip()
+        except BaseException:
+            if proc is not None and proc.returncode is None:
+                proc.kill()
+                with suppress(TimeoutError, OSError):
+                    await run_shielded(asyncio.wait_for(proc.wait(), timeout=5.0))
+            await run_shielded(self.stop())
+            raise
+        if proc.returncode != 0:
+            self._container_id = None
+            raise RuntimeError(
+                f"Failed to start Docker container ({proc.returncode}): "
+                f"{stderr.decode('utf-8', errors='replace')}"
+            )
+        cid = stdout.decode("utf-8", errors="replace").strip()
+        self._container_id = cid or name
         base_url = f"http://127.0.0.1:{bind_port}"
         try:
-            await _wait_for_health(base_url, self.context_timeout_s)
+            await _wait_for_health(base_url, max(0.0, deadline - time.monotonic()))
         except BaseException:
             await run_shielded(self.stop())
             raise
@@ -428,7 +458,7 @@ class _DockerProcess:
         if self._container_id is None:
             return
         cid, self._container_id = self._container_id, None
-        for args in (["docker", "stop", cid], ["docker", "rm", cid]):
+        for args in (["docker", "stop", cid], ["docker", "rm", "-f", cid]):
             with suppress(subprocess.SubprocessError, OSError):
                 await asyncio.to_thread(
                     subprocess.run, args, capture_output=True, timeout=10, check=False
@@ -607,10 +637,12 @@ class _WebSocket:
                     (length,) = struct.unpack("!H", await self._reader.readexactly(2))
                 elif length == 127:
                     (length,) = struct.unpack("!Q", await self._reader.readexactly(8))
+                if opcode not in (0x0, 0x1, 0x2, 0x8, 0x9, 0xA):
+                    raise RuntimeError(f"Unsupported WebSocket opcode: {opcode}")
                 if opcode in (0x8, 0x9, 0xA):
                     if length > 125:
                         raise RuntimeError("WebSocket control frame exceeded 125 bytes")
-                elif opcode in (0x0, 0x1, 0x2) and total + length > self._max_msg_size:
+                elif total + length > self._max_msg_size:
                     raise RuntimeError(
                         f"WebSocket message exceeded max size ({self._max_msg_size} bytes)"
                     )
@@ -660,18 +692,23 @@ class _WebSocket:
             raise item
         return item
 
-    async def close(self) -> None:
+    async def close(self, *, timeout_s: float = 2.0) -> None:
         if not self.closed:
             self.closed = True
             with suppress(Exception):
-                await self._send_frame(0x8, b"")
+                await asyncio.wait_for(self._send_frame(0x8, b""), timeout=timeout_s)
         if not self._reader_task.done():
             self._reader_task.cancel()
             with suppress(asyncio.CancelledError, Exception):
                 await self._reader_task
         self._writer.close()
-        with suppress(Exception):
-            await self._writer.wait_closed()
+        try:
+            await asyncio.wait_for(self._writer.wait_closed(), timeout=timeout_s)
+        except (TimeoutError, OSError):
+            self._writer.transport.abort()
+        except BaseException:
+            self._writer.transport.abort()
+            raise
 
 
 class _OpenEnvClient:
@@ -749,12 +786,15 @@ class _OpenEnvClient:
 
     async def aclose(self) -> None:
         try:
-            if self._ws is not None and not self._ws.closed:
+            if self._ws is not None:
+                ws, self._ws = self._ws, None
+                if not ws.closed:
+                    with suppress(Exception):
+                        await asyncio.wait_for(
+                            ws.send_json({"type": "close"}), timeout=2.0
+                        )
                 with suppress(Exception):
-                    await self._ws.send_json({"type": "close"})
-                with suppress(Exception):
-                    await self._ws.close()
-            self._ws = None
+                    await ws.close(timeout_s=2.0)
         finally:
             if self._runner is not None:
                 runner, self._runner = self._runner, None
@@ -762,9 +802,14 @@ class _OpenEnvClient:
 
     async def _rpc(self, payload: dict[str, Any]) -> _StepResult:
         assert self._ws is not None
-        await self._ws.send_json(payload)
+        deadline = time.monotonic() + self._message_timeout_s
+        await asyncio.wait_for(
+            self._ws.send_json(payload),
+            timeout=max(0.0, deadline - time.monotonic()),
+        )
         raw = await asyncio.wait_for(
-            self._ws.receive_str(), timeout=self._message_timeout_s
+            self._ws.receive_str(),
+            timeout=max(0.0, deadline - time.monotonic()),
         )
         response = json.loads(raw)
         if response.get("type") == "error":
