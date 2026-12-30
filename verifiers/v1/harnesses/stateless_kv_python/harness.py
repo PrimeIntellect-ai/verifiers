@@ -34,7 +34,12 @@ from verifiers.v1.harnesses.stateless_kv_python.sandbox import (
     _truncate_output,
 )
 from verifiers.v1.harnesses.utils.compaction import (
+    COMPACTION_ATTEMPTS,
+    CompactionFailed,
+    CompactionFormatViolation,
+    Compactor,
     bound_tool_message,
+    discover_threshold,
     is_context_overflow,
 )
 from verifiers.v1.harnesses.utils.core import chat, gate_tool_call
@@ -53,6 +58,13 @@ Core `kv` API (`kv.messages()`, `kv.turns()`, `kv.find(...)`, `span.find(...)`, 
   - `kv.evict(span)` / `kv.keep_only(spans)` — remove tokens and free `live_tokens`.
   - `kv.scale(span, k=..., v=..., scope="full_attn")` / `kv.affine(span, k_scale=..., v_scale=..., k_bias=..., v_bias=...)` — in-place K/V tensor scaling/steering (does NOT free `live_tokens`).
   - `kv.copy(src, dst, alpha=...)` / `kv.merge(sources, dst=None, weights=..., evict_sources=True)` — positional KV blend over `[:min(len(src), len(dst))]` (when `dst=None`, folds `sources[1:]` into `sources[0]`). Note: `kv.read_text(dst)` decodes original token IDs and does NOT reflect in-place KV-tensor blends; read merged spans via your own attention.
+
+Quick reference (run mid-episode after bulky tool outputs arrive, not just at turn 0):
+```python
+live = kv.info()['live_tokens']
+stale = [m for m in kv.messages()[1:-2] if m.role == 'tool' and m.length > 500 and not m.pinned]
+if stale: kv.evict(stale); kv.commit()
+```
 
 Runtime rules:
 - Each `ipython` call runs in a fresh, stateless Python process with no writable disk, no shell, and no network.
@@ -95,6 +107,13 @@ class StatelessKVPythonHarnessConfig(HarnessConfig):
     """Hard live-KV token cap enforced per session."""
     kv_use_v9_budget: bool = True
     kv_use_v9_finalize: bool = True
+    kv_fallback_compaction: bool = False
+    """When True with `kv_programming=True`, exceeding `kv_live_limit_tokens` triggers penalized
+    emergency text compaction instead of stopping the rollout with `kv_context_exceeded`."""
+    kv_fallback_reward_cap: float = Field(default=0.4, ge=0.0, lt=1.0)
+    """Reward cap in `v9.finalize()` for correct rollouts that triggered >=1 emergency text compaction."""
+    v9_cliff_aware: bool = False
+    """Opt-in cliff-aware Tier-1 ranking in `verifiers.v1.kv.rank` (also controllable via `KV_V9_CLIFF_AWARE=1`)."""
     kv_warn_fraction: float = Field(default=0.55, ge=0.0, le=1.0)
     """Fraction of `kv_live_limit_tokens` at which a post-cell KV pressure warning is appended."""
     kv_max_trajectory_tokens: PositiveInt | None = None
@@ -304,13 +323,47 @@ class StatelessKVPythonHarness(Harness[StatelessKVPythonHarnessConfig]):
                 else:
                     dispatch, servers = {}, {}
 
+                compactor: Compactor | None = None
+                if self.config.kv_fallback_compaction:
+                    threshold = (
+                        max(1, int(self.config.kv_live_limit_tokens) - 2)
+                        if self.config.kv_live_limit_tokens is not None
+                        else await discover_threshold(client, ctx.model)
+                    )
+                    compactor = Compactor(
+                        client=client,
+                        model=ctx.model,
+                        tools=tools,
+                        enabled=True,
+                        threshold=threshold,
+                        attempts=COMPACTION_ATTEMPTS,
+                        chat_fn=chat,
+                    )
+
                 while turns < self.config.max_total_turns:
                     turns += 1
                     if self.config.auto_fifo_evict and turns > 1:
                         await _maybe_auto_fifo_evict(pending_chars)
                     pending_chars = 0
                     try:
-                        completion = await chat(client, ctx.model, messages, tools)
+                        if compactor is not None:
+                            prev_compactions = compactor.compaction_count
+                            completion, messages = await compactor.complete(messages)
+                            if compactor.compaction_count > prev_compactions:
+                                cur = max(
+                                    compactor.compaction_count,
+                                    round(float(trace.metrics.get("kv_emergency_compactions") or 0)),
+                                )
+                                trace.record_metric("kv_emergency_compactions", float(cur))
+                                trace.record_metric("num_compactions", float(compactor.compaction_count))
+                        else:
+                            completion = await chat(client, ctx.model, messages, tools)
+                    except CompactionFormatViolation:
+                        stop_reason = "format_violation"
+                        break
+                    except CompactionFailed:
+                        stop_reason = "compaction_failed"
+                        break
                     except APIStatusError as error:
                         if is_context_overflow(error):
                             stop_reason = "kv_context_exceeded"
@@ -430,6 +483,8 @@ class StatelessKVPythonHarness(Harness[StatelessKVPythonHarnessConfig]):
             if tool_client is not None:
                 await tool_client.aclose()
 
+        if self.config.kv_fallback_compaction and "kv_emergency_compactions" not in trace.metrics:
+            trace.record_metric("kv_emergency_compactions", 0.0)
         if stop_reason is not None:
             trace.stop(stop_reason)
         return ProgramResult(exit_code=0, stdout="", stderr="")

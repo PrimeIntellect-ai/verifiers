@@ -1249,11 +1249,28 @@ class Agent:
                 limit = budget(task)
             else:
                 limit = int(harness.config.kv_live_limit_tokens)
-            harness = type(harness)(harness.config.model_copy(update={
+            fallback_on = bool(getattr(harness.config, "kv_fallback_compaction", False))
+            limit_note = (
+                f"Live KV cache limit: {limit:,} tokens. Exceeding this limit triggers penalized emergency text compaction; manage live KV via `kv` to avoid it."
+                if fallback_on
+                else f"Live KV cache limit: {limit:,} tokens. Exceeding this limit terminates the session."
+            )
+            updates: dict[str, Any] = {
                 "kv_live_limit_tokens": limit,
                 "kv_warn_fraction": 0.0,
-                "append_to_system_prompt": f"Live KV cache limit: {limit:,} tokens. Exceeding this limit terminates the session.",
-            }))
+                "append_to_system_prompt": limit_note,
+            }
+            if fallback_on and hasattr(harness.config, "compaction"):
+                comp = harness.config.compaction
+                if comp is None or comp is False or comp is True:
+                    from verifiers.v1.harnesses.rlm.harness import CompactionConfig
+
+                    updates["compaction"] = CompactionConfig(summarize_at_tokens=limit)
+                elif hasattr(comp, "summarize_at_tokens") and comp.summarize_at_tokens is None:
+                    updates["compaction"] = comp.model_copy(
+                        update={"summarize_at_tokens": limit}
+                    )
+            harness = type(harness)(harness.config.model_copy(update=updates))
         skills = [*task.data.skills, *harness.config.skills]
         if skills:
             # Skill installations can hold run-specific state, such as RLM's package environment.

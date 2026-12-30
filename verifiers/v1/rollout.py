@@ -767,8 +767,16 @@ class Rollout:
                         else client_cfg.base_url
                     )
                     _fixed_eval = os.environ.get("KV_EVAL_FIXED_BUDGET", "").strip() in ("1", "true", "True")
+                    _fallback_on = bool(getattr(hcfg, "kv_fallback_compaction", False))
                     if bool(getattr(hcfg, "kv_use_v9_finalize", True)) and not _fixed_eval:
                         self.trace.info["v9_limit"] = hcfg.kv_live_limit_tokens
+                        if _fallback_on:
+                            self.trace.info["kv_fallback_compaction"] = True
+                            self.trace.info["kv_fallback_reward_cap"] = float(
+                                getattr(hcfg, "kv_fallback_reward_cap", 0.4)
+                            )
+                        if bool(getattr(hcfg, "v9_cliff_aware", False)):
+                            self.trace.info["v9_cliff_aware"] = True
                     kv_controller = KVRolloutRegistry(
                         trace=self.trace,
                         vllm_base_url=kv_base_url,
@@ -783,6 +791,7 @@ class Rollout:
                         strict_kv_only=bool(getattr(hcfg, "strict_kv_only", False)),
                         kv_max_tag_len=int(getattr(hcfg, "kv_max_tag_len", 24)),
                         kv_max_tags=int(getattr(hcfg, "kv_max_tags", 16)),
+                        kv_fallback_compaction=_fallback_on,
                     )
                     self._session.kv_controller = kv_controller
                     self._stack.push_async_callback(kv_controller.close)

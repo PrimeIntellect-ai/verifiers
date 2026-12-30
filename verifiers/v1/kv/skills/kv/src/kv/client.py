@@ -478,6 +478,17 @@ class KVProbeResult(dict):
         p.text(self._summary() if not cycle else f"{type(self).__name__}(...)")
 
 
+class KVInfoResult(dict):
+    """Dict subclass returned by `kv.info()`.
+
+    Behaves identically to a plain `dict`, while raising a `KeyError` listing all
+    exact valid keys when an unknown key (e.g. `'live_kv_tokens'`) is indexed.
+    """
+
+    def __missing__(self, key: Any) -> Any:
+        raise KeyError(f"{key!r} not found in kv.info(); valid keys: {list(self.keys())}")
+
+
 def _normalize_target(target: Any) -> Any:
     """Convert Span, slice, range, list[Span|int], str, or dict into JSON target wire format."""
     if target is None:
@@ -638,9 +649,10 @@ class KVView:
     # ------------------------------------------------------------------
     # Inspection & Semantic Addressing
     # ------------------------------------------------------------------
-    def info(self, *, verbose: bool = False) -> dict[str, Any]:
+    def info(self, *, verbose: bool = False) -> KVInfoResult:
         """Return live KV cache length, anatomy, free blocks, tags, pinned count, and staged count."""
-        return self._call("info", {"verbose": bool(verbose)})
+        res = self._call("info", {"verbose": bool(verbose)})
+        return KVInfoResult(res) if isinstance(res, dict) else res
 
     def turns(self) -> list[Span]:
         """Return all live turn-level Spans (`turn:i:input`, `turn:i:gen`)."""
@@ -800,14 +812,26 @@ class KVView:
     # ------------------------------------------------------------------
     # Differentiable Weight-Space Write Primitives (Staged Transactionally)
     # ------------------------------------------------------------------
-    def evict(self, target: Any, *, force: bool = False, commit: bool = False) -> dict[str, Any]:
-        """Stage eviction of `target` positions (block-aligned runs lower to zero-copy block drops)."""
-        self._assert_local_owner(target, op_name="evict")
+    def evict(
+        self,
+        target: Any = None,
+        *,
+        spans: Any = None,
+        force: bool = False,
+        commit: bool = False,
+    ) -> dict[str, Any]:
+        """Stage eviction of `target` (or `spans=...`) positions (block-aligned runs lower to zero-copy block drops)."""
+        if target is not None and spans is not None:
+            raise TypeError("evict() received both 'target' and 'spans'; pass only one.")
+        if target is None and spans is None:
+            raise TypeError("evict() missing required argument: 'target' (or 'spans').")
+        resolved = target if target is not None else spans
+        self._assert_local_owner(resolved, op_name="evict")
         return self._call(
             "stage",
             {
                 "kind": "evict",
-                "target": _normalize_target(target),
+                "target": _normalize_target(resolved),
                 "force": bool(force),
                 "commit": bool(commit),
             },

@@ -45,6 +45,22 @@ def cost(p,b):
     if not decoded: raise ValueError('empty')
     return c,q/b**4,peak
 
+def _edit_stats(p):
+    block=p.get('metadata',{}).get('unit_block_size',16)
+    commits=evicted=0
+    for a in p.get('agents') or [p]:
+        for s in a.get('segments') or []:
+            edits=s.get('edits_after_turn') or []
+            if edits:
+                commits+=1
+            for e in edits:
+                op=e.get('op')
+                if op=='evict_blocks':
+                    evicted+=len(e.get('blocks') or [])*block
+                elif op=='evict_and_compact_tokens':
+                    evicted+=len(e.get('positions') or [])
+    return commits,evicted
+
 def finalize(task,t):
     b=t.info.get("v9_limit")
     if not b:return
@@ -55,26 +71,45 @@ def finalize(task,t):
     t.record_reward('v9',0.)
     t.record_metrics(dict(v9_budget=b,v9_correct=float(exact)))
     t.record_metrics(dict(v9_trunc=float(t.is_truncated),v9_timeout=float(t.is_timeout),v9_format=float(t.is_format_violation),v9_errors=len(t.errors),v9_completed=float(t.stop_condition=="agent_completed")))
+    fallback_enabled=bool(t.info.get('kv_fallback_compaction',False))
+    fallback_cap=float(t.info.get('kv_fallback_reward_cap',0.4))
+    if not 0.<=fallback_cap<1.:
+        raise ValueError(f'kv_fallback_reward_cap must be in [0, 1), got {fallback_cap}')
+    emergency=max(0,round(float(m.get('kv_emergency_compactions',0) or 0)))
+    n_comp=max(
+        0,
+        round(float(m.get('num_compactions',0) or 0)),
+        round(float(m.get('kv_compactions',0) or 0)),
+    )
+    if fallback_enabled and emergency==0 and n_comp>0:
+        emergency=n_comp
+    is_emergency_fallback=emergency>0
     if (t.stop_condition!='agent_completed' or t.is_truncated or t.errors or t.is_timeout or t.is_format_violation
-        or m.get('num_compactions',0)!=0 or m.get('kv_compactions',0)!=0
+        or (not is_emergency_fallback and n_comp!=0)
         or t.info.get('scoring_diagnostics',{}).get('harbor',{}).get('exit_code',0)!=0): return
     family=type(task).__module__.split('.')[-2]
     if family=='kv_stream' and m.get('chunks_read_fraction')!=1:return
     if family=='kv_beyond' and m.get('items_read_fraction')!=1:return
     try:
         p=t.info['kv_mutation_program']
-        c,q,h=cost(json.loads(p) if isinstance(p,str) else p,b)
+        prog=json.loads(p) if isinstance(p,str) else p
+        c,q,h=cost(prog,b)
+        commits,evicted=_edit_stats(prog)
     except (KeyError,ValueError,AttributeError,TypeError,OverflowError):
         t.record_metric('v9_invalid_program',1.)
         return
-    t.record_metrics(dict(v9_attention=c,v9_pressure=q,v9_peak=h))
-    if h>b or not exact:return
-    import re
+    t.record_metrics(dict(v9_attention=c,v9_pressure=q,v9_peak=h,v9_commits=float(commits),v9_evicted_tokens=float(evicted)))
+    if not exact:return
+    if not is_emergency_fallback and h>b:return
     from verifiers.v1.kv.metrics import _extract_ipython_cells
     if any(restricted(cell) for cell in _extract_ipython_cells(t)):
         t.record_metric('v9_restricted_access',1.)
         return
-    t.record_reward('v9',1.)
+    if is_emergency_fallback:
+        t.record_metric('kv_emergency_compactions',float(emergency))
+        t.record_reward('v9',fallback_cap)
+    else:
+        t.record_reward('v9',1.)
 
 _SAFE_KV_SKILL_RE = None
 _SAFE_HOME_CACHE_RE = None

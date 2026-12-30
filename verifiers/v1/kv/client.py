@@ -405,20 +405,39 @@ class KVTrainClient(TrainClient):
                 snapshot_re_start = len(ctrl.live_tokens)
 
             # Enforce optional harness-level live KV cap (decoupled from vllm max_model_len)
+            is_compaction_summary = False
+            safe_limit: int | None = None
             if ctrl.kv_live_limit_tokens is not None:
                 safe_limit = max(1, ctrl.kv_live_limit_tokens - 2)
                 next_live = len(ctrl.live_tokens) + len(vllm_input_ids)
-                if next_live >= safe_limit:
-                    ctrl.live_limit_exceeded = True
-                    raise ProviderError(
-                        f"maximum context length ({ctrl.kv_live_limit_tokens}) exceeded: "
-                        f"live KV has {len(ctrl.live_tokens)} tokens + {len(vllm_input_ids)} new = {next_live}",
-                        status_code=400,
-                    )
-                remaining = safe_limit - next_live
-                cur_max = sampling_params.get("max_tokens")
-                if cur_max is None or int(cur_max) > remaining:
-                    sampling_params["max_tokens"] = max(1, remaining)
+                is_compaction_summary = (
+                    ctrl.kv_fallback_compaction
+                    and ctrl.awaiting_emergency_compaction
+                    and body.get("tool_choice") == "none"
+                )
+                if not is_compaction_summary:
+                    if next_live >= safe_limit:
+                        if ctrl.kv_fallback_compaction:
+                            ctrl.awaiting_emergency_compaction = True
+                        else:
+                            ctrl.live_limit_exceeded = True
+                        raise ProviderError(
+                            f"maximum context length ({ctrl.kv_live_limit_tokens}) exceeded: "
+                            f"live KV has {len(ctrl.live_tokens)} tokens + {len(vllm_input_ids)} new = {next_live}",
+                            status_code=400,
+                        )
+                    ctrl.awaiting_emergency_compaction = False
+                    remaining = safe_limit - next_live
+                    cur_max = sampling_params.get("max_tokens")
+                    if cur_max is None or int(cur_max) > remaining:
+                        sampling_params["max_tokens"] = max(1, remaining)
+                else:
+                    # Emergency compaction summary turn: bypass the soft live-KV cap
+                    # (still bounded by vLLM's real max_model_len) so summarization
+                    # succeeds cleanly before the session rotates to a fresh KV cache.
+                    cur_max = sampling_params.get("max_tokens")
+                    if cur_max is None or (isinstance(cur_max, (int, float)) and int(cur_max) > 2048):
+                        sampling_params["max_tokens"] = 2048
 
             # Call vLLM resumable session turn endpoint while marking agent GENERATING.
             # When `defer_program_commit=True`, keep `ctrl.state = "GENERATING"` until
@@ -461,7 +480,10 @@ class KVTrainClient(TrainClient):
                     if http_resp.status_code >= 400:
                         if http_resp.status_code == 400 and "maximum context length" in http_resp.text.lower():
                             sent = False  # refused before the streaming request changed
-                            ctrl.live_limit_exceeded = True
+                            if ctrl.kv_fallback_compaction:
+                                ctrl.awaiting_emergency_compaction = True
+                            else:
+                                ctrl.live_limit_exceeded = True
                         raise ProviderError(
                             f"vLLM /kv_lab/session/turn failed ({http_resp.status_code}): {http_resp.text}",
                             status_code=http_resp.status_code,
@@ -531,6 +553,14 @@ class KVTrainClient(TrainClient):
                     free_blocks=turn_data.get("free_blocks"),
                     defer_program_commit=defer_program_commit,
                 )
+                if (
+                    ctrl.kv_fallback_compaction
+                    and not is_compaction_summary
+                    and safe_limit is not None
+                    and finish_reason == "length"
+                    and live_prompt_tokens + len(completion_ids) >= safe_limit
+                ):
+                    ctrl.awaiting_emergency_compaction = True
 
                 result = {
                     "request_id": str(turn_data.get("internal_req_id") or ctrl.session_id),

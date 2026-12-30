@@ -14,6 +14,7 @@ from kv.client import (
     KVAgentHandle,
     KVApiError,
     KVClient,
+    KVInfoResult,
     KVProbeResult,
     KVView,
     SnapshotHandle,
@@ -22,7 +23,7 @@ from kv.client import (
 )
 
 
-def info(*, verbose: bool = False) -> dict[str, Any]:
+def info(*, verbose: bool = False) -> KVInfoResult:
     """Return live KV cache length, model anatomy, free blocks, pins, tags, and staged ops."""
     return get_default_client().info(verbose=verbose)
 
@@ -129,9 +130,15 @@ def probe_attention(
     )
 
 
-def evict(target: Any, *, force: bool = False, commit: bool = False) -> dict[str, Any]:
-    """Stage eviction of `target` positions (block-aligned runs lower to zero-copy block drops)."""
-    return get_default_client().evict(target, force=force, commit=commit)
+def evict(
+    target: Any = None,
+    *,
+    spans: Any = None,
+    force: bool = False,
+    commit: bool = False,
+) -> dict[str, Any]:
+    """Stage eviction of `target` (or `spans=...`) positions (block-aligned runs lower to zero-copy block drops)."""
+    return get_default_client().evict(target, spans=spans, force=force, commit=commit)
 
 
 def keep_only(target: Any, *, force: bool = False, commit: bool = False) -> dict[str, Any]:
@@ -358,6 +365,7 @@ __all__ = [
     "KVAgentHandle",
     "KVApiError",
     "KVClient",
+    "KVInfoResult",
     "KVProbeResult",
     "KVView",
     "SnapshotHandle",

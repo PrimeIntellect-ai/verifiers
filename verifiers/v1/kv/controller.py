@@ -221,6 +221,7 @@ class KVSessionController:
         strict_kv_only: bool = False,
         kv_max_tag_len: int = 24,
         kv_max_tags: int = 16,
+        kv_fallback_compaction: bool = False,
     ) -> None:
         self.trace = trace
         self.vllm_root = _vllm_root_url(vllm_base_url)
@@ -238,7 +239,9 @@ class KVSessionController:
         self.strict_kv_only: bool = bool(strict_kv_only)
         self.kv_max_tag_len: int = max(1, int(kv_max_tag_len))
         self.kv_max_tags: int = max(1, int(kv_max_tags))
+        self.kv_fallback_compaction: bool = bool(kv_fallback_compaction)
         self.live_limit_exceeded: bool = False
+        self.awaiting_emergency_compaction: bool = False
 
         self.agent_id = agent_id
         self.parent_agent_id = parent_agent_id
@@ -1560,6 +1563,7 @@ class KVRolloutRegistry:
         strict_kv_only: bool = False,
         kv_max_tag_len: int = 24,
         kv_max_tags: int = 16,
+        kv_fallback_compaction: bool = False,
     ) -> None:
         self.trace = trace
         self.vllm_root = _vllm_root_url(vllm_base_url)
@@ -1576,6 +1580,8 @@ class KVRolloutRegistry:
         self.strict_kv_only = bool(strict_kv_only)
         self.kv_max_tag_len = max(1, int(kv_max_tag_len))
         self.kv_max_tags = max(1, int(kv_max_tags))
+        self.kv_fallback_compaction = bool(kv_fallback_compaction)
+        self.emergency_compactions: int = 0
 
         self._http = httpx.AsyncClient(
             base_url=self.vllm_root,
@@ -1640,6 +1646,7 @@ class KVRolloutRegistry:
             strict_kv_only=self.strict_kv_only,
             kv_max_tag_len=self.kv_max_tag_len,
             kv_max_tags=self.kv_max_tags,
+            kv_fallback_compaction=self.kv_fallback_compaction,
         )
 
     @property
@@ -1858,6 +1865,16 @@ class KVRolloutRegistry:
         )
         # Publish the entire rewrite before the first suspension. If remote
         # cleanup is cancelled the registry must still have a usable root.
+        if self.kv_fallback_compaction and old_ctrl.awaiting_emergency_compaction:
+            self.emergency_compactions += 1
+            old_ctrl.awaiting_emergency_compaction = False
+            prev_metric = round(
+                float(self.trace.metrics.get("kv_emergency_compactions") or 0)
+            )
+            self.trace.record_metric(
+                "kv_emergency_compactions",
+                float(max(prev_metric, self.emergency_compactions)),
+            )
         self.agents[agent_id] = new_ctrl
         self.agent_order.append(agent_id)
         async with new_ctrl._lock:

@@ -51,6 +51,13 @@ Core `kv` API (`kv.messages()`, `kv.turns()`, `kv.find(...)`, and `kv.slice(...)
   - `kv.scale(span, k=..., v=..., scope="full_attn")` / `kv.affine(span, k_scale=..., v_scale=..., k_bias=..., v_bias=...)` — adjust the influence of specific spans in attention.
   - `kv.copy(src, dst, alpha=...)` / `kv.merge(sources, dst, weights=..., evict_sources=True)` — consolidate or blend KV representations across spans.
 
+Quick reference (run mid-episode after bulky tool outputs arrive, not just at turn 0):
+```python
+live = kv.info()['live_tokens']
+stale = [m for m in kv.messages()[1:-2] if m.role == 'tool' and m.length > 500 and not m.pinned]
+if stale: kv.evict(stale); kv.commit()
+```
+
 You choose when and how to inspect, probe, or edit your KV cache (combining `kv` calls with your normal IPython work keeps turn count low). Always preserve any facts needed for your final answer. See the `kv` skill (`SKILL.md`) for full API details."""
 
 KV_MULTIAGENT_SYSTEM_PROMPT = """\
@@ -182,6 +189,13 @@ class RLMHarnessConfig(HarnessConfig):
     """When True, agent._rollout_params overrides kv_live_limit_tokens with v9.budget(task) unless KV_EVAL_FIXED_BUDGET=1."""
     kv_use_v9_finalize: bool = True
     """When True, rollout records v9_limit so v9.finalize() runs (disabled automatically when KV_EVAL_FIXED_BUDGET=1)."""
+    kv_fallback_compaction: bool = False
+    """When True with `kv_programming=True`, exceeding `kv_live_limit_tokens` triggers penalized
+    emergency text compaction instead of stopping the rollout with `kv_context_exceeded`."""
+    kv_fallback_reward_cap: float = Field(default=0.4, ge=0.0, lt=1.0)
+    """Reward cap in `v9.finalize()` for correct rollouts that triggered >=1 emergency text compaction."""
+    v9_cliff_aware: bool = False
+    """Opt-in cliff-aware Tier-1 ranking in `verifiers.v1.kv.rank` (also controllable via `KV_V9_CLIFF_AWARE=1`)."""
     kv_warn_fraction: float = Field(default=0.75, ge=0.0, le=1.0)
     """Fraction of `kv_live_limit_tokens` at which the IPython post-cell hook prints a 1-line KV warning."""
     kv_max_trajectory_tokens: PositiveInt | None = None
@@ -211,7 +225,10 @@ class RLMHarnessConfig(HarnessConfig):
             if not has_kv_skill:
                 self.skills = [*self.skills, KV_SKILL_DIR]
             if self.compaction is None:
-                self.compaction = False
+                if self.kv_fallback_compaction:
+                    self.compaction = CompactionConfig()
+                else:
+                    self.compaction = False
             if (
                 self.kv_max_trajectory_tokens is not None
                 and "max_total_tokens" not in self.model_fields_set
@@ -319,7 +336,14 @@ class RLMHarness(ACPHarness[RLMHarnessConfig]):
             policy_knobs["compaction"] = compaction
         elif compaction is not None:
             policy_knobs["compaction"] = True
-            policy_knobs["summarize_at_tokens"] = compaction.summarize_at_tokens
+            summarize_at = compaction.summarize_at_tokens
+            if (
+                summarize_at is None
+                and self.config.kv_fallback_compaction
+                and self.config.kv_live_limit_tokens is not None
+            ):
+                summarize_at = self.config.kv_live_limit_tokens
+            policy_knobs["summarize_at_tokens"] = summarize_at
             policy_knobs["max_compactions"] = compaction.max_compactions
             policy_knobs["max_compaction_attempts"] = compaction.max_attempts
         kv_mode = self.config.kv_subagent_mode
@@ -429,6 +453,12 @@ class RLMHarness(ACPHarness[RLMHarnessConfig]):
         if snapshot.session_id != trace.id:
             raise ValueError("RLM session snapshot does not match the rollout")
         trace.record_metrics(snapshot.metrics)
+        if self.config.kv_fallback_compaction:
+            n_comp = max(
+                round(float(trace.metrics.get("num_compactions") or 0)),
+                round(float(trace.metrics.get("kv_emergency_compactions") or 0)),
+            )
+            trace.record_metric("kv_emergency_compactions", float(n_comp))
         if trace.is_format_violation:
             trace.stop("format_violation")
         if condition := _TRUNCATION_STOPS.get(snapshot.last_stop_reason or ""):

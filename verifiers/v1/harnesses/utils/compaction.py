@@ -161,14 +161,16 @@ def context_tokens(completion) -> int:
 class Compactor:
     """Compact once and retry once when a model turn exhausts its context."""
 
-    def __init__(self, client, model, tools, enabled, threshold, attempts):
+    def __init__(self, client, model, tools, enabled, threshold, attempts, chat_fn=None):
         self.client = client
         self.model = model
         self.tools = tools
         self.enabled = enabled
         self.threshold = threshold
         self.attempts = attempts
+        self._chat_fn = chat_fn
         self.compacted = False
+        self.compaction_count = 0
         self.last_good = 0
         """Length of the fallback prefix. Adding a checkpoint can still overflow."""
 
@@ -183,8 +185,9 @@ class Compactor:
         self.last_good = len(messages)
 
     async def complete(self, messages: list[dict]):
+        chat_fn = self._chat_fn or chat
         try:
-            completion = await chat(self.client, self.model, messages, self.tools)
+            completion = await chat_fn(self.client, self.model, messages, self.tools)
         except APIStatusError as error:
             if (
                 not self.enabled
@@ -211,7 +214,7 @@ class Compactor:
 
         messages = await self.compact(messages)
         try:
-            completion = await chat(self.client, self.model, messages, self.tools)
+            completion = await chat_fn(self.client, self.model, messages, self.tools)
         except APIStatusError as error:
             # A large tool response may still exceed the available space.
             if is_context_overflow(error):
@@ -224,6 +227,7 @@ class Compactor:
     async def compact(self, messages: list[dict]) -> list[dict]:
         # Retry an overflowing checkpoint once on a shorter prefix. Only model
         # replies count toward the reply budget.
+        chat_fn = self._chat_fn or chat
         base = messages
         replies = 0
         while replies < self.attempts:
@@ -232,7 +236,7 @@ class Compactor:
                 {"role": "user", "content": CHECKPOINT_COMPACTION_PROMPT},
             ]
             try:
-                completion = await chat(
+                completion = await chat_fn(
                     self.client,
                     self.model,
                     checkpoint,
@@ -266,6 +270,7 @@ class Compactor:
                 # Keep their calls and results together, with the original IDs.
                 rebuilt.extend(messages[len(base) :])
                 self.compacted = True
+                self.compaction_count += 1
                 return rebuilt
         raise CompactionFormatViolation(
             f"no usable summary after {self.attempts} attempts"
