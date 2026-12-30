@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import hashlib
+import ipaddress
 import json
 import os
 import re
@@ -25,12 +26,14 @@ from collections.abc import Iterator
 from contextlib import suppress
 from dataclasses import dataclass
 from typing import Any, Self
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
+from urllib.request import getproxies, proxy_bypass
 
 import httpx
 from pydantic import Field, model_validator
 
 import verifiers.v1 as vf
+from verifiers.v1.utils.aio import run_shielded
 
 _GIT_URL_PREFIX = "git+"
 _WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
@@ -135,9 +138,41 @@ class _StepResult:
 
 def _find_free_port() -> int:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.bind(("", 0))
+        sock.bind(("127.0.0.1", 0))
         sock.listen(1)
         return int(sock.getsockname()[1])
+
+
+def _basic_auth_header(username: str | None, password: str | None) -> str | None:
+    if username is None and password is None:
+        return None
+    raw = f"{unquote(username or '')}:{unquote(password or '')}".encode()
+    return "Basic " + base64.b64encode(raw).decode("ascii")
+
+
+def _format_host_port(host: str, port: int, *, omit_port: bool = False) -> str:
+    formatted = f"[{host}]" if ":" in host and not host.startswith("[") else host
+    return formatted if omit_port else f"{formatted}:{port}"
+
+
+def _is_loopback_host(host: str) -> bool:
+    if host.lower() == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def _select_ws_proxy(host: str, use_ssl: bool) -> str | None:
+    if _is_loopback_host(host) or proxy_bypass(host):
+        return None
+    proxies = {k.lower(): v for k, v in getproxies().items()}
+    keys = ("https", "wss", "all") if use_ssl else ("http", "ws", "all")
+    for key in keys:
+        if proxy := proxies.get(key):
+            return proxy
+    return None
 
 
 def _http_base_url(url: str) -> str:
@@ -197,7 +232,7 @@ class _UVProcess:
         *,
         project_path: str,
         app: str = "server.app:app",
-        host: str = "0.0.0.0",
+        host: str = "127.0.0.1",
         reload: bool = False,
         env_vars: dict[str, str] | None = None,
         context_timeout_s: float = 60.0,
@@ -242,20 +277,23 @@ class _UVProcess:
                     timeout=self.context_timeout_s,
                 )
             except FileNotFoundError as exc:
-                await self.stop()
+                await run_shielded(self.stop())
                 raise RuntimeError(
                     f"`git` executable not found; required to clone {project_path!r}."
                 ) from exc
             except subprocess.CalledProcessError as exc:
-                await self.stop()
+                await run_shielded(self.stop())
                 raise RuntimeError(
                     f"Failed to clone {repo_url!r}: {exc.stderr}"
                 ) from exc
             except subprocess.TimeoutExpired as exc:
-                await self.stop()
+                await run_shielded(self.stop())
                 raise RuntimeError(
                     f"Timed out cloning {repo_url!r} after {self.context_timeout_s:.1f}s"
                 ) from exc
+            except BaseException:
+                await run_shielded(self.stop())
+                raise
             project_path = clone_dir
 
         command = [
@@ -284,8 +322,11 @@ class _UVProcess:
         try:
             self._process = await asyncio.create_subprocess_exec(*command, env=env)
         except OSError as exc:
-            await self.stop()
+            await run_shielded(self.stop())
             raise RuntimeError(f"Failed to launch `uv run`: {exc}") from exc
+        except BaseException:
+            await run_shielded(self.stop())
+            raise
 
         client_host = "127.0.0.1" if self.host in {"0.0.0.0", "::"} else self.host
         base_url = f"http://{client_host}:{bind_port}"
@@ -295,8 +336,8 @@ class _UVProcess:
                 max(0.0, deadline - time.monotonic()),
                 process=self._process,
             )
-        except Exception:
-            await self.stop()
+        except BaseException:
+            await run_shielded(self.stop())
             raise
         return base_url
 
@@ -352,7 +393,15 @@ class _DockerProcess:
         bind_port = self.port or _find_free_port()
         slug = re.sub(r"[^a-zA-Z0-9_.-]+", "-", self.image).strip("-")[:40] or "env"
         name = f"openenv-{slug}-{os.getpid()}-{bind_port}"
-        cmd = ["docker", "run", "-d", "--name", name, "-p", f"{bind_port}:8000"]
+        cmd = [
+            "docker",
+            "run",
+            "-d",
+            "--name",
+            name,
+            "-p",
+            f"127.0.0.1:{bind_port}:8000",
+        ]
         if self.env_vars:
             for key, value in self.env_vars.items():
                 cmd.extend(["-e", f"{key}={value}"])
@@ -370,8 +419,8 @@ class _DockerProcess:
         base_url = f"http://127.0.0.1:{bind_port}"
         try:
             await _wait_for_health(base_url, self.context_timeout_s)
-        except Exception:
-            await self.stop()
+        except BaseException:
+            await run_shielded(self.stop())
             raise
         return base_url
 
@@ -399,7 +448,11 @@ class _WebSocket:
         self._reader = reader
         self._writer = writer
         self._max_msg_size = max_msg_size
+        self._write_lock = asyncio.Lock()
+        self._messages: asyncio.Queue[str | BaseException] = asyncio.Queue()
+        self._error: BaseException | None = None
         self.closed = False
+        self._reader_task = asyncio.create_task(self._read_loop())
 
     @classmethod
     async def connect(
@@ -419,35 +472,87 @@ class _WebSocket:
         if parsed.query:
             path = f"{path}?{parsed.query}"
         ssl_ctx = ssl.create_default_context() if use_ssl else None
-        reader, writer = await asyncio.wait_for(
-            asyncio.open_connection(
-                host,
-                port,
-                ssl=ssl_ctx,
-                limit=max(65536, min(max_msg_size, 1024 * 1024)),
-            ),
-            timeout=connect_timeout_s,
-        )
+        stream_limit = max(65536, min(max_msg_size, 1024 * 1024))
+        deadline = time.monotonic() + connect_timeout_s
+
+        proxy_url = _select_ws_proxy(host, use_ssl)
+        if proxy_url is not None:
+            proxy = urlsplit(proxy_url if "://" in proxy_url else f"http://{proxy_url}")
+            proxy_host = proxy.hostname
+            if not proxy_host:
+                raise ValueError(f"invalid proxy URL: {proxy_url!r}")
+            proxy_ssl = proxy.scheme == "https"
+            proxy_port = proxy.port or (443 if proxy_ssl else 80)
+            reader, writer = await asyncio.wait_for(
+                asyncio.open_connection(
+                    proxy_host,
+                    proxy_port,
+                    ssl=ssl.create_default_context() if proxy_ssl else None,
+                    limit=stream_limit,
+                ),
+                timeout=max(0.1, deadline - time.monotonic()),
+            )
+            try:
+                target = _format_host_port(host, port)
+                connect_lines = [
+                    f"CONNECT {target} HTTP/1.1",
+                    f"Host: {target}",
+                ]
+                proxy_auth = _basic_auth_header(proxy.username, proxy.password)
+                if proxy_auth is not None:
+                    connect_lines.append(f"Proxy-Authorization: {proxy_auth}")
+                writer.write(("\r\n".join(connect_lines) + "\r\n\r\n").encode("ascii"))
+                await writer.drain()
+                raw_proxy = await asyncio.wait_for(
+                    reader.readuntil(b"\r\n\r\n"),
+                    timeout=max(0.1, deadline - time.monotonic()),
+                )
+                proxy_status = raw_proxy.decode("latin-1").split("\r\n", 1)[0]
+                proxy_parts = proxy_status.split(" ", 2)
+                if len(proxy_parts) < 2 or not proxy_parts[1].startswith("2"):
+                    raise ConnectionError(f"Proxy CONNECT failed: {proxy_status}")
+                if use_ssl:
+                    await asyncio.wait_for(
+                        writer.start_tls(ssl_ctx, server_hostname=host),
+                        timeout=max(0.1, deadline - time.monotonic()),
+                    )
+            except BaseException:
+                writer.close()
+                with suppress(Exception):
+                    await writer.wait_closed()
+                raise
+        else:
+            reader, writer = await asyncio.wait_for(
+                asyncio.open_connection(
+                    host,
+                    port,
+                    ssl=ssl_ctx,
+                    limit=stream_limit,
+                ),
+                timeout=connect_timeout_s,
+            )
+
         try:
             key = base64.b64encode(os.urandom(16)).decode("ascii")
-            host_header = (
-                f"{host}:{port}"
-                if (use_ssl and port != 443) or (not use_ssl and port != 80)
-                else host
-            )
-            request = (
-                f"GET {path} HTTP/1.1\r\n"
-                f"Host: {host_header}\r\n"
-                "Upgrade: websocket\r\n"
-                "Connection: Upgrade\r\n"
-                f"Sec-WebSocket-Key: {key}\r\n"
-                "Sec-WebSocket-Version: 13\r\n\r\n"
-            ).encode("ascii")
-            writer.write(request)
+            omit_port = (use_ssl and port == 443) or (not use_ssl and port == 80)
+            host_header = _format_host_port(host, port, omit_port=omit_port)
+            req_lines = [
+                f"GET {path} HTTP/1.1",
+                f"Host: {host_header}",
+                "Upgrade: websocket",
+                "Connection: Upgrade",
+                f"Sec-WebSocket-Key: {key}",
+                "Sec-WebSocket-Version: 13",
+            ]
+            auth = _basic_auth_header(parsed.username, parsed.password)
+            if auth is not None:
+                req_lines.append(f"Authorization: {auth}")
+            writer.write(("\r\n".join(req_lines) + "\r\n\r\n").encode("ascii"))
             await writer.drain()
 
             raw_head = await asyncio.wait_for(
-                reader.readuntil(b"\r\n\r\n"), timeout=connect_timeout_s
+                reader.readuntil(b"\r\n\r\n"),
+                timeout=max(0.1, deadline - time.monotonic()),
             )
             lines = raw_head.decode("latin-1").split("\r\n")
             status_parts = lines[0].split(" ", 2)
@@ -463,7 +568,7 @@ class _WebSocket:
             ).decode("ascii")
             if headers.get("sec-websocket-accept") != expected:
                 raise ConnectionError("WebSocket handshake rejected: bad accept key")
-        except Exception:
+        except BaseException:
             writer.close()
             with suppress(Exception):
                 await writer.wait_closed()
@@ -484,52 +589,86 @@ class _WebSocket:
         mask = os.urandom(4)
         header.extend(mask)
         masked = bytes(b ^ mask[i & 3] for i, b in enumerate(payload))
-        self._writer.write(bytes(header) + masked)
-        await self._writer.drain()
+        async with self._write_lock:
+            self._writer.write(bytes(header) + masked)
+            await self._writer.drain()
+
+    async def _read_loop(self) -> None:
+        fragments: list[bytes] = []
+        total = 0
+        try:
+            while True:
+                head = await self._reader.readexactly(2)
+                fin = bool(head[0] & 0x80)
+                opcode = head[0] & 0x0F
+                masked = bool(head[1] & 0x80)
+                length = head[1] & 0x7F
+                if length == 126:
+                    (length,) = struct.unpack("!H", await self._reader.readexactly(2))
+                elif length == 127:
+                    (length,) = struct.unpack("!Q", await self._reader.readexactly(8))
+                if opcode in (0x8, 0x9, 0xA):
+                    if length > 125:
+                        raise RuntimeError("WebSocket control frame exceeded 125 bytes")
+                elif opcode in (0x0, 0x1, 0x2) and total + length > self._max_msg_size:
+                    raise RuntimeError(
+                        f"WebSocket message exceeded max size ({self._max_msg_size} bytes)"
+                    )
+                mask = await self._reader.readexactly(4) if masked else b""
+                payload = await self._reader.readexactly(length) if length else b""
+                if masked:
+                    payload = bytes(b ^ mask[i & 3] for i, b in enumerate(payload))
+                if opcode == 0x9:  # ping -> pong
+                    await self._send_frame(0xA, payload)
+                    continue
+                if opcode == 0xA:  # pong
+                    continue
+                if opcode == 0x8:  # close
+                    self.closed = True
+                    self._error = ConnectionError("WebSocket closed by server")
+                    self._messages.put_nowait(self._error)
+                    return
+                if opcode in (0x0, 0x1, 0x2):
+                    fragments.append(payload)
+                    total += len(payload)
+                    if fin:
+                        message = b"".join(fragments).decode("utf-8")
+                        fragments.clear()
+                        total = 0
+                        self._messages.put_nowait(message)
+        except asyncio.CancelledError:
+            raise
+        except (
+            OSError,
+            asyncio.IncompleteReadError,
+            RuntimeError,
+            UnicodeDecodeError,
+            struct.error,
+        ) as exc:
+            self.closed = True
+            self._error = exc
+            self._messages.put_nowait(exc)
 
     async def send_json(self, data: dict[str, Any]) -> None:
         await self._send_frame(0x1, json.dumps(data).encode("utf-8"))
 
     async def receive_str(self) -> str:
-        fragments: list[bytes] = []
-        total = 0
-        while True:
-            head = await self._reader.readexactly(2)
-            fin = bool(head[0] & 0x80)
-            opcode = head[0] & 0x0F
-            masked = bool(head[1] & 0x80)
-            length = head[1] & 0x7F
-            if length == 126:
-                (length,) = struct.unpack("!H", await self._reader.readexactly(2))
-            elif length == 127:
-                (length,) = struct.unpack("!Q", await self._reader.readexactly(8))
-            if total + length > self._max_msg_size:
-                raise RuntimeError(
-                    f"WebSocket message exceeded max size ({self._max_msg_size} bytes)"
-                )
-            mask = await self._reader.readexactly(4) if masked else b""
-            payload = await self._reader.readexactly(length) if length else b""
-            if masked:
-                payload = bytes(b ^ mask[i & 3] for i, b in enumerate(payload))
-            if opcode == 0x9:  # ping -> pong
-                await self._send_frame(0xA, payload)
-                continue
-            if opcode == 0xA:  # pong
-                continue
-            if opcode == 0x8:  # close
-                self.closed = True
-                raise ConnectionError("WebSocket closed by server")
-            if opcode in (0x0, 0x1, 0x2):
-                fragments.append(payload)
-                total += len(payload)
-                if fin:
-                    return b"".join(fragments).decode("utf-8")
+        if self._messages.empty() and self._error is not None:
+            raise self._error
+        item = await self._messages.get()
+        if isinstance(item, BaseException):
+            raise item
+        return item
 
     async def close(self) -> None:
         if not self.closed:
             self.closed = True
             with suppress(Exception):
                 await self._send_frame(0x8, b"")
+        if not self._reader_task.done():
+            self._reader_task.cancel()
+            with suppress(asyncio.CancelledError, Exception):
+                await self._reader_task
         self._writer.close()
         with suppress(Exception):
             await self._writer.wait_closed()
@@ -579,7 +718,7 @@ class _OpenEnvClient:
             runner = _UVProcess(
                 project_path=project_path,
                 app=kwargs.pop("app", "server.app:app"),
-                host=kwargs.pop("host", "0.0.0.0"),
+                host=kwargs.pop("host", "127.0.0.1"),
                 reload=kwargs.pop("reload", False),
                 env_vars=env_vars,
                 context_timeout_s=context_timeout_s,
@@ -596,10 +735,13 @@ class _OpenEnvClient:
                 connect_timeout_s=self._connect_timeout_s,
             )
         except Exception as exc:
-            await self.aclose()
+            await run_shielded(self.aclose())
             raise ConnectionError(
                 f"Failed to connect to {self._ws_url}: {exc}"
             ) from exc
+        except BaseException:
+            await run_shielded(self.aclose())
+            raise
         return self
 
     async def __aexit__(self, *_: object) -> None:

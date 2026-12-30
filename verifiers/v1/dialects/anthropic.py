@@ -13,7 +13,7 @@ from dataclasses import dataclass, field
 from itertools import accumulate
 from typing import Any
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict
 
 from verifiers.v1.configs.runtime import NetworkPolicyConfig
 from verifiers.v1.configs.sampling import SamplingConfig
@@ -330,12 +330,12 @@ class AnthropicMessage(BaseModel):
 
     model_config = ConfigDict(extra="allow")
 
-    id: str = ""
-    model: str = ""
-    content: list[dict[str, Any]] = Field(default_factory=list)
+    id: str
+    model: str
+    content: list[dict[str, Any]]
     stop_reason: str | None = None
     stop_sequence: str | None = None
-    usage: AnthropicUsage = Field(default_factory=AnthropicUsage)
+    usage: AnthropicUsage
 
 
 def response_from_wire(message: AnthropicMessage) -> Response:

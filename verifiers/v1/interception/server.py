@@ -17,7 +17,6 @@ conversational happens here. Tools are handled out-of-band (run by the harness).
 
 import asyncio
 import contextlib
-import gzip
 import hashlib
 import io
 import itertools
@@ -44,6 +43,7 @@ import httpx
 import uvicorn
 from pydantic import ValidationError
 from pydantic_core import PydanticSerializationError, from_json, to_json
+from uvicorn.protocols.utils import ClientDisconnected
 
 from verifiers.v1 import graph
 from verifiers.v1.clients import Client, resolve_client
@@ -238,9 +238,19 @@ class _ASGIRequest:
     def disconnected(self) -> bool:
         return self._disconnected.is_set()
 
+    @property
+    def body_done(self) -> bool:
+        return self._body_done.is_set()
+
     async def read(self) -> bytes:
         if self.content_length is not None and self.content_length > MAX_REQUEST_BODY:
             raise _PayloadTooLarge
+        encoding = self.headers.get("content-encoding", "").strip().lower()
+        decompressor = None
+        if encoding == "gzip":
+            decompressor = zlib.decompressobj(16 + zlib.MAX_WBITS)
+        elif encoding == "deflate":
+            decompressor = zlib.decompressobj()
         buf = bytearray()
         while True:
             msg = await self._receive()
@@ -253,17 +263,27 @@ class _ASGIRequest:
                 self.bytes_received += len(chunk)
                 if self.bytes_received > MAX_REQUEST_BODY:
                     raise _PayloadTooLarge
-                buf.extend(chunk)
+                if decompressor is not None:
+                    remaining = MAX_REQUEST_BODY - len(buf)
+                    piece = decompressor.decompress(chunk, remaining + 1)
+                    if (
+                        len(buf) + len(piece) > MAX_REQUEST_BODY
+                        or decompressor.unconsumed_tail
+                    ):
+                        raise _PayloadTooLarge
+                    buf.extend(piece)
+                else:
+                    buf.extend(chunk)
             if not msg.get("more_body", False):
                 self._body_done.set()
                 break
-        data = bytes(buf)
-        encoding = self.headers.get("content-encoding", "").strip().lower()
-        if encoding == "gzip":
-            return gzip.decompress(data)
-        if encoding == "deflate":
-            return zlib.decompress(data)
-        return data
+        if decompressor is not None:
+            remaining = MAX_REQUEST_BODY - len(buf)
+            tail = decompressor.flush(remaining + 1)
+            if len(buf) + len(tail) > MAX_REQUEST_BODY:
+                raise _PayloadTooLarge
+            buf.extend(tail)
+        return bytes(buf)
 
     async def json(self) -> Any:
         raw = await self.read()
@@ -273,6 +293,8 @@ class _ASGIRequest:
             return json.loads(raw)
 
     async def iter_body(self) -> AsyncIterator[bytes]:
+        if self.content_length is not None and self.content_length > MAX_REQUEST_BODY:
+            raise _PayloadTooLarge
         while True:
             msg = await self._receive()
             if msg["type"] == "http.disconnect":
@@ -282,6 +304,8 @@ class _ASGIRequest:
             chunk = msg.get("body", b"")
             if chunk:
                 self.bytes_received += len(chunk)
+                if self.bytes_received > MAX_REQUEST_BODY:
+                    raise _PayloadTooLarge
                 yield chunk
             if not msg.get("more_body", False):
                 self._body_done.set()
@@ -561,7 +585,7 @@ async def _buffered_stream(
                     timeout=KEEPALIVE_INTERVAL_SECONDS,
                     return_when=asyncio.FIRST_COMPLETED,
                 )
-        except ConnectionError:
+        except (ConnectionError, ClientDisconnected):
             # A reader that goes away mid-turn is the failure a tunnel or proxy drop looks
             # like from here; its retry (if any) coalesces onto this turn.
             connected = False
@@ -589,7 +613,7 @@ async def _buffered_stream(
                         "more_body": False,
                     }
                 )
-            except ConnectionError:
+            except (ConnectionError, ClientDisconnected):
                 logger.warning(
                     "Lost the stream reader before the turn was served after %s",
                     format_time(time.monotonic() - started),
@@ -988,6 +1012,13 @@ class InterceptionServer(Interception):
             if scope["type"] != "http":
                 return
 
+            req_headers = httpx.Headers(scope.get("headers") or ())
+            raw_len = req_headers.get("content-length")
+            has_unread_body = "transfer-encoding" in req_headers or (
+                raw_len is not None and raw_len.strip() != "0"
+            )
+            request: _ASGIRequest | None = None
+
             async def marked_send(message: dict[str, Any]) -> None:
                 if message["type"] == "http.response.start":
                     headers: list[tuple[bytes, bytes]] = list(
@@ -995,6 +1026,14 @@ class InterceptionServer(Interception):
                     )
                     if not any(k.lower() == _SERVER_HEADER_BYTES for k, _ in headers):
                         headers.append((_SERVER_HEADER_BYTES, b"1"))
+                    # Close keep-alive connections when answering before the request body
+                    # is fully consumed so leftover body bytes cannot desync the socket.
+                    if (
+                        has_unread_body
+                        and (request is None or not request.body_done)
+                        and not any(k.lower() == b"connection" for k, _ in headers)
+                    ):
+                        headers.append((b"connection", b"close"))
                     message = {**message, "headers": headers}
                 await send(message)
 
@@ -1044,7 +1083,7 @@ class InterceptionServer(Interception):
             return
         server.should_exit = True
         try:
-            await asyncio.wait_for(asyncio.shield(task), timeout=5.0)
+            await asyncio.wait_for(asyncio.shield(task), timeout=10.0)
         except TimeoutError:
             server.force_exit = True
             task.cancel()
@@ -1081,10 +1120,14 @@ class InterceptionServer(Interception):
             lifespan="off",
             interface="asgi3",
             http="h11",
+            timeout_graceful_shutdown=5,
         )
         server = _NoSignalServer(config)
         self._server = server
         self._serve_task = asyncio.create_task(server.serve(sockets=[sock]))
+        # Register shutdown immediately so cancellation during startup never leaks
+        # the listening socket or serve task.
+        self.stack.push_async_callback(self._stop_server)
         while not server.started and not self._serve_task.done():
             await asyncio.sleep(0.005)
         if not server.started:
@@ -1093,7 +1136,6 @@ class InterceptionServer(Interception):
             raise RuntimeError(
                 f"Failed to start interception server on {self.host}:{self.port}"
             )
-        self.stack.push_async_callback(self._stop_server)
         logger.info(
             "Started interception server url=http://%s:%d", self.host, self.port
         )
