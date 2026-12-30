@@ -6,8 +6,9 @@ Covers standard math benchmark answers without external CAS dependencies:
 - LaTeX normalization (fractions, shorthand `\\frac12`/`\\sqrt2`, mixed numbers, roots,
   exponents, trig/inverse-trig, logs, factorials, binomials, floor/ceil/abs, degree markers,
   percentages, currencies, recognized unit annotations)
-- Structural comparisons: intervals, `\\cup` unions, sets, tuples, `\\pm` pairs, comma lists,
-  and equations (including constant scalar multiples)
+- Structural comparisons: matrices/vectors, intervals, `\\cup` unions, sets, tuples, `\\pm` pairs,
+  comma lists, base-subscripted integers, membership prefixes, inequalities, and equations
+  (including constant scalar multiples)
 """
 
 from __future__ import annotations
@@ -59,10 +60,6 @@ _UNWRAP_CMDS = frozenset(
         "vec",
         "pmod",
         "pod",
-        "displaystyle",
-        "textstyle",
-        "scriptstyle",
-        "scriptscriptstyle",
     }
 )
 
@@ -296,20 +293,28 @@ _UNIT_WORDS = (
 )
 _TEXT_UNIT_WORDS = rf"(?:{_UNIT_WORDS}|m|g|s|in)"
 
-_SHORTHAND_FRAC_RE = re.compile(r"\\(?:d|t|c)?frac([0-9a-zA-Z])([0-9a-zA-Z])")
+_SHORTHAND_FRAC_RE = re.compile(r"\\frac\s*([0-9a-zA-Z])([0-9a-zA-Z])")
 _SHORTHAND_SQRT_RE = re.compile(r"\\sqrt([0-9a-zA-Z])")
+_THIN_SPACE_THOUSANDS_RE = re.compile(r",\s*\\!\s*(?=\d{3}(?!\d))")
 _THOUSANDS_RE = re.compile(r"(?<!\d)(\d{1,3}(?:,\d{3})+)(?!\d)")
 _CURRENCY_RE = re.compile(r"(?:\\\$|\$)")
 _PERCENT_CMD_RE = re.compile(r"\\%")
 _DEGREE_CMD_RE = re.compile(r"\^\s*\{\s*\\circ\s*\}|\^\s*\\circ")
 _LEADING_EQ_RE = re.compile(r"^[a-zA-Z]\s*=\s*")
+_LEADING_IN_RE = re.compile(r"^[a-zA-Z]\s*\\in(?![a-zA-Z])\s*")
+_BASE_SUBSCRIPT_RE = re.compile(r"^([+-]?\d+)_(?:\{(\d+)\}|(\d+))$")
+_MATRIX_ENV_RE = re.compile(
+    r"^\\begin\{((?:p|b|B|v|V|small)?matrix)\}(.*)\\end\{\1\}$",
+    re.DOTALL,
+)
+_MATRIX_ROW_OPT_RE = re.compile(r"^\[[^\]]*\]\s*")
 _TEXT_WRAPPER_RE = re.compile(r"\\(?:text|textrm|textbf|textit|mbox)\s*\{")
 _TEXT_UNIT_SUFFIX_RE = re.compile(
-    rf"(?<=[0-9)}}\]|%°])(?:\s|\\,|\\;|\\:|\\!|\\quad|\\qquad)*(?:\\text|\\mathrm|\\mbox|\\operatorname)\s*\{{\s*{_TEXT_UNIT_WORDS}\.?\s*\}}\s*$",
+    rf"(?<=[0-9)}}\]|%°])(?:\s|\\,|\\;|\\:|\\!|\\quad|\\qquad)*(?:\\text|\\mathrm|\\mbox|\\operatorname)\s*\{{\s*{_TEXT_UNIT_WORDS}\.?\s*\}}(?:\s*\^\s*(?:\{{[23]\}}|[23]))?\s*$",
     re.IGNORECASE,
 )
 _BARE_UNIT_SUFFIX_RE = re.compile(
-    rf"\s+{_UNIT_WORDS}\.?\s*$",
+    rf"\s+{_UNIT_WORDS}\.?(?:\s*\^\s*(?:\{{[23]\}}|[23]))?\s*$",
     re.IGNORECASE,
 )
 
@@ -388,26 +393,51 @@ def _normalize_latex(raw: str) -> str:
     # to radians during evaluation rather than colliding with `\sin(90)`.
     s = _DEGREE_CMD_RE.sub("°", s)
 
-    # Expand shorthand `\frac12` -> `\frac{1}{2}` and `\sqrt2` -> `\sqrt{2}`.
+    # Collapse negative-thin-space thousands separators (`10,\!080`, `11,\! 111`) -> `10,080`.
+    s = _THIN_SPACE_THOUSANDS_RE.sub(",", s)
+
+    # Normalize `\dfrac`, `\tfrac`, `\cfrac` -> `\frac`; `\dbinom`, `\tbinom` -> `\binom`
+    # before shorthand expansion so `\dfrac9{19}` and `\dfrac 59` normalize cleanly.
+    s = re.sub(r"\\(?:d|t|c)frac(?![a-zA-Z])", r"\\frac", s)
+    s = re.sub(r"\\(?:d|t)binom(?![a-zA-Z])", r"\\binom", s)
+
+    # Expand shorthand `\frac12` / `\frac 59` -> `\frac{1}{2}` and `\sqrt2` -> `\sqrt{2}`.
     s = _SHORTHAND_FRAC_RE.sub(r"\\frac{\1}{\2}", s)
     s = _SHORTHAND_SQRT_RE.sub(r"\\sqrt{\1}", s)
 
-    # Normalize `\dfrac`, `\tfrac`, `\cfrac` -> `\frac`; `\dbinom`, `\tbinom` -> `\binom`.
-    s = re.sub(r"\\(?:d|t|c)frac\b", r"\\frac", s)
-    s = re.sub(r"\\(?:d|t)binom\b", r"\\binom", s)
+    # Normalize inequality command aliases (`\leq`/`\leqslant` -> `\le`, etc.).
+    s = re.sub(r"\\(?:leq|leqslant)(?![a-zA-Z])", r"\\le", s)
+    s = re.sub(r"\\(?:geq|geqslant)(?![a-zA-Z])", r"\\ge", s)
+    s = re.sub(r"\\neq(?![a-zA-Z])", r"\\ne", s)
 
     # Replace `\cdot`, `\times`, `\ast` with `*` and `\div` with `/`.
-    s = re.sub(r"\\(?:cdot|times|ast)\b", " * ", s)
-    s = re.sub(r"\\div\b", " / ", s)
+    s = re.sub(r"\\(?:cdot|times|ast)(?![a-zA-Z])", " * ", s)
+    s = re.sub(r"\\div(?![a-zA-Z])", " / ", s)
 
     # Normalize `\langle`/`\rangle` and keep `\lvert`/`\rvert` distinct so nested
     # absolute-value bars like `\lvert 2\lvert x \rvert \rvert` parse unambiguously.
-    s = re.sub(r"\\lvert\b", "⟪", s)
-    s = re.sub(r"\\rvert\b", "⟫", s)
-    s = re.sub(r"\\langle\b", "(", s)
-    s = re.sub(r"\\rangle\b", ")", s)
+    s = re.sub(r"\\lvert(?![a-zA-Z])", "⟪", s)
+    s = re.sub(r"\\rvert(?![a-zA-Z])", "⟫", s)
+    s = re.sub(r"\\langle(?![a-zA-Z])", "(", s)
+    s = re.sub(r"\\rangle(?![a-zA-Z])", ")", s)
 
-    # Unwrap styling commands (`\text{...}`, `\mathrm{...}`, `\boxed{...}`) and drop spacing/sizing.
+    s = _unwrap_and_drop_cmds(s).strip()
+    while (
+        len(s) >= 2
+        and s[0] == "{"
+        and s[-1] == "}"
+        and not s.endswith(r"\}")
+        and _is_single_wrapped(s)
+    ):
+        s = s[1:-1].strip()
+    s = _BARE_UNIT_SUFFIX_RE.sub("", s).strip()
+    return s
+
+
+def _unwrap_and_drop_cmds(s: str, depth: int = 0) -> str:
+    """Unwrap styling commands (`\\text{...}`, `\\mathrm{...}`, `\\boxed{...}`) and drop spacing/sizing."""
+    if depth > _MATH_MAX_DEPTH:
+        raise _MathParseError("too deeply nested")
     out: list[str] = []
     idx = 0
     n = len(s)
@@ -417,6 +447,11 @@ def _normalize_latex(raw: str) -> str:
             if idx + 1 >= n:
                 break
             nxt = s[idx + 1]
+            if nxt == "\\":
+                # Preserve LaTeX row breaks `\\` (e.g. inside matrix environments).
+                out.append(r"\\")
+                idx += 2
+                continue
             if nxt in "{}$%&_":
                 if nxt in "{}":
                     out.append("\\" + nxt)
@@ -449,7 +484,7 @@ def _normalize_latex(raw: str) -> str:
                 if j < n and s[j] == "{":
                     inner, j = _unwrap_brace_group(s, j)
                     out.append(" ")
-                    out.append(inner)
+                    out.append(_unwrap_and_drop_cmds(inner, depth + 1))
                     out.append(" ")
                     idx = j
                     continue
@@ -462,7 +497,7 @@ def _normalize_latex(raw: str) -> str:
         out.append(ch)
         idx += 1
 
-    return "".join(out).strip()
+    return "".join(out)
 
 
 def _strip_thousands(s: str) -> str:
@@ -1144,7 +1179,7 @@ def _eval_exact(node: _Expr, deadline: float) -> Fraction | None:
             or kv is None
             or nv.denominator != 1
             or kv.denominator != 1
-            or nv.numerator > 1000
+            or nv.numerator > 4096
             or kv.numerator < 0
             or kv.numerator > nv.numerator
         ):
@@ -1213,15 +1248,45 @@ def _probe_envs(
     return envs
 
 
-def _has_decimal_literal(node: _Expr) -> bool:
+def _decimal_rounding_half_ulp(node: _Expr) -> Fraction | None:
+    """Return the coarsest rounding half-ULP across decimal literals with >= 6 digits of precision.
+
+    - Fixed-point decimals with `6 <= frac_digits <= 30` (e.g. `0.333333`, `0.000033`) allow
+      half-ULP `0.5 * 10^(-frac_digits)`, so `1/30000` matches `0.000033` while `0.0000001`
+      never matches `0.0000002`.
+    - Scientific-notation literals require at least 6 significant digits and `-30 <= exp <= -6`
+      (e.g. `3.333333e-5`), so coarse values like `1e-8` vs `2e-8` or `1.4e-8` stay unequal.
+    """
+    coarsest: Fraction | None = None
     stack: list[_Expr] = [node]
     while stack:
         cur = stack.pop()
         tag = cur[0]
         if tag == "num":
             raw = cur[2]
-            if "." in raw or "e" in raw or "E" in raw:
-                return True
+            if "." not in raw and "e" not in raw and "E" not in raw:
+                continue
+            mantissa, sep, _ = raw.lower().partition("e")
+            if not sep:
+                if "." not in mantissa:
+                    continue
+                frac_digits = len(mantissa.split(".", 1)[1])
+                if not (6 <= frac_digits <= 30):
+                    continue
+                half_ulp = Fraction(1, 2 * (10**frac_digits))
+            else:
+                sig_digits = len(mantissa.replace(".", "").lstrip("0"))
+                if sig_digits < 6:
+                    continue
+                try:
+                    exp = Decimal(raw).as_tuple().exponent
+                except InvalidOperation:
+                    continue
+                if not isinstance(exp, int) or not (-30 <= exp <= -6):
+                    continue
+                half_ulp = Fraction(1, 2 * (10 ** (-exp)))
+            if coarsest is None or half_ulp > coarsest:
+                coarsest = half_ulp
         elif tag in ("neg", "fact"):
             stack.append(cur[1])
         elif tag == "func":
@@ -1229,7 +1294,7 @@ def _has_decimal_literal(node: _Expr) -> bool:
         elif tag in ("+", "-", "*", "/", "^", "binom", "nthroot", "logbase"):
             stack.append(cur[1])
             stack.append(cur[2])
-    return False
+    return coarsest
 
 
 def _exprs_equivalent(a_norm: str, b_norm: str, deadline: float) -> bool:
@@ -1266,12 +1331,16 @@ def _exprs_equivalent(a_norm: str, b_norm: str, deadline: float) -> bool:
                 (exact_a.denominator != 1 or exact_b.denominator != 1)
                 and exact_a != 0
                 and exact_b != 0
-                and (_has_decimal_literal(ast_a) or _has_decimal_literal(ast_b))
             ):
-                diff = abs(exact_a - exact_b)
-                return diff <= Fraction(1, 2_000_000) and diff * 100 <= max(
-                    abs(exact_a), abs(exact_b)
+                tol_a = _decimal_rounding_half_ulp(ast_a)
+                tol_b = _decimal_rounding_half_ulp(ast_b)
+                tol = (
+                    max(tol_a, tol_b)
+                    if tol_a is not None and tol_b is not None
+                    else (tol_a if tol_a is not None else tol_b)
                 )
+                if tol is not None:
+                    return abs(exact_a - exact_b) <= tol
             return False
         try:
             val_a = _eval_expr(ast_a, {}, deadline)
@@ -1438,6 +1507,225 @@ def _parse_container(norm: str) -> tuple[str, list[str]] | None:
     return None
 
 
+def _parse_matrix(norm: str) -> list[list[str]] | None:
+    """Detect LaTeX matrix/vector environments (`pmatrix`, `bmatrix`, `vmatrix`, etc.)."""
+    m = _MATRIX_ENV_RE.match(norm)
+    if not m:
+        return None
+    body = m.group(2).strip()
+    if not body or r"\begin{" in body:
+        return None
+    raw_rows = _split_top_level(body, r"\\")
+    # Drop trailing empty row caused by an optional final `\\`.
+    if len(raw_rows) > 1 and not raw_rows[-1]:
+        raw_rows = raw_rows[:-1]
+    rows: list[list[str]] = []
+    col_count: int | None = None
+    for row_idx, raw_row in enumerate(raw_rows):
+        row_str = (
+            _MATRIX_ROW_OPT_RE.sub("", raw_row).strip() if row_idx > 0 else raw_row
+        )
+        cells = _split_top_level(row_str, "&")
+        if not cells or any(not c for c in cells):
+            return None
+        if col_count is None:
+            col_count = len(cells)
+        elif len(cells) != col_count:
+            return None
+        rows.append(cells)
+    return rows if rows else None
+
+
+def _split_top_level_ineq(s: str) -> tuple[list[str], list[str]] | None:
+    """Split `s` on top-level inequality operators (`<`, `>`, `<=`, `>=`, `\\le`, `\\ge`)."""
+    operands: list[str] = []
+    ops: list[str] = []
+    depth = 0
+    start = 0
+    idx = 0
+    n = len(s)
+    while idx < n:
+        ch = s[idx]
+        if ch == "\\" and idx + 1 < n and s[idx + 1] in "{}":
+            depth += 1 if s[idx + 1] == "{" else -1
+            idx += 2
+            continue
+        if ch in "([{":
+            depth += 1
+            idx += 1
+            continue
+        if ch in ")]}":
+            depth -= 1
+            idx += 1
+            continue
+        if depth == 0:
+            op: str | None = None
+            step = 0
+            if s[idx : idx + 3] == r"\le" and (
+                idx + 3 == n or not s[idx + 3].isalpha()
+            ):
+                op, step = r"\le", 3
+            elif s[idx : idx + 3] == r"\ge" and (
+                idx + 3 == n or not s[idx + 3].isalpha()
+            ):
+                op, step = r"\ge", 3
+            elif s[idx : idx + 2] == "<=":
+                op, step = r"\le", 2
+            elif s[idx : idx + 2] == ">=":
+                op, step = r"\ge", 2
+            elif ch in "<>":
+                op, step = ch, 1
+            if op is not None:
+                operands.append(s[start:idx].strip())
+                ops.append(op)
+                start = idx + step
+                idx += step
+                continue
+        idx += 1
+    if not ops:
+        return None
+    operands.append(s[start:].strip())
+    if any(not part for part in operands):
+        return None
+    return operands, ops
+
+
+def _canonicalize_ineq(lhs: str, op: str, rhs: str) -> tuple[str, bool]:
+    """Rewrite an inequality into `(diff, strict)` meaning `diff > 0` or `diff >= 0`."""
+    if op == "<":
+        return f"({rhs}) - ({lhs})", True
+    if op == ">":
+        return f"({lhs}) - ({rhs})", True
+    if op == r"\le":
+        return f"({rhs}) - ({lhs})", False
+    return f"({lhs}) - ({rhs})", False
+
+
+def _inequalities_equivalent(g_diff: str, p_diff: str, deadline: float) -> bool:
+    """True when `g_diff (>|>=) 0` and `p_diff (>|>=) 0` match up to a positive real scalar."""
+    if _exprs_equivalent(g_diff, p_diff, deadline):
+        return True
+    try:
+        ast_g = _parse_expr(g_diff, deadline)
+        ast_p = _parse_expr(p_diff, deadline)
+    except (_MathParseError, ValueError, OverflowError, RecursionError):
+        return False
+    vars_g: set[str] = set()
+    vars_p: set[str] = set()
+    literal_nums: set[float] = set()
+    has_imag = _collect_ast_info(ast_g, vars_g, literal_nums) | _collect_ast_info(
+        ast_p, vars_p, literal_nums
+    )
+    all_vars = sorted(vars_g | vars_p)
+    if not all_vars or has_imag:
+        return False
+    ratio: float | None = None
+    matched = 0
+    for env in _probe_envs(all_vars, literal_nums):
+        try:
+            vg = _eval_expr(ast_g, env, deadline)
+            vp = _eval_expr(ast_p, env, deadline)
+        except (
+            _MathParseError,
+            ValueError,
+            OverflowError,
+            ZeroDivisionError,
+            RecursionError,
+        ):
+            continue
+        if abs(vg.imag) > _MATH_ABS_TOL or abs(vp.imag) > _MATH_ABS_TOL:
+            continue
+        if vp.real == 0.0:
+            if vg.real != 0.0:
+                return False
+            continue
+        if vg.real == 0.0:
+            return False
+        cur = vg.real / vp.real
+        if cur <= 0.0 or not math.isfinite(cur):
+            return False
+        if ratio is None:
+            ratio = cur
+        elif abs(cur - ratio) > _MATH_REL_TOL * max(abs(cur), abs(ratio)):
+            return False
+        matched += 1
+    return matched >= 4
+
+
+def _compare_inequalities(
+    g_ineq: tuple[list[str], list[str]],
+    p_ineq: tuple[list[str], list[str]],
+    deadline: float,
+) -> bool:
+    g_operands, g_ops = g_ineq
+    p_operands, p_ops = p_ineq
+    if len(g_ops) != len(p_ops):
+        return False
+    g_pairs = [
+        _canonicalize_ineq(g_operands[i], g_ops[i], g_operands[i + 1])
+        for i in range(len(g_ops))
+    ]
+    p_pairs = [
+        _canonicalize_ineq(p_operands[i], p_ops[i], p_operands[i + 1])
+        for i in range(len(p_ops))
+    ]
+
+    def _pairs_match(
+        lhs_pairs: list[tuple[str, bool]], rhs_pairs: list[tuple[str, bool]]
+    ) -> bool:
+        return all(
+            g_strict == p_strict and _inequalities_equivalent(g_diff, p_diff, deadline)
+            for (g_diff, g_strict), (p_diff, p_strict) in zip(lhs_pairs, rhs_pairs)
+        )
+
+    if _pairs_match(g_pairs, p_pairs):
+        return True
+    return len(g_pairs) > 1 and _pairs_match(g_pairs, list(reversed(p_pairs)))
+
+
+def _has_top_level_add_sub(s: str) -> bool:
+    """True when `s` contains a binary `+` or `-` at bracket/brace depth 0."""
+    depth = 0
+    seen_term = False
+    idx = 0
+    n = len(s)
+    while idx < n:
+        ch = s[idx]
+        if ch.isspace():
+            idx += 1
+            continue
+        if ch == "\\" and idx + 1 < n and s[idx + 1] in "{}":
+            depth += 1 if s[idx + 1] == "{" else -1
+            seen_term = True
+            idx += 2
+            continue
+        if ch in "([{":
+            depth += 1
+            seen_term = True
+        elif ch in ")]}":
+            depth -= 1
+            seen_term = True
+        elif depth == 0 and ch in "+-":
+            if seen_term and not (idx > 0 and s[idx - 1] in "eE"):
+                return True
+        else:
+            seen_term = True
+        idx += 1
+    return False
+
+
+def _expand_set_items(items: list[str]) -> list[str]:
+    """Expand any `\\pm` elements inside a set (e.g. `\\{1\\pm\\sqrt{5}, -2\\}`)."""
+    expanded: list[str] = []
+    for item in items:
+        variants = _expand_pm_variants(item)
+        if variants is not None:
+            expanded.extend(variants)
+        else:
+            expanded.append(item)
+    return expanded
+
+
 def _equations_equivalent(g_diff: str, p_diff: str, deadline: float) -> bool:
     """True when `g_diff = 0` and `p_diff = 0` represent the same equation (up to non-zero scale)."""
     if _exprs_equivalent(g_diff, p_diff, deadline) or _exprs_equivalent(
@@ -1542,8 +1830,8 @@ def _compare_sets(
 ) -> bool:
     if depth > _MATH_MAX_DEPTH:
         return False
-    g_unique = _dedupe_math_items(g_items, deadline, depth)
-    p_unique = _dedupe_math_items(p_items, deadline, depth)
+    g_unique = _dedupe_math_items(_expand_set_items(g_items), deadline, depth)
+    p_unique = _dedupe_math_items(_expand_set_items(p_items), deadline, depth)
     return _compare_unordered(g_unique, p_unique, deadline, depth)
 
 
@@ -1557,6 +1845,39 @@ def _compare_math_normalized(
     if _strip_ws(gold) == _strip_ws(pred):
         return True
 
+    # Handle leading membership prefixes like `x \in [-2, 7]` vs `[-2, 7]`.
+    g_in = _LEADING_IN_RE.match(gold)
+    p_in = _LEADING_IN_RE.match(pred)
+    if g_in and not p_in:
+        return _compare_math_normalized(
+            gold[g_in.end() :].strip(), pred, deadline, depth + 1
+        )
+    if p_in and not g_in:
+        return _compare_math_normalized(
+            gold, pred[p_in.end() :].strip(), deadline, depth + 1
+        )
+    if g_in and p_in:
+        if gold[0] != pred[0]:
+            return False
+        return _compare_math_normalized(
+            gold[g_in.end() :].strip(), pred[p_in.end() :].strip(), deadline, depth + 1
+        )
+
+    # Handle matrix/vector environments (`pmatrix`, `bmatrix`, `vmatrix`, etc.).
+    g_mat = _parse_matrix(gold)
+    p_mat = _parse_matrix(pred)
+    if g_mat is not None or p_mat is not None:
+        if g_mat is None or p_mat is None or len(g_mat) != len(p_mat):
+            return False
+        return all(
+            len(g_row) == len(p_row)
+            and all(
+                _compare_math_normalized(gc, pc, deadline, depth + 1)
+                for gc, pc in zip(g_row, p_row)
+            )
+            for g_row, p_row in zip(g_mat, p_mat)
+        )
+
     # Handle interval unions like `(-\infty, 0) \cup (1, \infty)`.
     gold_union = _split_top_level(gold, r"\cup")
     pred_union = _split_top_level(pred, r"\cup")
@@ -1567,9 +1888,17 @@ def _compare_math_normalized(
     p_cont = _parse_container(pred)
 
     # Expand `\pm` (including inside grouped arithmetic like `\frac{1\pm1}{2}`)
-    # when the expression itself is not already a container.
-    g_pm = _expand_pm_variants(gold) if g_cont is None else None
-    p_pm = _expand_pm_variants(pred) if p_cont is None else None
+    # when the expression itself is a single item (not a container or comma list).
+    g_pm = (
+        _expand_pm_variants(gold)
+        if g_cont is None and len(_split_top_level(gold, ",")) == 1
+        else None
+    )
+    p_pm = (
+        _expand_pm_variants(pred)
+        if p_cont is None and len(_split_top_level(pred, ",")) == 1
+        else None
+    )
     if g_pm is not None and p_pm is not None:
         return _compare_sets(g_pm, p_pm, deadline, depth + 1)
     if g_pm is not None or p_pm is not None:
@@ -1593,6 +1922,13 @@ def _compare_math_normalized(
     # remains a 2-tuple rather than collapsing into scalar `(1234)`.
     if g_cont is not None or p_cont is not None:
         if g_cont is None or p_cont is None:
+            set_cont = g_cont if g_cont is not None else p_cont
+            assert set_cont is not None
+            other = pred if g_cont is not None else gold
+            if set_cont[0] == "set":
+                other_list = _split_top_level(_strip_thousands(other), ",")
+                if len(other_list) >= 2:
+                    return _compare_sets(set_cont[1], other_list, deadline, depth + 1)
             return False
         g_kind, g_items = g_cont
         p_kind, p_items = p_cont
@@ -1613,10 +1949,14 @@ def _compare_math_normalized(
     if _strip_ws(g_clean) == _strip_ws(p_clean):
         return True
 
-    # Handle comma-separated answer lists like `1, 2` vs `2, 1`.
+    # Handle comma-separated answer lists like `1, 2` vs `2, 1` or `1\pm\sqrt{5}, -2`.
     g_list = _split_top_level(g_clean, ",")
     p_list = _split_top_level(p_clean, ",")
     if len(g_list) > 1 or len(p_list) > 1:
+        if any(_PM_CMD_RE.search(item) for item in g_list) or any(
+            _PM_CMD_RE.search(item) for item in p_list
+        ):
+            return _compare_sets(g_list, p_list, deadline, depth + 1)
         if len(g_list) != len(p_list):
             return False
         if all(
@@ -1625,6 +1965,14 @@ def _compare_math_normalized(
         ):
             return True
         return _compare_unordered(g_list, p_list, deadline, depth + 1)
+
+    # Handle inequalities BEFORE equations so `<=` / `>=` are not split on `=`.
+    g_ineq = _split_top_level_ineq(g_clean)
+    p_ineq = _split_top_level_ineq(p_clean)
+    if g_ineq is not None or p_ineq is not None:
+        if g_ineq is None or p_ineq is None:
+            return False
+        return _compare_inequalities(g_ineq, p_ineq, deadline)
 
     # Handle equations: `x = 5` vs `5` or `y = 2x + 1` vs `2x - y + 1 = 0`.
     g_eq = _split_top_level(g_clean, "=")
@@ -1638,18 +1986,54 @@ def _compare_math_normalized(
         p_diff = f"({p_eq[0]}) - ({p_eq[1]})"
         return _equations_equivalent(g_diff, p_diff, deadline)
 
+    # Handle base-subscripted integers (`4210_{5}` vs `4210_5` or bare `4210`).
+    g_base = _BASE_SUBSCRIPT_RE.match(g_clean)
+    p_base = _BASE_SUBSCRIPT_RE.match(p_clean)
+    if g_base is not None and p_base is not None:
+        g_digits, g_radix = g_base.group(1), g_base.group(2) or g_base.group(3)
+        p_digits, p_radix = p_base.group(1), p_base.group(2) or p_base.group(3)
+        return (
+            g_radix == p_radix
+            and len(g_digits) <= 100
+            and len(p_digits) <= 100
+            and int(g_digits) == int(p_digits)
+        )
+    if g_base is not None:
+        return _exprs_equivalent(g_base.group(1), p_clean, deadline)
+    if p_base is not None:
+        return _exprs_equivalent(g_clean, p_base.group(1), deadline)
+
     if _exprs_equivalent(g_clean, p_clean, deadline):
         return True
 
     # Standalone angle boundary: `45^\circ` matches bare `45` (while `\sin(90^\circ)`
-    # does not match `\sin(90)` because its `°` is inside the function call, and
-    # repeated markers like `1°°` do not strip down to `1`).
+    # does not match `\sin(90)` because its `°` is inside the function call, compound sums
+    # like `1 + 45^\circ` do not strip `°`, and repeated markers like `1°°` do not strip).
     if g_clean.endswith("°") != p_clean.endswith("°"):
-        return _exprs_equivalent(
-            g_clean.removesuffix("°").strip(),
-            p_clean.removesuffix("°").strip(),
-            deadline,
-        )
+        g_deg = g_clean.removesuffix("°").strip()
+        p_deg = p_clean.removesuffix("°").strip()
+        if (
+            not g_deg.endswith("°")
+            and not p_deg.endswith("°")
+            and not _has_top_level_add_sub(g_deg if g_clean.endswith("°") else p_deg)
+            and _exprs_equivalent(g_deg, p_deg, deadline)
+        ):
+            return True
+
+    # Standalone percentage boundary: `50\%` matches bare `50` (in addition to `0.5`,
+    # which already matched above via the postfix `%` operator), while compound sums
+    # like `1 + 50\%` and repeated markers like `50\%\%` do not strip `%`.
+    if g_clean.endswith("%") != p_clean.endswith("%"):
+        g_pct = g_clean.removesuffix("%").strip()
+        p_pct = p_clean.removesuffix("%").strip()
+        if (
+            not g_pct.endswith("%")
+            and not p_pct.endswith("%")
+            and not _has_top_level_add_sub(g_pct if g_clean.endswith("%") else p_pct)
+            and _exprs_equivalent(g_pct, p_pct, deadline)
+        ):
+            return True
+
     return False
 
 
