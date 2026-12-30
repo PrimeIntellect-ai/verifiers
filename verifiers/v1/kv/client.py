@@ -442,8 +442,8 @@ class KVTrainClient(TrainClient):
                     # (still bounded by vLLM's real max_model_len) so summarization
                     # succeeds cleanly before the session rotates to a fresh KV cache.
                     cur_max = sampling_params.get("max_tokens")
-                    if cur_max is None or (isinstance(cur_max, (int, float)) and int(cur_max) > 2048):
-                        sampling_params["max_tokens"] = 2048
+                    if cur_max is None or (isinstance(cur_max, (int, float)) and int(cur_max) > 6144):
+                        sampling_params["max_tokens"] = 6144
 
             # Call vLLM resumable session turn endpoint while marking agent GENERATING.
             # When `defer_program_commit=True`, keep `ctrl.state = "GENERATING"` until
