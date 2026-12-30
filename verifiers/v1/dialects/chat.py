@@ -267,6 +267,7 @@ class ChatStreamParser(StreamParser):
     )
     message_parts: dict[str, list[str]] = dataclass_field(default_factory=dict)
     tool_calls: dict[int, dict] = dataclass_field(default_factory=dict)
+    tool_names: dict[int, list[str]] = dataclass_field(default_factory=dict)
     tool_inputs: dict[int, list[str]] = dataclass_field(default_factory=dict)
     reasoning_details: list[dict] = dataclass_field(default_factory=list)
     reasoning_detail_parts: dict[int, tuple[str, list[str]]] = dataclass_field(
@@ -342,11 +343,12 @@ class ChatStreamParser(StreamParser):
                 if kind is None:
                     continue
                 slot["type"] = kind
-                native = slot.setdefault(kind, {"name": ""})
+                native = slot.setdefault(kind, {})
                 delta_native = tool_call.get(kind) or {}
-                for field in ("name", "namespace"):
-                    if delta_native.get(field):
-                        native[field] = delta_native[field]
+                if name := delta_native.get("name"):
+                    self.tool_names.setdefault(index, []).append(name)
+                if namespace := delta_native.get("namespace"):
+                    native["namespace"] = namespace
                 input_field = "input" if kind == "custom" else "arguments"
                 self.tool_inputs.setdefault(index, []).append(
                     delta_native.get(input_field) or ""
@@ -361,7 +363,9 @@ class ChatStreamParser(StreamParser):
         for index, parts in self.tool_inputs.items():
             call = self.tool_calls[index]
             input_field = "input" if call["type"] == "custom" else "arguments"
-            call[call["type"]][input_field] = "".join(parts)
+            native = call[call["type"]]
+            native["name"] = "".join(self.tool_names.get(index, ()))
+            native[input_field] = "".join(parts)
         tool_calls = [
             self.tool_calls[index]
             for index in sorted(self.tool_calls)
