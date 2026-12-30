@@ -1,45 +1,48 @@
+import hashlib
+import json
+import os
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
 import verifiers.v1 as vf
 
 DATASET = "willcb/rare-wiki-pages"
+MODEL = "sentence-transformers/all-MiniLM-L6-v2"
 
 
 class WikiSearchToolset(vf.Toolset[vf.SharedToolsetConfig]):
-    """Read-only search/view/read over the wiki corpus. The corpus + chroma index (expensive) are
-    built once in `setup`, in the server process. Every tool call is a read."""
+    """Read-only wiki tools sharing a corpus and MiniLM title index per server."""
 
     TOOL_PREFIX = "wiki"  # the model sees `wiki_search_pages` / `wiki_view_sections` / `wiki_read_section`
 
     async def setup(self) -> None:
-        import os
-        from pathlib import Path
-
-        # chromadb (via opentelemetry) imports protobuf-generated code predating protobuf 6.x;
-        # force the pure-Python impl so it imports next to a newer protobuf (e.g. vllm's).
-        os.environ.setdefault("PROTOCOL_BUFFERS_PYTHON_IMPLEMENTATION", "python")
-        import chromadb
+        import numpy as np
         from datasets import load_dataset
+        from fastembed import TextEmbedding
 
         rows = load_dataset(DATASET, split="train")
         self.pages = {
             r["id"]: {"title": r["title"], "content": r["content"]} for r in rows
         }
-        cache = os.environ.get(
-            "WIKI_SEARCH_CACHE", str(Path.home() / ".cache" / "wiki_search")
+
+        cache = Path(
+            os.environ.get("WIKI_SEARCH_CACHE", Path.home() / ".cache" / "wiki_search")
         )
-        col = chromadb.PersistentClient(
-            path=f"{cache}/chroma"
-        ).get_or_create_collection(
-            "wiki_titles"  # default local embedder (onnx MiniLM) — no API key
-        )
-        ids = list(self.pages)
-        have: set[str] = set()
-        for i in range(0, len(ids), 500):
-            have.update(col.get(ids=ids[i : i + 500]).get("ids", []))
-        missing = [pid for pid in ids if pid not in have]
-        for i in range(0, len(missing), 256):
-            batch = missing[i : i + 256]
-            col.upsert(ids=batch, documents=[self.pages[pid]["title"] for pid in batch])
-        self.collection = col
+        cache.mkdir(parents=True, exist_ok=True)
+        self.embedder = TextEmbedding(MODEL, cache_dir=str(cache))
+        self.page_ids = list(self.pages)
+        titles = [self.pages[pid]["title"] for pid in self.page_ids]
+        key = hashlib.sha256(json.dumps([MODEL, titles]).encode()).hexdigest()
+        index = cache / f"titles-{key}.npy"
+        if index.exists():
+            self.embeddings = np.load(index)
+        else:
+            self.embeddings = np.stack(list(self.embedder.embed(titles)))
+            # Workers can start together. Only publish a complete index.
+            with TemporaryDirectory(dir=cache) as tmp:
+                path = Path(tmp) / index.name
+                np.save(path, self.embeddings)
+                path.replace(index)
 
     @staticmethod
     def _norm(text: str) -> str:
@@ -50,11 +53,11 @@ class WikiSearchToolset(vf.Toolset[vf.SharedToolsetConfig]):
     def search_pages(self, query: str) -> list[dict]:
         """Search the wiki for the 10 most relevant pages (by title). Returns
         `[{page_id, title}, ...]` — pass a page_id to view_sections."""
-        result = self.collection.query(query_texts=[query], n_results=10)
-        return [
-            {"page_id": pid, "title": self.pages[pid]["title"]}
-            for pid in result["ids"][0]
-        ]
+        # MiniLM returns unit vectors. Exact cosine search is cheap for ~2,600 titles.
+        (vector,) = self.embedder.query_embed(query)
+        scores = self.embeddings @ vector
+        matches = [self.page_ids[i] for i in (-scores).argsort()[:10]]
+        return [{"page_id": pid, "title": self.pages[pid]["title"]} for pid in matches]
 
     @vf.tool
     def view_sections(self, page_id: str) -> list[dict]:
