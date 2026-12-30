@@ -511,7 +511,7 @@ class _WebSocket:
                 proxy_parts = proxy_status.split(" ", 2)
                 if len(proxy_parts) < 2 or not proxy_parts[1].startswith("2"):
                     raise ConnectionError(f"Proxy CONNECT failed: {proxy_status}")
-                if use_ssl:
+                if ssl_ctx is not None:
                     await asyncio.wait_for(
                         writer.start_tls(ssl_ctx, server_hostname=host),
                         timeout=max(0.1, deadline - time.monotonic()),
