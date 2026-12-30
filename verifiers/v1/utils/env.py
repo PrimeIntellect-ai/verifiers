@@ -7,6 +7,13 @@ from collections.abc import Mapping
 _TEMPLATE = re.compile(r"\$\{([^}:]+)(?::-(.*))?\}")
 
 
+def env_references(values: Mapping[str, str]) -> set[str]:
+    """Names that resolve_env would look up, without reading the host environment."""
+    return {
+        match[1] for value in values.values() if (match := _TEMPLATE.fullmatch(value))
+    }
+
+
 def resolve_env(values: Mapping[str, str]) -> dict[str, str]:
     """Expand whole-value ${VAR} or ${VAR:-default} templates, as Harbor does.
 

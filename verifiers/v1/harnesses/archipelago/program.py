@@ -18,14 +18,14 @@ from types import TracebackType
 from typing import Any, Self
 from uuid import uuid4
 
-import litellm  # ty: ignore[unresolved-import]
-from acp import (  # ty: ignore[unresolved-import]
+import litellm  # ty: ignore[import-not-found]
+from acp import (  # ty: ignore[import-not-found]
     PROTOCOL_VERSION,
     RequestError,
     run_agent,
     stdio_streams,
 )
-from acp.schema import (  # ty: ignore[unresolved-import]
+from acp.schema import (  # ty: ignore[import-not-found]
     AgentCapabilities,
     AgentMessageChunk,
     CloseSessionResponse,
@@ -38,46 +38,46 @@ from acp.schema import (  # ty: ignore[unresolved-import]
     SessionSystemPromptCapabilities,
     TextContentBlock,
 )
-from fastmcp import Client as FastMCPClient  # ty: ignore[unresolved-import]
-from litellm.completion_extras.litellm_responses_transformation.transformation import (  # ty: ignore[unresolved-import]
+from fastmcp import Client as FastMCPClient  # ty: ignore[import-not-found]
+from litellm.completion_extras.litellm_responses_transformation.transformation import (  # ty: ignore[import-not-found]
     OpenAiResponsesToChatCompletionStreamIterator as ResponsesStream,
 )
-from litellm.types.utils import (  # ty: ignore[unresolved-import]
+from litellm.types.utils import (  # ty: ignore[import-not-found]
     Delta,
     ModelResponseStream,
     StreamingChoices,
 )
-from loguru import logger as loguru_logger  # ty: ignore[unresolved-import]
+from loguru import logger as loguru_logger  # ty: ignore[import-not-found]
 from openai import APIError as OpenAIAPIError
-from runner.agents.models import (  # ty: ignore[unresolved-import]
+from runner.agents.models import (  # ty: ignore[import-not-found]
     AgentRunInput,
     AgentStatus,
 )
-from runner.agents.react_toolbelt_agent.main import (  # ty: ignore[unresolved-import]
+from runner.agents.react_toolbelt_agent.main import (  # ty: ignore[import-not-found]
     ReActAgent,
 )
-from runner.agents.react_toolbelt_agent.tools import (  # ty: ignore[unresolved-import]
+from runner.agents.react_toolbelt_agent.tools import (  # ty: ignore[import-not-found]
     MetaToolHandler,
 )
-from runner.utils import llm as runner_llm  # ty: ignore[unresolved-import]
-from runner.utils.decorators import (  # ty: ignore[unresolved-import]
+from runner.utils import llm as runner_llm  # ty: ignore[import-not-found]
+from runner.utils.decorators import (  # ty: ignore[import-not-found]
     llm_terminal_exceptions_ctx,
     mcp_servers_ctx,
 )
-from runner.utils.error import (  # ty: ignore[unresolved-import]
+from runner.utils.error import (  # ty: ignore[import-not-found]
     is_gateway_connection_error,
     is_system_error,
 )
-from runner.utils.file_staging import (  # ty: ignore[unresolved-import]
+from runner.utils.file_staging import (  # ty: ignore[import-not-found]
     TurnFileStagingError,
     stage_message_files,
 )
-from runner.utils.logging.terminal_error import (  # ty: ignore[unresolved-import]
+from runner.utils.logging.terminal_error import (  # ty: ignore[import-not-found]
     Budget,
     budget_exhausted,
 )
-from runner.utils.mcp import probe_gateway_health  # ty: ignore[unresolved-import]
-from runner.utils.sandbox_files import (  # ty: ignore[unresolved-import]
+from runner.utils.mcp import probe_gateway_health  # ty: ignore[import-not-found]
+from runner.utils.sandbox_files import (  # ty: ignore[import-not-found]
     SandboxUploadError,
 )
 

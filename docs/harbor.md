@@ -25,7 +25,7 @@ class TerminalBench2Taskset(
     pass
 ```
 
-`dataset` accepts a Harbor Hub ID such as `org/name@ref` (you can pin a tag, revision, or digest to keep the dataset fixed), or a bare `name@version` paired with `repo`, `registry_path`, or `registry_url` when loading from a custom registry. All of these settings live under `env.taskset`, including `tasks` for filtering specific task names.
+`dataset` accepts a Harbor Hub ID such as `org/name@ref` (you can pin a tag, revision, or digest to keep the dataset fixed), or a bare `name@version` paired with `repo`, `registry_path`, or `registry_url` when loading from a custom registry. `path` reads a local folder of Harbor tasks instead, with nothing downloaded: every folder under it that holds a `task.toml` is a task. All of these settings live under `env.taskset`, including `tasks` for filtering specific task names.
 
 Verifiers caches the downloaded export by the full dataset reference and registry settings under `~/.cache/harbor/verifiers-v2`. The first load after upgrading downloads a new copy. Older cache directories are left untouched. Pin a revision or digest if you need a reproducible export.
 
@@ -38,6 +38,19 @@ __all__ = ["TerminalBench2Taskset"]
 ```
 
 Harbor is a task-format adapter: its tasks work directly under `SingleAgentEnv`, `BestOfNEnv`, `AgenticJudgeEnv`, and other standard environments.
+
+## Host environment variables
+
+By default, Harbor tasks cannot read host variables through environment templates. When a task loads, Verifiers checks whole values such as `${DATA_REGION}` and `${DATA_REGION:-local}` in `[environment.env]`, `[verifier.env]`, and the active separate verifier's `[verifier.environment.env]`. If any name lacks approval, loading stops and lists the missing names. A default still requires approval because the host value takes precedence when present. Literal values and partial templates stay unchanged.
+
+Review the task and pin the dataset by digest before sharing host variables. Approve only names whose values every task you load may receive. Use `--env.taskset.allow-host-env DATA_REGION` with `vf-run` or `--taskset.allow-host-env DATA_REGION` with `vf-validate` and `vf-debug`. You can also set the list in your `vf-run` configuration file.
+
+```toml
+[env.taskset]
+allow_host_env = ["DATA_REGION"]
+```
+
+Evaluator settings such as `agent.scoring.env` and `harness.forward_env` retain their own behavior.
 
 ## Task images
 
@@ -135,7 +148,7 @@ api_key_var = "PRIME_API_KEY"
 reasoning_effort = "low"
 ```
 
-During scoring, `OPENAI_BASE_URL`, `OPENAI_API_BASE`, and `OPENAI_API_KEY` point to a temporary inference endpoint and token. Provider credentials and configured `headers` / `headers_from_env` stay on the host. These variables are blank during verifier setup, and the token is revoked when scoring finishes or fails. The endpoint is a framework connection, so it works with `allow = []` without allowing public internet access. Shared scoring, separate verifier environments, and `vf-validate`'s noop check use the same lifecycle.
+During scoring, `OPENAI_BASE_URL`, `OPENAI_API_BASE`, and `OPENAI_API_KEY` point to a temporary inference endpoint and token. The proxy keeps provider credentials and configured `headers` / `headers_from_env` on the host. A task can still receive a credential through an [approved host variable](#host-environment-variables), even under another name. The three judge variables are blank during verifier setup, and the token is revoked when scoring finishes or fails. The endpoint is a framework connection, so it works with `allow = []` without allowing public internet access. Shared scoring, separate verifier environments, and `vf-validate`'s noop check use the same lifecycle.
 
 The grader keeps its requested model unless `scoring.judge.model` is set. Only explicitly configured sampling fields override its requests; structured outputs, tool calls, and streaming responses retain the provider's format. Judge calls appear in `trace.info["judge_calls"]` and `trace.extra_usage`, separately from the solver's turns and token limits. Call failures and network-policy changes are recorded under `trace.info["scoring_diagnostics"]["judge"]`.
 
