@@ -1,0 +1,1349 @@
+"""Self-contained pure-Python LaTeX math parser and equivalence verifier.
+
+Covers standard math benchmark answers without external CAS dependencies:
+- Exact arbitrary-precision `Fraction` evaluation for rational/integer arithmetic
+- Deterministic signed multi-point complex evaluation for irrational & symbolic expressions
+- LaTeX normalization (fractions, shorthand `\\frac12`/`\\sqrt2`, mixed numbers, roots,
+  exponents, trig/inverse-trig, logs, factorials, binomials, floor/ceil/abs, degree markers,
+  percentages, currencies, recognized unit annotations)
+- Structural comparisons: intervals, `\\cup` unions, sets, tuples, `\\pm` pairs, comma lists,
+  and equations (including constant scalar multiples)
+"""
+
+from __future__ import annotations
+
+import cmath
+import math
+import re
+import time
+from decimal import Decimal, InvalidOperation
+from fractions import Fraction
+from typing import Any
+
+_MATH_MAX_EXACT_BITS = 4096
+_MATH_MAX_INPUT = 4096
+_MATH_MAX_DEPTH = 64
+_MATH_MAX_NODES = 400
+_MATH_PROBE_SEED = 0x5A17C3E1
+_MATH_PROBE_POINTS = 12
+_MATH_REL_TOL = 1e-6
+_MATH_ABS_TOL = 1e-9
+
+# Display / styling commands whose argument should be unwrapped directly.
+_UNWRAP_CMDS = frozenset(
+    {
+        "text",
+        "textbf",
+        "textit",
+        "textrm",
+        "textsf",
+        "texttt",
+        "mathrm",
+        "mathbf",
+        "mathit",
+        "mathcal",
+        "mathbb",
+        "mathfrak",
+        "mathsf",
+        "mathtt",
+        "operatorname",
+        "mbox",
+        "hbox",
+        "boxed",
+        "fbox",
+        "boldsymbol",
+        "bm",
+        "overline",
+        "underline",
+        "hat",
+        "tilde",
+        "bar",
+        "vec",
+        "pmod",
+        "pod",
+        "displaystyle",
+        "textstyle",
+        "scriptstyle",
+        "scriptscriptstyle",
+    }
+)
+
+# Spacing / sizing commands to drop completely.
+_DROP_CMDS = frozenset(
+    {
+        "left",
+        "right",
+        "big",
+        "Big",
+        "bigg",
+        "Bigg",
+        "bigl",
+        "bigr",
+        "Bigl",
+        "Bigr",
+        "biggl",
+        "biggr",
+        "Biggl",
+        "Biggr",
+        "quad",
+        "qquad",
+        "enspace",
+        "thinspace",
+        "medspace",
+        "thickspace",
+        "hspace",
+        "vspace",
+        "phantom",
+        "displaystyle",
+        "textstyle",
+        "scriptstyle",
+        "scriptscriptstyle",
+        "limits",
+        "nolimits",
+        "!",
+        ",",
+        ";",
+        ":",
+        " ",
+    }
+)
+
+_CONST_NAMES: dict[str, complex] = {
+    "pi": complex(math.pi),
+    "e": complex(math.e),
+    "i": 1j,
+    "infty": complex(math.inf),
+    "inf": complex(math.inf),
+    "infinity": complex(math.inf),
+}
+
+_UNARY_FUNCS: dict[str, str] = {
+    "sin": "sin",
+    "cos": "cos",
+    "tan": "tan",
+    "cot": "cot",
+    "sec": "sec",
+    "csc": "csc",
+    "arcsin": "asin",
+    "arccos": "acos",
+    "arctan": "atan",
+    "asin": "asin",
+    "acos": "acos",
+    "atan": "atan",
+    "sinh": "sinh",
+    "cosh": "cosh",
+    "tanh": "tanh",
+    "ln": "ln",
+    "log": "log10",
+    "lg": "log10",
+    "exp": "exp",
+    "sqrt": "sqrt",
+    "abs": "abs",
+    "floor": "floor",
+    "ceil": "ceil",
+}
+
+_GREEK_VARS = frozenset(
+    {
+        "alpha",
+        "beta",
+        "gamma",
+        "delta",
+        "epsilon",
+        "varepsilon",
+        "zeta",
+        "eta",
+        "theta",
+        "vartheta",
+        "iota",
+        "kappa",
+        "lambda",
+        "mu",
+        "nu",
+        "xi",
+        "rho",
+        "sigma",
+        "tau",
+        "upsilon",
+        "phi",
+        "varphi",
+        "chi",
+        "psi",
+        "omega",
+    }
+)
+
+_NON_MUL_CMDS = frozenset({"pm", "mp", "le", "ge", "ne", "cup", "rfloor", "rceil"})
+
+_UNIT_WORDS = (
+    r"(?:degrees?|deg|radians?|rad|meters?|metres?|centimeters?|centimetres?|"
+    r"millimeters?|millimetres?|kilometers?|kilometres?|cm|mm|km|kg|mg|lb|lbs|oz|"
+    r"feet|ft|inches?|miles?|mi|mph|km/h|m/s|"
+    r"seconds?|secs?|minutes?|mins?|hours?|hrs?|days?|weeks?|months?|years?|"
+    r"dollars?|cents?|percent|"
+    r"units?|square\s+units?|cubic\s+units?|sq\.?\s*units?)"
+)
+_TEXT_UNIT_WORDS = rf"(?:{_UNIT_WORDS}|m|g|s|in)"
+
+_SHORTHAND_FRAC_RE = re.compile(r"\\(?:d|t|c)?frac([0-9a-zA-Z])([0-9a-zA-Z])")
+_SHORTHAND_SQRT_RE = re.compile(r"\\sqrt([0-9a-zA-Z])")
+_THOUSANDS_RE = re.compile(r"(?<!\d)(\d{1,3}(?:,\d{3})+)(?!\d)")
+_CURRENCY_RE = re.compile(r"(?:\\\$|\$)")
+_PERCENT_CMD_RE = re.compile(r"\\%")
+_DEGREE_CMD_RE = re.compile(r"\^\s*\{\s*\\circ\s*\}|\^\s*\\circ")
+_LEADING_EQ_RE = re.compile(r"^[a-zA-Z]\s*=\s*")
+_TEXT_WRAPPER_RE = re.compile(r"\\(?:text|textrm|textbf|textit|mbox)\s*\{")
+_TEXT_UNIT_SUFFIX_RE = re.compile(
+    rf"(?<=[0-9)}}\]|%°])(?:\s|\\,|\\;|\\:|\\!|\\quad|\\qquad)*(?:\\text|\\mathrm|\\mbox|\\operatorname)\s*\{{\s*{_TEXT_UNIT_WORDS}\.?\s*\}}\s*$",
+    re.IGNORECASE,
+)
+_BARE_UNIT_SUFFIX_RE = re.compile(
+    rf"\s+{_UNIT_WORDS}\.?\s*$",
+    re.IGNORECASE,
+)
+
+_Expr = tuple[Any, ...]
+
+
+class _MathParseError(ValueError):
+    """Raised when a LaTeX math expression cannot be parsed or evaluated."""
+
+
+def _strip_tex_delimiters(text: str) -> str:
+    s = text.strip()
+    while True:
+        prev = s
+        if s.startswith("$$") and s.endswith("$$") and len(s) >= 4:
+            s = s[2:-2].strip()
+        elif s.startswith("$") and s.endswith("$") and len(s) >= 2:
+            s = s[1:-1].strip()
+        elif (
+            s.startswith(r"\(")
+            and s.endswith(r"\)")
+            and len(s) >= 4
+            or s.startswith(r"\[")
+            and s.endswith(r"\]")
+            and len(s) >= 4
+        ):
+            s = s[2:-2].strip()
+        if s == prev:
+            break
+    return s.rstrip(".").strip()
+
+
+def _unwrap_brace_group(text: str, pos: int) -> tuple[str, int]:
+    """Read a `{...}` group starting at `pos` (where `text[pos] == '{'`)."""
+    depth = 0
+    for idx in range(pos, len(text)):
+        ch = text[idx]
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return text[pos + 1 : idx], idx + 1
+    raise _MathParseError("unclosed brace group")
+
+
+def _normalize_latex(raw: str) -> str:
+    s = _strip_tex_delimiters(raw)
+    if not s or len(s) > _MATH_MAX_INPUT:
+        raise _MathParseError("empty or oversized expression")
+
+    # Replace unicode math symbols before scanning.
+    s = (
+        s.replace("−", "-")
+        .replace("–", "-")
+        .replace("—", "-")
+        .replace("×", r"\cdot ")
+        .replace("·", r"\cdot ")
+        .replace("÷", "/")
+        .replace("π", r"\pi ")
+        .replace("∞", r"\infty ")
+        .replace("√", r"\sqrt")
+        .replace("≤", r"\le ")
+        .replace("≥", r"\ge ")
+        .replace("±", r"\pm ")
+    )
+
+    # Strip recognized trailing unit annotations like `\text{ cm}` or ` meters`.
+    s = _TEXT_UNIT_SUFFIX_RE.sub("", s).strip()
+    s = _BARE_UNIT_SUFFIX_RE.sub("", s).strip()
+
+    # Strip currency markers (`$50` or `\$50`) and normalize `\%` -> `%`.
+    s = _CURRENCY_RE.sub("", s)
+    s = _PERCENT_CMD_RE.sub("%", s)
+    # Preserve degree markers as a postfix `°` operator so `\sin(90^\circ)` converts
+    # to radians during evaluation rather than colliding with `\sin(90)`.
+    s = _DEGREE_CMD_RE.sub("°", s)
+
+    # Expand shorthand `\frac12` -> `\frac{1}{2}` and `\sqrt2` -> `\sqrt{2}`.
+    s = _SHORTHAND_FRAC_RE.sub(r"\\frac{\1}{\2}", s)
+    s = _SHORTHAND_SQRT_RE.sub(r"\\sqrt{\1}", s)
+
+    # Normalize `\dfrac`, `\tfrac`, `\cfrac` -> `\frac`; `\dbinom`, `\tbinom` -> `\binom`.
+    s = re.sub(r"\\(?:d|t|c)frac\b", r"\\frac", s)
+    s = re.sub(r"\\(?:d|t)binom\b", r"\\binom", s)
+
+    # Replace `\cdot`, `\times`, `\ast` with `*` and `\div` with `/`.
+    s = re.sub(r"\\(?:cdot|times|ast)\b", " * ", s)
+    s = re.sub(r"\\div\b", " / ", s)
+
+    # Normalize `\langle`/`\rangle` and `\lvert`/`\rvert`.
+    s = re.sub(r"\\(?:l|r)vert\b", "|", s)
+    s = re.sub(r"\\langle\b", "(", s)
+    s = re.sub(r"\\rangle\b", ")", s)
+
+    # Unwrap styling commands (`\text{...}`, `\mathrm{...}`, `\boxed{...}`) and drop spacing/sizing.
+    out: list[str] = []
+    idx = 0
+    n = len(s)
+    while idx < n:
+        ch = s[idx]
+        if ch == "\\":
+            if idx + 1 >= n:
+                break
+            nxt = s[idx + 1]
+            if nxt in "{}$%&_":
+                if nxt in "{}":
+                    out.append("\\" + nxt)
+                idx += 2
+                continue
+            if nxt in "!,;: ":
+                out.append(" ")
+                idx += 2
+                continue
+            end = idx + 1
+            while end < n and s[end].isalpha():
+                end += 1
+            cmd = s[idx + 1 : end]
+            if cmd in _DROP_CMDS:
+                if cmd in {"hspace", "vspace", "phantom"}:
+                    j = end
+                    while j < n and s[j].isspace():
+                        j += 1
+                    if j < n and s[j] == "{":
+                        _, j = _unwrap_brace_group(s, j)
+                        idx = j
+                        continue
+                out.append(" ")
+                idx = end
+                continue
+            if cmd in _UNWRAP_CMDS:
+                j = end
+                while j < n and s[j].isspace():
+                    j += 1
+                if j < n and s[j] == "{":
+                    inner, j = _unwrap_brace_group(s, j)
+                    out.append(" ")
+                    out.append(inner)
+                    out.append(" ")
+                    idx = j
+                    continue
+                out.append(" ")
+                idx = end
+                continue
+            out.append("\\" + cmd)
+            idx = end
+            continue
+        out.append(ch)
+        idx += 1
+
+    return "".join(out).strip()
+
+
+def _strip_thousands(s: str) -> str:
+    """Strip thousands-separator commas (`1,234,567` -> `1234567`) on non-container expressions."""
+    return _THOUSANDS_RE.sub(lambda m: m.group(1).replace(",", ""), s)
+
+
+def _strip_ws(s: str) -> str:
+    return re.sub(r"\s+", "", s)
+
+
+class _Token:
+    __slots__ = ("kind", "value")
+
+    def __init__(self, kind: str, value: str) -> None:
+        self.kind = kind
+        self.value = value
+
+
+def _tokenize_math(s: str) -> list[_Token]:
+    tokens: list[_Token] = []
+    idx = 0
+    n = len(s)
+    while idx < n:
+        ch = s[idx]
+        if ch.isspace():
+            idx += 1
+            continue
+        if ch.isdigit() or (ch == "." and idx + 1 < n and s[idx + 1].isdigit()):
+            start = idx
+            seen_dot = ch == "."
+            idx += 1
+            while idx < n:
+                c = s[idx]
+                if c.isdigit():
+                    idx += 1
+                elif c == "." and not seen_dot:
+                    seen_dot = True
+                    idx += 1
+                else:
+                    break
+            if idx < n and s[idx] in "eE":
+                j = idx + 1
+                if j < n and s[j] in "+-":
+                    j += 1
+                if j < n and s[j].isdigit():
+                    while j < n and s[j].isdigit():
+                        j += 1
+                    idx = j
+            tokens.append(_Token("NUM", s[start:idx]))
+            continue
+        if ch == "\\":
+            if idx + 1 < n and s[idx + 1] in "{}":
+                tokens.append(_Token("SETBRACE", s[idx + 1]))
+                idx += 2
+                continue
+            end = idx + 1
+            while end < n and s[end].isalpha():
+                end += 1
+            cmd = s[idx + 1 : end]
+            if not cmd:
+                raise _MathParseError(f"bare backslash at {idx}")
+            tokens.append(_Token("CMD", cmd))
+            idx = end
+            continue
+        if ch.isalpha():
+            start = idx
+            while idx < n and s[idx].isalpha():
+                idx += 1
+            word = s[start:idx]
+            low = word.lower()
+            if low in _UNARY_FUNCS or low in _CONST_NAMES or low in {"inf", "nan"}:
+                tokens.append(_Token("WORD", low))
+            else:
+                for letter in word:
+                    tokens.append(_Token("VAR", letter))
+            continue
+        if ch in "+-*/^_(),[]{}|%!=":
+            tokens.append(_Token(ch, ch))
+            idx += 1
+            continue
+        if ch == "°":
+            tokens.append(_Token("DEG", "°"))
+            idx += 1
+            continue
+        raise _MathParseError(f"unexpected character {ch!r}")
+    tokens.append(_Token("EOF", ""))
+    return tokens
+
+
+class _MathParser:
+    def __init__(self, tokens: list[_Token], deadline: float) -> None:
+        self.tokens = tokens
+        self.pos = 0
+        self.deadline = deadline
+        self.nodes = 0
+
+    def _tick(self, depth: int) -> None:
+        if depth > _MATH_MAX_DEPTH:
+            raise _MathParseError("expression too deeply nested")
+        self.nodes += 1
+        if self.nodes > _MATH_MAX_NODES:
+            raise _MathParseError("expression too large")
+        if time.monotonic() > self.deadline:
+            raise _MathParseError("timeout")
+
+    def peek(self, offset: int = 0) -> _Token:
+        idx = self.pos + offset
+        if idx >= len(self.tokens):
+            return self.tokens[-1]
+        return self.tokens[idx]
+
+    def consume(self, expected: str | None = None) -> _Token:
+        tok = self.peek()
+        if expected is not None and tok.kind != expected:
+            raise _MathParseError(f"expected {expected!r}, got {tok.kind!r}")
+        self.pos += 1
+        return tok
+
+    def parse(self) -> _Expr:
+        expr = self.parse_add(0)
+        if self.peek().kind != "EOF":
+            raise _MathParseError(f"trailing token {self.peek().value!r}")
+        return expr
+
+    def parse_add(self, depth: int) -> _Expr:
+        self._tick(depth)
+        left = self.parse_mul(depth + 1)
+        while self.peek().kind in ("+", "-"):
+            self._tick(depth)
+            op = self.consume().kind
+            right = self.parse_mul(depth + 1)
+            left = (op, left, right)
+        return left
+
+    def _starts_implicit_mul(self, tok: _Token) -> bool:
+        if tok.kind in ("NUM", "VAR", "WORD", "(", "{"):
+            return True
+        return tok.kind == "CMD" and tok.value not in _NON_MUL_CMDS
+
+    def parse_mul(self, depth: int) -> _Expr:
+        self._tick(depth)
+        left = self.parse_unary(depth + 1)
+        while True:
+            tok = self.peek()
+            if tok.kind in ("*", "/"):
+                self._tick(depth)
+                op = self.consume().kind
+                right = self.parse_unary(depth + 1)
+                left = (op, left, right)
+            elif self._starts_implicit_mul(tok):
+                self._tick(depth)
+                # Mixed numbers like `2 \frac{1}{3}` or `-2 \frac{1}{3}` mean `±(2 + 1/3)`
+                # when a bare integer precedes a purely numeric positive fraction.
+                if tok.kind == "CMD" and tok.value == "frac":
+                    right = self.parse_power(depth + 1)
+                    is_num_frac = (
+                        right[0] == "/"
+                        and right[1][0] == "num"
+                        and right[2][0] == "num"
+                        and right[1][1] > 0
+                        and right[2][1] > 0
+                    )
+                    if is_num_frac and left[0] == "num" and left[1].is_integer():
+                        left = ("+", left, right)
+                    elif (
+                        is_num_frac
+                        and left[0] == "neg"
+                        and left[1][0] == "num"
+                        and left[1][1].is_integer()
+                    ):
+                        left = ("neg", ("+", left[1], right))
+                    else:
+                        left = ("*", left, right)
+                else:
+                    right = self.parse_power(depth + 1)
+                    left = ("*", left, right)
+            else:
+                break
+        return left
+
+    def parse_unary(self, depth: int) -> _Expr:
+        self._tick(depth)
+        tok = self.peek()
+        if tok.kind == "+":
+            self.consume()
+            return self.parse_unary(depth + 1)
+        if tok.kind == "-":
+            self.consume()
+            return ("neg", self.parse_unary(depth + 1))
+        return self.parse_power(depth + 1)
+
+    def parse_power(self, depth: int) -> _Expr:
+        self._tick(depth)
+        base = self.parse_postfix(depth + 1)
+        if self.peek().kind == "^":
+            self.consume()
+            exp = self.parse_unary(depth + 1)
+            return ("^", base, exp)
+        return base
+
+    def parse_postfix(self, depth: int) -> _Expr:
+        self._tick(depth)
+        node = self.parse_atom(depth + 1)
+        cur_depth = depth
+        while True:
+            tok = self.peek()
+            if tok.kind == "!":
+                cur_depth += 1
+                self._tick(cur_depth)
+                self.consume()
+                node = ("fact", node)
+            elif tok.kind == "%":
+                cur_depth += 1
+                self._tick(cur_depth)
+                self.consume()
+                node = ("/", node, ("num", 100.0, "100"))
+            elif tok.kind == "DEG":
+                cur_depth += 1
+                self._tick(cur_depth)
+                self.consume()
+                node = ("*", node, ("/", ("const", "pi"), ("num", 180.0, "180")))
+            else:
+                break
+        return node
+
+    def _parse_group_or_atom(self, depth: int) -> _Expr:
+        self._tick(depth)
+        if self.peek().kind == "{":
+            self.consume("{")
+            inner = self.parse_add(depth + 1)
+            self.consume("}")
+            return inner
+        return self.parse_atom(depth + 1)
+
+    def _parse_func_call(self, fname: str, depth: int) -> _Expr:
+        self._tick(depth)
+        base_expr: _Expr | None = None
+        if fname in {"log10", "ln"} and self.peek().kind == "_":
+            self.consume("_")
+            base_expr = self._parse_group_or_atom(depth + 1)
+
+        power_expr: _Expr | None = None
+        if self.peek().kind == "^":
+            self.consume("^")
+            power_expr = self._parse_group_or_atom(depth + 1)
+
+        if self.peek().kind == "(":
+            self.consume("(")
+            arg = self.parse_add(depth + 1)
+            self.consume(")")
+        elif self.peek().kind == "{":
+            self.consume("{")
+            arg = self.parse_add(depth + 1)
+            self.consume("}")
+        else:
+            arg = self.parse_power(depth + 1)
+
+        if base_expr is not None:
+            call: _Expr = ("logbase", arg, base_expr)
+        else:
+            call = ("func", fname, arg)
+
+        if power_expr is not None:
+            if (
+                fname in {"sin", "cos", "tan"}
+                and power_expr[0] == "neg"
+                and power_expr[1][0] == "num"
+                and power_expr[1][1] == 1.0
+            ):
+                return ("func", "a" + fname, arg)
+            return ("^", call, power_expr)
+        return call
+
+    def parse_atom(self, depth: int) -> _Expr:
+        self._tick(depth)
+        tok = self.peek()
+        if tok.kind == "NUM":
+            self.consume()
+            return ("num", float(tok.value), tok.value)
+        if tok.kind == "VAR":
+            self.consume()
+            name = tok.value
+            if self.peek().kind == "_":
+                self.consume("_")
+                if self.peek().kind == "{":
+                    self.consume("{")
+                    parts: list[str] = []
+                    while self.peek().kind not in ("}", "EOF"):
+                        parts.append(self.consume().value)
+                    self.consume("}")
+                    name = f"{name}_{''.join(parts)}"
+                else:
+                    name = f"{name}_{self.consume().value}"
+            if name in _CONST_NAMES:
+                return ("const", name)
+            return ("var", name)
+        if tok.kind == "WORD":
+            self.consume()
+            if tok.value in _CONST_NAMES:
+                return ("const", tok.value)
+            if tok.value in _UNARY_FUNCS:
+                return self._parse_func_call(_UNARY_FUNCS[tok.value], depth + 1)
+            raise _MathParseError(f"unknown word {tok.value!r}")
+        if tok.kind == "CMD":
+            cmd = self.consume().value
+            if cmd == "frac":
+                num = self._parse_group_or_atom(depth + 1)
+                den = self._parse_group_or_atom(depth + 1)
+                return ("/", num, den)
+            if cmd == "binom":
+                n_expr = self._parse_group_or_atom(depth + 1)
+                k_expr = self._parse_group_or_atom(depth + 1)
+                return ("binom", n_expr, k_expr)
+            if cmd == "sqrt":
+                if self.peek().kind == "[":
+                    self.consume("[")
+                    root_n = self.parse_add(depth + 1)
+                    self.consume("]")
+                    rad = self._parse_group_or_atom(depth + 1)
+                    return ("nthroot", rad, root_n)
+                rad = self._parse_group_or_atom(depth + 1)
+                return ("func", "sqrt", rad)
+            if cmd == "lfloor":
+                inner = self.parse_add(depth + 1)
+                end_tok = self.consume("CMD")
+                if end_tok.value != "rfloor":
+                    raise _MathParseError("expected \\rfloor")
+                return ("func", "floor", inner)
+            if cmd == "lceil":
+                inner = self.parse_add(depth + 1)
+                end_tok = self.consume("CMD")
+                if end_tok.value != "rceil":
+                    raise _MathParseError("expected \\rceil")
+                return ("func", "ceil", inner)
+            if cmd in _CONST_NAMES:
+                return ("const", cmd)
+            if cmd in _UNARY_FUNCS:
+                return self._parse_func_call(_UNARY_FUNCS[cmd], depth + 1)
+            if cmd in _GREEK_VARS:
+                return ("var", cmd)
+            raise _MathParseError(f"unsupported command \\{cmd}")
+        if tok.kind == "(":
+            self.consume("(")
+            inner = self.parse_add(depth + 1)
+            self.consume(")")
+            return inner
+        if tok.kind == "[":
+            self.consume("[")
+            inner = self.parse_add(depth + 1)
+            self.consume("]")
+            return inner
+        if tok.kind == "{":
+            self.consume("{")
+            inner = self.parse_add(depth + 1)
+            self.consume("}")
+            return inner
+        if tok.kind == "|":
+            self.consume("|")
+            inner = self.parse_add(depth + 1)
+            self.consume("|")
+            return ("func", "abs", inner)
+        raise _MathParseError(f"unexpected token {tok.kind!r} ({tok.value!r})")
+
+
+def _collect_vars_and_imag(node: _Expr, out: set[str]) -> bool:
+    has_imag = False
+    stack: list[_Expr] = [node]
+    while stack:
+        cur = stack.pop()
+        tag = cur[0]
+        if tag == "var":
+            out.add(cur[1])
+        elif tag == "const" and cur[1] == "i":
+            has_imag = True
+        elif tag in ("neg", "fact"):
+            stack.append(cur[1])
+        elif tag == "func":
+            stack.append(cur[2])
+        elif tag in ("+", "-", "*", "/", "^", "binom", "nthroot", "logbase"):
+            stack.append(cur[1])
+            stack.append(cur[2])
+    return has_imag
+
+
+def _eval_expr(node: _Expr, env: dict[str, complex], deadline: float) -> complex:
+    if time.monotonic() > deadline:
+        raise _MathParseError("evaluation timeout")
+    tag = node[0]
+    if tag == "num":
+        return complex(node[1])
+    if tag == "const":
+        return _CONST_NAMES[node[1]]
+    if tag == "var":
+        return env[node[1]]
+    if tag == "neg":
+        return -_eval_expr(node[1], env, deadline)
+    if tag == "fact":
+        val = _eval_expr(node[1], env, deadline)
+        if abs(val.imag) > 1e-9 or val.real < 0 or val.real > 170:
+            raise _MathParseError("factorial out of domain")
+        rounded = round(val.real)
+        if abs(val.real - rounded) > 1e-9:
+            return complex(math.gamma(val.real + 1.0))
+        return complex(float(math.factorial(rounded)))
+    if tag == "+":
+        return _eval_expr(node[1], env, deadline) + _eval_expr(node[2], env, deadline)
+    if tag == "-":
+        return _eval_expr(node[1], env, deadline) - _eval_expr(node[2], env, deadline)
+    if tag == "*":
+        return _eval_expr(node[1], env, deadline) * _eval_expr(node[2], env, deadline)
+    if tag == "/":
+        num = _eval_expr(node[1], env, deadline)
+        den = _eval_expr(node[2], env, deadline)
+        if den == 0:
+            raise _MathParseError("division by zero")
+        return num / den
+    if tag == "^":
+        base = _eval_expr(node[1], env, deadline)
+        exp = _eval_expr(node[2], env, deadline)
+        if abs(exp.real) > 1000 or abs(exp.imag) > 1000:
+            raise _MathParseError("exponent too large")
+        if base == 0 and exp.real < 0:
+            raise _MathParseError("zero to negative power")
+        if (
+            abs(base.imag) < 1e-12
+            and abs(exp.imag) < 1e-12
+            and base.real < 0
+            and abs(exp.real - round(exp.real)) < 1e-12
+        ):
+            return complex(base.real ** round(exp.real))
+        return base**exp
+    if tag == "nthroot":
+        rad = _eval_expr(node[1], env, deadline)
+        root_n = _eval_expr(node[2], env, deadline)
+        if root_n == 0:
+            raise _MathParseError("zeroth root")
+        if (
+            abs(rad.imag) < 1e-12
+            and abs(root_n.imag) < 1e-12
+            and rad.real < 0
+            and abs(root_n.real - round(root_n.real)) < 1e-12
+            and round(root_n.real) % 2 == 1
+        ):
+            return complex(-((-rad.real) ** (1.0 / root_n.real)))
+        return rad ** (1.0 / root_n)
+    if tag == "binom":
+        n_val = _eval_expr(node[1], env, deadline)
+        k_val = _eval_expr(node[2], env, deadline)
+        if (
+            abs(n_val.imag) > 1e-9
+            or abs(k_val.imag) > 1e-9
+            or n_val.real > 170
+            or k_val.real < 0
+            or k_val.real > n_val.real
+        ):
+            raise _MathParseError("binom out of domain")
+        ni, ki = round(n_val.real), round(k_val.real)
+        if abs(n_val.real - ni) > 1e-9 or abs(k_val.real - ki) > 1e-9:
+            raise _MathParseError("non-integer binom")
+        return complex(float(math.comb(ni, ki)))
+    if tag == "logbase":
+        arg = _eval_expr(node[1], env, deadline)
+        base = _eval_expr(node[2], env, deadline)
+        if arg == 0 or base in (0, 1):
+            raise _MathParseError("invalid log argument")
+        return cmath.log(arg) / cmath.log(base)
+    if tag == "func":
+        fname = node[1]
+        arg = _eval_expr(node[2], env, deadline)
+        if fname == "sin":
+            return cmath.sin(arg)
+        if fname == "cos":
+            return cmath.cos(arg)
+        if fname == "tan":
+            return cmath.tan(arg)
+        if fname == "cot":
+            t = cmath.tan(arg)
+            if t == 0:
+                raise _MathParseError("cot pole")
+            return 1.0 / t
+        if fname == "sec":
+            c = cmath.cos(arg)
+            if c == 0:
+                raise _MathParseError("sec pole")
+            return 1.0 / c
+        if fname == "csc":
+            s = cmath.sin(arg)
+            if s == 0:
+                raise _MathParseError("csc pole")
+            return 1.0 / s
+        if fname == "asin":
+            return cmath.asin(arg)
+        if fname == "acos":
+            return cmath.acos(arg)
+        if fname == "atan":
+            return cmath.atan(arg)
+        if fname == "sinh":
+            return cmath.sinh(arg)
+        if fname == "cosh":
+            return cmath.cosh(arg)
+        if fname == "tanh":
+            return cmath.tanh(arg)
+        if fname == "ln":
+            if arg == 0:
+                raise _MathParseError("ln(0)")
+            return cmath.log(arg)
+        if fname == "log10":
+            if arg == 0:
+                raise _MathParseError("log(0)")
+            return cmath.log10(arg)
+        if fname == "exp":
+            if arg.real > 700:
+                raise _MathParseError("exp overflow")
+            return cmath.exp(arg)
+        if fname == "sqrt":
+            return cmath.sqrt(arg)
+        if fname == "abs":
+            return complex(abs(arg))
+        if fname == "floor":
+            if abs(arg.imag) > 1e-9:
+                raise _MathParseError("complex floor")
+            return complex(math.floor(arg.real))
+        if fname == "ceil":
+            if abs(arg.imag) > 1e-9:
+                raise _MathParseError("complex ceil")
+            return complex(math.ceil(arg.real))
+    raise _MathParseError(f"cannot evaluate node {tag!r}")
+
+
+def _complex_close(a: complex, b: complex) -> bool:
+    if cmath.isnan(a) or cmath.isnan(b):
+        return False
+    if cmath.isinf(a) or cmath.isinf(b):
+        return a == b
+    return abs(a - b) <= max(_MATH_ABS_TOL, _MATH_REL_TOL * max(abs(a), abs(b)))
+
+
+def _parse_expr(norm: str, deadline: float) -> _Expr:
+    tokens = _tokenize_math(_strip_thousands(norm))
+    return _MathParser(tokens, deadline).parse()
+
+
+def _exact_fits(val: Fraction) -> bool:
+    return (
+        val.numerator.bit_length() <= _MATH_MAX_EXACT_BITS
+        and val.denominator.bit_length() <= _MATH_MAX_EXACT_BITS
+    )
+
+
+def _eval_exact(node: _Expr, deadline: float) -> Fraction | None:
+    """Evaluate a pure rational expression with bounded exact precision, or return None."""
+    if time.monotonic() > deadline:
+        raise _MathParseError("evaluation timeout")
+    tag = node[0]
+    if tag == "num":
+        try:
+            decimal_value = Decimal(node[2])
+        except (InvalidOperation, ValueError):
+            return None
+        _, digits, exponent = decimal_value.as_tuple()
+        if (
+            not isinstance(exponent, int)
+            or 4 * (len(digits) + abs(exponent)) > _MATH_MAX_EXACT_BITS
+        ):
+            return None
+        val = Fraction(decimal_value)
+        return val if _exact_fits(val) else None
+    if tag == "neg":
+        val = _eval_exact(node[1], deadline)
+        return None if val is None else -val
+    if tag == "+":
+        a, b = _eval_exact(node[1], deadline), _eval_exact(node[2], deadline)
+        if a is None or b is None:
+            return None
+        res = a + b
+        return res if _exact_fits(res) else None
+    if tag == "-":
+        a, b = _eval_exact(node[1], deadline), _eval_exact(node[2], deadline)
+        if a is None or b is None:
+            return None
+        res = a - b
+        return res if _exact_fits(res) else None
+    if tag == "*":
+        a, b = _eval_exact(node[1], deadline), _eval_exact(node[2], deadline)
+        if a is None or b is None:
+            return None
+        res = a * b
+        return res if _exact_fits(res) else None
+    if tag == "/":
+        a, b = _eval_exact(node[1], deadline), _eval_exact(node[2], deadline)
+        if a is None or b is None:
+            return None
+        if b == 0:
+            raise _MathParseError("division by zero")
+        res = a / b
+        return res if _exact_fits(res) else None
+    if tag == "^":
+        a, b = _eval_exact(node[1], deadline), _eval_exact(node[2], deadline)
+        if a is None or b is None or b.denominator != 1 or abs(b.numerator) > 1000:
+            return None
+        if a == 0 and b.numerator < 0:
+            raise _MathParseError("zero to negative power")
+        exp = abs(b.numerator)
+        if (
+            max(a.numerator.bit_length(), a.denominator.bit_length()) * exp
+            > _MATH_MAX_EXACT_BITS
+        ):
+            return None
+        return a**b.numerator
+    if tag == "fact":
+        val = _eval_exact(node[1], deadline)
+        if (
+            val is None
+            or val.denominator != 1
+            or val.numerator < 0
+            or val.numerator > 400
+        ):
+            return None
+        return Fraction(math.factorial(val.numerator))
+    if tag == "binom":
+        nv, kv = _eval_exact(node[1], deadline), _eval_exact(node[2], deadline)
+        if (
+            nv is None
+            or kv is None
+            or nv.denominator != 1
+            or kv.denominator != 1
+            or nv.numerator > 1000
+            or kv.numerator < 0
+            or kv.numerator > nv.numerator
+        ):
+            return None
+        res = Fraction(math.comb(nv.numerator, kv.numerator))
+        return res if _exact_fits(res) else None
+    if tag == "func" and node[1] in {"abs", "floor", "ceil"}:
+        val = _eval_exact(node[2], deadline)
+        if val is None:
+            return None
+        if node[1] == "abs":
+            return abs(val)
+        if node[1] == "floor":
+            return Fraction(math.floor(val))
+        return Fraction(math.ceil(val))
+    return None
+
+
+def _next_probe_value(state: int, *, negative: bool) -> tuple[int, complex]:
+    state = (state * 1664525 + 1013904223) & 0xFFFFFFFF
+    mag = 0.37 + (state / 0xFFFFFFFF) * 4.0
+    return state, complex(-mag if negative else mag)
+
+
+def _exprs_equivalent(a_norm: str, b_norm: str, deadline: float) -> bool:
+    try:
+        ast_a = _parse_expr(a_norm, deadline)
+        ast_b = _parse_expr(b_norm, deadline)
+    except (_MathParseError, ValueError, OverflowError, RecursionError):
+        return False
+
+    vars_a: set[str] = set()
+    vars_b: set[str] = set()
+    has_imag = _collect_vars_and_imag(ast_a, vars_a) | _collect_vars_and_imag(
+        ast_b, vars_b
+    )
+    all_vars = sorted(vars_a | vars_b)
+
+    if not all_vars:
+        try:
+            exact_a = _eval_exact(ast_a, deadline)
+            exact_b = _eval_exact(ast_b, deadline)
+        except (
+            _MathParseError,
+            ValueError,
+            OverflowError,
+            ZeroDivisionError,
+            RecursionError,
+        ):
+            return False
+        if exact_a is not None and exact_b is not None:
+            if exact_a == exact_b:
+                return True
+            if exact_a.denominator == 1 and exact_b.denominator == 1:
+                return False
+        try:
+            val_a = _eval_expr(ast_a, {}, deadline)
+            val_b = _eval_expr(ast_b, {}, deadline)
+        except (
+            _MathParseError,
+            ValueError,
+            OverflowError,
+            ZeroDivisionError,
+            RecursionError,
+        ):
+            return False
+        return _complex_close(val_a, val_b)
+
+    # Probe both negative and positive non-integer reals so branch-sensitive
+    # mismatches like `x` vs `\sqrt{x^2}` are rejected while skipping domain errors
+    # (and real-expression probes where both sides leave the real domain, e.g.
+    # `\sqrt{x^3}` vs `x^{3/2}` at `x < 0`).
+    state = _MATH_PROBE_SEED
+    matched = 0
+    for step in range(_MATH_PROBE_POINTS * 2):
+        env: dict[str, complex] = {}
+        # Alternate all-positive probes with mixed/negative probes so multi-variable
+        # real-domain identities like `\sqrt{x^3} + \sqrt{y^3}` have enough valid points.
+        use_negative_pattern = step % 2 == 1
+        for var_idx, var in enumerate(all_vars):
+            neg = use_negative_pattern and (((step // 2) + var_idx) % 2 == 0)
+            state, val = _next_probe_value(state, negative=neg)
+            env[var] = val
+        try:
+            val_a = _eval_expr(ast_a, env, deadline)
+            val_b = _eval_expr(ast_b, env, deadline)
+        except (
+            _MathParseError,
+            ValueError,
+            OverflowError,
+            ZeroDivisionError,
+            RecursionError,
+        ):
+            continue
+        if (
+            not has_imag
+            and abs(val_a.imag) > _MATH_ABS_TOL
+            and abs(val_b.imag) > _MATH_ABS_TOL
+        ):
+            continue
+        if not _complex_close(val_a, val_b):
+            return False
+        matched += 1
+        if matched >= _MATH_PROBE_POINTS:
+            return True
+    return matched >= 4
+
+
+def _split_top_level(s: str, sep: str) -> list[str]:
+    """Split `s` on `sep` only at depth 0 of `()`, `[]`, `{}`."""
+    parts: list[str] = []
+    depth = 0
+    start = 0
+    idx = 0
+    n = len(s)
+    sep_len = len(sep)
+    while idx < n:
+        ch = s[idx]
+        if ch == "\\" and idx + 1 < n and s[idx + 1] in "{}":
+            depth += 1 if s[idx + 1] == "{" else -1
+            idx += 2
+            continue
+        if ch in "([{":
+            depth += 1
+        elif ch in ")]}":
+            depth -= 1
+        elif depth == 0 and s[idx : idx + sep_len] == sep:
+            parts.append(s[start:idx].strip())
+            start = idx + sep_len
+            idx += sep_len
+            continue
+        idx += 1
+    parts.append(s[start:].strip())
+    return parts
+
+
+def _is_single_wrapped(s: str) -> bool:
+    """True if `s[0]` matches `s[-1]` without closing earlier."""
+    depth = 0
+    for idx, ch in enumerate(s):
+        if ch in "([{":
+            depth += 1
+        elif ch in ")]}":
+            depth -= 1
+            if depth == 0 and idx < len(s) - 1:
+                return False
+    return depth == 0
+
+
+def _parse_container(norm: str) -> tuple[str, list[str]] | None:
+    """Detect set `\\{a, b\\}`, tuple `(a, b)`, or interval `[a, b)` / `(a, b]` / `[a, b]`."""
+    if norm.startswith(r"\{") and norm.endswith(r"\}"):
+        inner = norm[2:-2].strip()
+        items = _split_top_level(inner, ",") if inner else []
+        return ("set", items)
+    if (
+        len(norm) >= 2
+        and norm[0] in "(["
+        and norm[-1] in ")]"
+        and _is_single_wrapped(norm)
+    ):
+        inner = norm[1:-1].strip()
+        items = _split_top_level(inner, ",")
+        if len(items) >= 2:
+            return (f"seq:{norm[0]}{norm[-1]}", items)
+    return None
+
+
+def _equations_equivalent(g_diff: str, p_diff: str, deadline: float) -> bool:
+    """True when `g_diff = 0` and `p_diff = 0` represent the same equation (up to non-zero scale)."""
+    if _exprs_equivalent(g_diff, p_diff, deadline) or _exprs_equivalent(
+        g_diff, f"-({p_diff})", deadline
+    ):
+        return True
+    try:
+        ast_g = _parse_expr(g_diff, deadline)
+        ast_p = _parse_expr(p_diff, deadline)
+    except (_MathParseError, ValueError, OverflowError, RecursionError):
+        return False
+    vars_g: set[str] = set()
+    vars_p: set[str] = set()
+    has_imag = _collect_vars_and_imag(ast_g, vars_g) | _collect_vars_and_imag(
+        ast_p, vars_p
+    )
+    all_vars = sorted(vars_g | vars_p)
+    if not all_vars:
+        return False
+    state = _MATH_PROBE_SEED
+    ratio: complex | None = None
+    matched = 0
+    for step in range(_MATH_PROBE_POINTS * 2):
+        env: dict[str, complex] = {}
+        use_negative_pattern = step % 2 == 1
+        for var_idx, var in enumerate(all_vars):
+            neg = use_negative_pattern and (((step // 2) + var_idx) % 2 == 0)
+            state, val = _next_probe_value(state, negative=neg)
+            env[var] = val
+        try:
+            vg = _eval_expr(ast_g, env, deadline)
+            vp = _eval_expr(ast_p, env, deadline)
+        except (
+            _MathParseError,
+            ValueError,
+            OverflowError,
+            ZeroDivisionError,
+            RecursionError,
+        ):
+            continue
+        if (
+            not has_imag
+            and abs(vg.imag) > _MATH_ABS_TOL
+            and abs(vp.imag) > _MATH_ABS_TOL
+        ):
+            continue
+        if abs(vp) < _MATH_ABS_TOL:
+            if abs(vg) >= _MATH_ABS_TOL:
+                return False
+            continue
+        cur = vg / vp
+        if abs(cur) < _MATH_ABS_TOL:
+            return False
+        if ratio is None:
+            ratio = cur
+        elif not _complex_close(cur, ratio):
+            return False
+        matched += 1
+        if matched >= _MATH_PROBE_POINTS:
+            return True
+    return matched >= 4
+
+
+def _compare_unordered(g_items: list[str], p_items: list[str], deadline: float) -> bool:
+    if len(g_items) != len(p_items):
+        return False
+    used = [False] * len(p_items)
+    for gi in g_items:
+        for idx, pi in enumerate(p_items):
+            if not used[idx] and _compare_math_normalized(gi, pi, deadline):
+                used[idx] = True
+                break
+        else:
+            return False
+    return True
+
+
+def _compare_math_normalized(gold: str, pred: str, deadline: float) -> bool:
+    if not gold or not pred:
+        return False
+    if _strip_ws(gold) == _strip_ws(pred):
+        return True
+
+    # Handle interval unions like `(-\infty, 0) \cup (1, \infty)`.
+    gold_union = _split_top_level(gold, r"\cup")
+    pred_union = _split_top_level(pred, r"\cup")
+    if len(gold_union) > 1 or len(pred_union) > 1:
+        return _compare_unordered(gold_union, pred_union, deadline)
+
+    # Handle `a \pm b` (including unary `\pm b`) by expanding into two unordered solutions.
+    g_pm = _split_top_level(gold, r"\pm")
+    p_pm = _split_top_level(pred, r"\pm")
+    if len(g_pm) == 2 and len(p_pm) == 2:
+        g_pair = [f"{g_pm[0]} + {g_pm[1]}".strip(), f"{g_pm[0]} - {g_pm[1]}".strip()]
+        p_pair = [f"{p_pm[0]} + {p_pm[1]}".strip(), f"{p_pm[0]} - {p_pm[1]}".strip()]
+        return _compare_unordered(g_pair, p_pair, deadline)
+    for expr_str, pm_parts in ((gold, g_pm), (pred, p_pm)):
+        if len(pm_parts) == 2:
+            lhs, rhs = pm_parts
+            pair = [f"{lhs} + {rhs}".strip(), f"{lhs} - {rhs}".strip()]
+            other = pred if expr_str is gold else gold
+            other_cont = _parse_container(other)
+            if other_cont is not None and other_cont[0] == "set":
+                return _compare_unordered(pair, other_cont[1], deadline)
+            other_list = _split_top_level(other, ",")
+            if len(other_list) == 2:
+                return _compare_unordered(pair, other_list, deadline)
+            return False
+
+    # Handle sets, tuples, and intervals BEFORE stripping thousands commas so `(1,234)`
+    # remains a 2-tuple rather than collapsing into scalar `(1234)`.
+    g_cont = _parse_container(gold)
+    p_cont = _parse_container(pred)
+    if g_cont is not None or p_cont is not None:
+        if g_cont is None or p_cont is None:
+            return False
+        g_kind, g_items = g_cont
+        p_kind, p_items = p_cont
+        if g_kind != p_kind or len(g_items) != len(p_items):
+            return False
+        if g_kind == "set":
+            return _compare_unordered(g_items, p_items, deadline)
+        return all(
+            _compare_math_normalized(gi, pi, deadline)
+            for gi, pi in zip(g_items, p_items)
+        )
+
+    # Strip thousands commas on bare numbers (`1,234,567`) before checking comma-separated lists.
+    g_clean = _strip_thousands(gold)
+    p_clean = _strip_thousands(pred)
+    if _strip_ws(g_clean) == _strip_ws(p_clean):
+        return True
+
+    # Handle comma-separated answer lists like `1, 2` vs `2, 1`.
+    g_list = _split_top_level(g_clean, ",")
+    p_list = _split_top_level(p_clean, ",")
+    if len(g_list) > 1 or len(p_list) > 1:
+        if len(g_list) != len(p_list):
+            return False
+        if all(
+            _compare_math_normalized(gi, pi, deadline) for gi, pi in zip(g_list, p_list)
+        ):
+            return True
+        return _compare_unordered(g_list, p_list, deadline)
+
+    # Handle equations: `x = 5` vs `5` or `y = 2x + 1` vs `2x - y + 1 = 0`.
+    g_eq = _split_top_level(g_clean, "=")
+    p_eq = _split_top_level(p_clean, "=")
+    if len(g_eq) == 2 and len(p_eq) == 1 and _LEADING_EQ_RE.match(g_clean):
+        return _compare_math_normalized(g_eq[1], p_clean, deadline)
+    if len(p_eq) == 2 and len(g_eq) == 1 and _LEADING_EQ_RE.match(p_clean):
+        return _compare_math_normalized(g_clean, p_eq[1], deadline)
+    if len(g_eq) == 2 and len(p_eq) == 2:
+        g_diff = f"({g_eq[0]}) - ({g_eq[1]})"
+        p_diff = f"({p_eq[0]}) - ({p_eq[1]})"
+        return _equations_equivalent(g_diff, p_diff, deadline)
+
+    if _exprs_equivalent(g_clean, p_clean, deadline):
+        return True
+
+    # Standalone angle boundary: `45^\circ` matches bare `45` (while `\sin(90^\circ)`
+    # does not match `\sin(90)` because its `°` is inside the function call, and
+    # repeated markers like `1°°` do not strip down to `1`).
+    if g_clean.endswith("°") != p_clean.endswith("°"):
+        return _exprs_equivalent(
+            g_clean.removesuffix("°").strip(),
+            p_clean.removesuffix("°").strip(),
+            deadline,
+        )
+    return False
+
+
+def _is_textual_match(
+    raw_gold: str, raw_pred: str, norm_gold: str, norm_pred: str
+) -> bool:
+    """Case-insensitive match restricted to prose/word answers (never variable formulas like `X+1`)."""
+    g_text = _strip_ws(norm_gold)
+    p_text = _strip_ws(norm_pred)
+    if g_text.lower() != p_text.lower():
+        return False
+    if _TEXT_WRAPPER_RE.search(raw_gold) or _TEXT_WRAPPER_RE.search(raw_pred):
+        return g_text.isalpha()
+    return g_text.isalpha() and len(g_text) >= 3
+
+
+def compare_math_answers(
+    gold: str, prediction: str, *, timeout_seconds: int = 5
+) -> bool:
+    """Compare two extracted math answer strings for mathematical equivalence."""
+    deadline = time.monotonic() + max(0.1, float(timeout_seconds))
+    try:
+        norm_gold = _normalize_latex(gold)
+        norm_pred = _normalize_latex(prediction)
+    except _MathParseError:
+        g_stripped = _strip_ws(_strip_tex_delimiters(gold))
+        p_stripped = _strip_ws(_strip_tex_delimiters(prediction))
+        return bool(g_stripped) and g_stripped == p_stripped
+
+    if _compare_math_normalized(norm_gold, norm_pred, deadline):
+        return True
+    return _is_textual_match(gold, prediction, norm_gold, norm_pred)
