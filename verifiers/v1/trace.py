@@ -537,7 +537,7 @@ class Checkpoint(BaseModel):
     (`RolloutSession.checkpoint`): the trace's state, `info` and rewrite counts, the
     pinned tool results, tool verdicts, prepared user messages, the replies not yet in
     the box, and under `live` what continues the restored box (its program, relay and
-    the harness's secret). A trace saved for another process carries it on the
+    the harness and tool server credentials). A trace saved for another process carries it on the
     checkpoint it continues from (`verifiers.v1.restore.restorable`)."""
     agent_time: float = 0.0
     """Seconds of the agent's time budget the rollout had spent when the snapshot was

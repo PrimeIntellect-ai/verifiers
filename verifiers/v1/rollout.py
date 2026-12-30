@@ -35,6 +35,7 @@ from verifiers.v1.harnesses.codex import CodexHarness
 from verifiers.v1.interception import Interception, serve_interception
 from verifiers.v1.interception.relay import RELEASE_ATTEMPTS, Relay
 from verifiers.v1.mcp import SharedToolServer, serve_tools
+from verifiers.v1.mcp.server import MCPURL
 from verifiers.v1.restore import LIVE, restorable, restore_entry, unsaveable
 from verifiers.v1.runtimes import (
     PrimeBackend,
@@ -103,6 +104,12 @@ model turn or a tool verdict, when no tool call is under way between them."""
 def _origin(url: str) -> str:
     parts = urlsplit(url)
     return f"{parts.scheme}://{parts.netloc}"
+
+
+def _relayed_url(url: str, origin: str) -> str:
+    """The relay changes the address, but the same tool process checks the bearer."""
+    target = origin + url.removeprefix(_origin(url))
+    return MCPURL(target, url.mcp_secret) if isinstance(url, MCPURL) else target
 
 
 def _unpin(taken: asyncio.Future[Checkpoint]) -> None:
@@ -709,7 +716,11 @@ class Rollout:
                             name: self.deployment.target(name)
                             for name in self.deployment.tool_vms
                         },
-                        restored={name: live["url"] for name, live in held.items()},
+                        restored={
+                            # Older snapshots predate credentials on private VMs.
+                            name: MCPURL(live["url"], live.get("mcp_secret", ""))
+                            for name, live in held.items()
+                        },
                     )
                 )
                 if self._memory:
@@ -734,7 +745,7 @@ class Rollout:
                                 )
                             )
                     for name, (relay, url) in self._tool_relays.items():
-                        self._urls[name] = relay.url + url.removeprefix(_origin(url))
+                        self._urls[name] = _relayed_url(url, relay.url)
                 logger.debug(
                     "Started interception and tool servers in %s",
                     format_time(time.perf_counter() - started),
@@ -1461,7 +1472,11 @@ class Rollout:
                 }
                 if self._tool_relays:
                     data["live"]["tools"] = {
-                        name: {"relay": relay.state, "url": url}
+                        name: {
+                            "relay": relay.state,
+                            "url": str(url),
+                            "mcp_secret": getattr(url, "mcp_secret", ""),
+                        }
                         for name, (relay, url) in self._tool_relays.items()
                     }
                 started = time.time()
