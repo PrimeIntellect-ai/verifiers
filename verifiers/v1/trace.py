@@ -1288,7 +1288,10 @@ class Trace(BaseModel, Generic[DataT, StateT, AgentConfigT]):
                 call.node = None
         session = checkpoint.session
         if session is not None:
-            self.state = TypeAdapter(type(self.state)).validate_python(session["state"])
+            # Validation can retain nested values in Any fields. Keep retries independent.
+            self.state = TypeAdapter(type(self.state)).validate_python(
+                copy.deepcopy(session["state"])
+            )
             self.info = copy.deepcopy(session["info"])
             requests, responses = session["rewrites"]
             del self.request_rewrites[requests:]
