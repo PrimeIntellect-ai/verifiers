@@ -53,11 +53,9 @@ _UNWRAP_CMDS = frozenset(
         "fbox",
         "boldsymbol",
         "bm",
-        "overline",
         "underline",
         "hat",
         "tilde",
-        "bar",
         "vec",
         "pmod",
         "pod",
@@ -202,13 +200,45 @@ _TEXT_ANSWER_WORDS = frozenset(
         "none",
         "null",
         "undefined",
+        "indeterminate",
         "impossible",
         "infinite",
         "infinity",
+        "finite",
         "diverges",
         "divergent",
         "converges",
         "convergent",
+        "increasing",
+        "decreasing",
+        "constant",
+        "linear",
+        "quadratic",
+        "exponential",
+        "parallel",
+        "perpendicular",
+        "convex",
+        "concave",
+        "rational",
+        "irrational",
+        "prime",
+        "composite",
+        "symmetric",
+        "asymmetric",
+        "continuous",
+        "discontinuous",
+        "differentiable",
+        "bounded",
+        "unbounded",
+        "open",
+        "closed",
+        "unique",
+        "greater",
+        "less",
+        "larger",
+        "smaller",
+        "maximum",
+        "minimum",
         "ok",
         "na",
         "even",
@@ -225,6 +255,12 @@ _TEXT_ANSWER_WORDS = frozenset(
         "positive",
         "negative",
         "zero",
+        "north",
+        "south",
+        "east",
+        "west",
+        "left",
+        "right",
         "monday",
         "tuesday",
         "wednesday",
@@ -247,6 +283,8 @@ _TEXT_ANSWER_WORDS = frozenset(
     }
 )
 _PM_CMD_RE = re.compile(r"\\pm(?![a-zA-Z])")
+_CONTAINER_THOUSANDS_RE = re.compile(r"(?<![\d.])\d{1,3}(?:,\d{3})+(?:\.\d+)?(?!\d)")
+_ZERO_PADDED_THOUSANDS_RE = re.compile(r"(?<![\d.])\d{1,3}(?:,\d{3})*,0\d{2}(?!\d)")
 
 _UNIT_WORDS = (
     r"(?:degrees?|deg|radians?|rad|meters?|metres?|centimeters?|centimetres?|"
@@ -496,7 +534,12 @@ def _tokenize_math(s: str) -> list[_Token]:
                 idx += 1
             word = s[start:idx]
             low = word.lower()
-            if low in _UNARY_FUNCS or low in _CONST_NAMES or low in {"inf", "nan"}:
+            if (
+                low in _UNARY_FUNCS
+                or low in _CONST_NAMES
+                or low in {"inf", "nan"}
+                or low in _TEXT_ANSWER_WORDS
+            ):
                 tokens.append(_Token("WORD", low))
             else:
                 for letter in word:
@@ -570,7 +613,7 @@ class _MathParser:
         return left
 
     def _starts_implicit_mul(self, tok: _Token) -> bool:
-        if tok.kind in ("NUM", "VAR", "WORD", "(", "{", "LBAR"):
+        if tok.kind in ("NUM", "VAR", "WORD", "(", "{", "[", "LBAR"):
             return True
         if tok.kind == "|":
             return self.abs_depth == 0
@@ -737,10 +780,7 @@ class _MathParser:
         tok = self.peek()
         if tok.kind == "NUM":
             self.consume()
-            value = float(tok.value)
-            if not math.isfinite(value):
-                raise _MathParseError("numeric literal out of range")
-            return ("num", value, tok.value)
+            return ("num", float(tok.value), tok.value)
         if tok.kind == "VAR":
             self.consume()
             name = tok.value
@@ -864,6 +904,8 @@ def _eval_expr(node: _Expr, env: dict[str, complex], deadline: float) -> complex
         raise _MathParseError("evaluation timeout")
     tag = node[0]
     if tag == "num":
+        if not math.isfinite(node[1]):
+            raise _MathParseError("numeric literal out of float range")
         return complex(node[1])
     if tag == "const":
         return _CONST_NAMES[node[1]]
@@ -1007,7 +1049,10 @@ def _complex_close(a: complex, b: complex) -> bool:
         return False
     if cmath.isinf(a) or cmath.isinf(b):
         return a == b
-    return abs(a - b) <= max(_MATH_ABS_TOL, _MATH_REL_TOL * max(abs(a), abs(b)))
+    try:
+        return abs(a - b) <= max(_MATH_ABS_TOL, _MATH_REL_TOL * max(abs(a), abs(b)))
+    except OverflowError:
+        return False
 
 
 def _parse_expr(norm: str, deadline: float) -> _Expr:
@@ -1196,10 +1241,7 @@ def _exprs_equivalent(a_norm: str, b_norm: str, deadline: float) -> bool:
         ):
             return False
         if exact_a is not None and exact_b is not None:
-            if exact_a == exact_b:
-                return True
-            if exact_a.denominator == 1 and exact_b.denominator == 1:
-                return False
+            return exact_a == exact_b
         try:
             val_a = _eval_expr(ast_a, {}, deadline)
             val_b = _eval_expr(ast_b, {}, deadline)
@@ -1282,53 +1324,20 @@ def _is_single_wrapped(s: str) -> bool:
     return depth == 0
 
 
-def _is_thousands_comma(s: str, comma_idx: int) -> bool:
-    """True when `s[comma_idx]` is a numeric thousands separator rather than an item delimiter.
-
-    Handles both chained groups (`1,234,567`), zero-padded groups (`1,000`), and
-    unspaced groups inside comma-space-delimited containers (`1,234, 5,678`), while
-    preserving bare tuples like `(1,234)` or `(1.0,2, 3)` as separate items.
-    """
-    if comma_idx <= 0 or comma_idx + 3 >= len(s):
-        return False
-    if not (s[comma_idx - 1].isdigit() and s[comma_idx + 1 : comma_idx + 4].isdigit()):
-        return False
-    # Reject decimals before the comma (`1.0,234`) or 4+ digits after (`1,2345`).
-    if comma_idx + 4 < len(s) and s[comma_idx + 4].isdigit():
-        return False
-    j = comma_idx - 1
-    digits_before = 0
-    while j >= 0 and s[j].isdigit():
-        digits_before += 1
-        j -= 1
-    if digits_before == 0 or digits_before > 3:
-        return False
-    if j >= 0 and s[j] == ".":
-        return False
-    # Unambiguous zero-padded thousands group (`1,000`) or chained group (`1,234,567`).
-    if s[comma_idx + 1] == "0":
-        return True
-    if comma_idx + 4 < len(s) and s[comma_idx + 4] == ",":
-        nxt_after = s[comma_idx + 5 : comma_idx + 8]
-        if len(nxt_after) == 3 and nxt_after.isdigit():
-            return True
-    if j >= 3 and s[j] == "," and s[j - 3 : j].isdigit():
-        return True
-    # Inside a container whose other commas use `, `, an unspaced `d,ddd` (like
-    # `(1,234, 5,678)`) is a thousands separator only when followed by `, ` or end.
-    after_end = comma_idx + 4
-    if after_end == len(s) or s[after_end : after_end + 2] == ", ":
-        return ", " in s
-    return False
-
-
 def _split_container_items(inner: str) -> list[str]:
-    """Split container items on top-level delimiter commas while preserving thousands commas."""
+    """Split container items on top-level delimiter commas while preserving thousands commas.
+
+    When the container uses comma-space (`, `) between items (e.g. `(1,234.5, 2)` or
+    `\\{1,000, 2,000\\}`) or contains an unambiguous zero-padded thousands group (`1,000`),
+    unspaced thousands commas are kept inside their numbers while every delimiter comma
+    splits items. Otherwise, all top-level commas split items so bare `(1,234)` stays a
+    2-tuple and `\\{123,456,789\\}` stays a 3-element set.
+    """
     if not inner:
         return []
-    parts: list[str] = []
+
+    has_spaced_sep = False
     depth = 0
-    start = 0
     idx = 0
     n = len(inner)
     while idx < n:
@@ -1341,11 +1350,41 @@ def _split_container_items(inner: str) -> list[str]:
             depth += 1
         elif ch in ")]}":
             depth -= 1
-        elif depth == 0 and ch == "," and not _is_thousands_comma(inner, idx):
-            parts.append(_strip_thousands(inner[start:idx].strip()))
+        elif depth == 0 and ch == "," and idx + 1 < n and inner[idx + 1].isspace():
+            has_spaced_sep = True
+            break
+        idx += 1
+
+    thousands_commas: set[int] = set()
+    if has_spaced_sep or _ZERO_PADDED_THOUSANDS_RE.search(inner):
+        for match in _CONTAINER_THOUSANDS_RE.finditer(inner):
+            span = match.group(0)
+            offset = match.start()
+            for pos, ch in enumerate(span):
+                if ch == ",":
+                    thousands_commas.add(offset + pos)
+
+    parts: list[str] = []
+    depth = 0
+    start = 0
+    idx = 0
+    while idx < n:
+        ch = inner[idx]
+        if ch == "\\" and idx + 1 < n and inner[idx + 1] in "{}":
+            depth += 1 if inner[idx + 1] == "{" else -1
+            idx += 2
+            continue
+        if ch in "([{":
+            depth += 1
+        elif ch in ")]}":
+            depth -= 1
+        elif depth == 0 and ch == "," and idx not in thousands_commas:
+            part = inner[start:idx].strip()
+            parts.append(_strip_thousands(part) if thousands_commas else part)
             start = idx + 1
         idx += 1
-    parts.append(_strip_thousands(inner[start:].strip()))
+    tail = inner[start:].strip()
+    parts.append(_strip_thousands(tail) if thousands_commas else tail)
     return parts
 
 
@@ -1512,6 +1551,11 @@ def _compare_math_normalized(
         other_list = _split_top_level(_strip_thousands(other), ",")
         if len(other_list) >= 2:
             return _compare_sets(variants, other_list, deadline, depth + 1)
+        unique_variants = _dedupe_math_items(variants, deadline, depth + 1)
+        if len(unique_variants) == 1:
+            return _compare_math_normalized(
+                unique_variants[0], other, deadline, depth + 1
+            )
         return False
 
     # Handle sets, tuples, and intervals BEFORE stripping thousands commas so `(1,234)`
@@ -1582,12 +1626,23 @@ def _is_textual_match(
     raw_gold: str, raw_pred: str, norm_gold: str, norm_pred: str
 ) -> bool:
     """Case-insensitive match restricted to prose/word answers (never variable formulas like `abc` vs `ABC`)."""
+    g_words = norm_gold.split()
+    p_words = norm_pred.split()
+    if (
+        len(g_words) >= 2
+        and len(g_words) == len(p_words)
+        and any(len(w) >= 3 for w in g_words)
+        and all(w.isalpha() for w in g_words)
+        and [w.lower() for w in g_words] == [w.lower() for w in p_words]
+    ):
+        return True
+
     g_text = _strip_ws(norm_gold)
     p_text = _strip_ws(norm_pred)
     g_low = g_text.lower()
     if g_low != p_text.lower():
         return False
-    if _TEXT_WRAPPER_RE.search(raw_gold) or _TEXT_WRAPPER_RE.search(raw_pred):
+    if _TEXT_WRAPPER_RE.search(raw_gold):
         return g_text.isalpha()
     return g_text.isalpha() and g_low in _TEXT_ANSWER_WORDS
 
