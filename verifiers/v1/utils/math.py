@@ -1631,8 +1631,8 @@ def _is_textual_match(
     if (
         len(g_words) >= 2
         and len(g_words) == len(p_words)
-        and any(len(w) >= 3 for w in g_words)
-        and all(w.isalpha() for w in g_words)
+        and all(w.isalpha() and len(w) >= 2 for w in g_words)
+        and not any(w.lower() in _UNARY_FUNCS for w in g_words)
         and [w.lower() for w in g_words] == [w.lower() for w in p_words]
     ):
         return True
