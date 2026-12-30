@@ -1,6 +1,7 @@
 import asyncio
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -313,7 +314,46 @@ async def test_shared_prime_tool_server_uses_private_lan_and_joins_prime_consume
     ]
 
 
-async def test_tunneled_mcp_server_gets_bearer_auth_only_when_tunneled(monkeypatch):
+@pytest.mark.parametrize("proxied", [False, True])
+async def test_published_mcp_port_requires_its_own_bearer(monkeypatch, proxied):
+    backend = DockerBackend(DockerConfig())
+    backend._service_url = "http://127.0.0.1:4321"
+    start = AsyncMock()
+    monkeypatch.setattr(backend, "run_background", start)
+    monkeypatch.setattr(
+        backend, "run", AsyncMock(return_value=SimpleNamespace(exit_code=0))
+    )
+    monkeypatch.setattr(launch, "_install_in_sandbox", AsyncMock(return_value="python"))
+
+    @asynccontextmanager
+    async def provision(config):
+        yield backend
+
+    @asynccontextmanager
+    async def proxy(url):
+        assert url == "http://127.0.0.1:4321/mcp"
+        yield "https://proxy.example/mcp/route"
+
+    monkeypatch.setattr(launch, "provision_backend", provision)
+    server = toolset("echo", runtime=backend.config)
+    async with launch.serve(
+        server, harness_is_local=not proxied, proxy_mcp=proxy
+    ) as url:
+        env = start.await_args.args[2]
+        assert env["MCP_HOST"] == "0.0.0.0"
+        secret = env["TOOL_SERVICE_MCP_SECRET"]
+        assert secret and secret not in url
+        assert url == (
+            "https://proxy.example/mcp/route"
+            if proxied
+            else "http://127.0.0.1:4321/mcp"
+        )
+        assert vf.HarnessConfig().resolve_mcp_headers({"echo": url}) == {
+            "echo": {"Authorization": f"Bearer {secret}"}
+        }
+
+
+async def test_loopback_mcp_server_gets_bearer_auth_only_when_tunneled(monkeypatch):
     starts = []
 
     async def serve_in_runtime(server, runtime, **options):

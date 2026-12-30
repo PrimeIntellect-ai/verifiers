@@ -570,6 +570,9 @@ async def serve_in_runtime(
     `state_file`, the server reads the channel from that file in its runtime, which a
     restore from a memory snapshot rewrites.
     """
+    fixed = runtime.published_port if exposed else None
+    if fixed is not None and not mcp_secret:
+        raise ToolsetError("A published MCP port requires a bearer credential")
     # A shared server has a private service secret but no fixed state URL. Set
     # both controls explicitly so a subprocess cannot inherit stale host values.
     env = {
@@ -577,6 +580,7 @@ async def serve_in_runtime(
         "VF_STATE_URL": state_url or "",
         "VF_STATE_SECRET": state_secret,
         "TOOL_SERVICE_MCP_SECRET": mcp_secret,
+        "MCP_HOST": "0.0.0.0" if listen_all or fixed is not None else "127.0.0.1",
     }
     if state_file is not None:
         await write_route(
@@ -587,9 +591,6 @@ async def serve_in_runtime(
         # Keep provider temp files in the runtime workdir so cleanup removes them.
         assert runtime.info.id is not None
         env["TMPDIR"] = runtime.info.id
-    if listen_all or (exposed and runtime.published_port is not None):
-        env["MCP_HOST"] = "0.0.0.0"
-    fixed = runtime.published_port if exposed else None
     port_file = None
     if fixed is not None:
         env["MCP_PORT"] = str(fixed)
@@ -748,15 +749,16 @@ async def _serve(
             if harness_runtime is not None
             else harness_is_local
         )
-        # Direct host tunnels have no proxy capability in the path, so protect them
-        # with a per-server bearer credential.
+        # A published port is reachable on the Docker bridge regardless of how
+        # the harness connects. Direct tunnels also need a bearer credential.
+        published = host is None and runtime.published_port is not None
         tunneled = (
             host is None
             and runtime.is_local
             and not consumer_is_local
             and proxy_mcp is None
         )
-        mcp_secret = secrets.token_urlsafe(32) if tunneled else ""
+        mcp_secret = secrets.token_urlsafe(32) if published or tunneled else ""
         port = await serve_in_runtime(
             server,
             runtime,
@@ -779,7 +781,7 @@ async def _serve(
             url = await stack.enter_async_context(
                 proxy_mcp(f"{backend_url.rstrip('/')}/mcp")
             )
-            yield _ServedServer(url, runtime)
+            yield _ServedServer(url, runtime, mcp_secret)
             return
         base = await stack.enter_async_context(
             reachable_url(runtime, port, consumer_is_local=consumer_is_local)

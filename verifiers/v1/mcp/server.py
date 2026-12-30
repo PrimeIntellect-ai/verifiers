@@ -113,7 +113,7 @@ def _request_query(name: str) -> str | None:
 
 
 class MCPURL(str):
-    """A URL carrying a separate bearer credential for a tunneled MCP server."""
+    """A URL carrying a separate bearer credential for a published or tunneled MCP server."""
 
     mcp_secret: str
 
