@@ -301,13 +301,19 @@ _CURRENCY_RE = re.compile(r"(?:\\\$|\$)")
 _PERCENT_CMD_RE = re.compile(r"\\%")
 _DEGREE_CMD_RE = re.compile(r"\^\s*\{\s*\\circ\s*\}|\^\s*\\circ")
 _LEADING_EQ_RE = re.compile(r"^[a-zA-Z]\s*=\s*")
-_LEADING_IN_RE = re.compile(r"^[a-zA-Z]\s*\\in(?![a-zA-Z])\s*")
+_GREEK_ALT = "|".join(sorted(_GREEK_VARS, key=len, reverse=True))
+_LEADING_IN_RE = re.compile(
+    rf"^((?:[a-zA-Z]|\\(?:{_GREEK_ALT})(?![a-zA-Z]))(?:_(?:\{{[a-zA-Z0-9]+\}}|[a-zA-Z0-9]))?)\s*\\in(?![a-zA-Z])\s*"
+)
 _BASE_SUBSCRIPT_RE = re.compile(r"^([+-]?\d+)_(?:\{(\d+)\}|(\d+))$")
 _MATRIX_ENV_RE = re.compile(
     r"^\\begin\{((?:p|b|B|v|V|small)?matrix)\}(.*)\\end\{\1\}$",
     re.DOTALL,
 )
-_MATRIX_ROW_OPT_RE = re.compile(r"^\[[^\]]*\]\s*")
+_MATRIX_ROW_OPT_RE = re.compile(
+    r"^\[\s*[+-]?(?:\d+(?:\.\d*)?|\.\d+)\s*(?:pt|pc|in|bp|cm|mm|dd|cc|sp|em|ex|mu)\s*\]\s*",
+    re.IGNORECASE,
+)
 _TEXT_WRAPPER_RE = re.compile(r"\\(?:text|textrm|textbf|textit|mbox)\s*\{")
 _TEXT_UNIT_SUFFIX_RE = re.compile(
     rf"(?<=[0-9)}}\]|%°])(?:\s|\\,|\\;|\\:|\\!|\\quad|\\qquad)*(?:\\text|\\mathrm|\\mbox|\\operatorname)\s*\{{\s*{_TEXT_UNIT_WORDS}\.?\s*\}}(?:\s*\^\s*(?:\{{[23]\}}|[23]))?\s*$",
@@ -380,6 +386,7 @@ def _normalize_latex(raw: str) -> str:
         .replace("≤", r"\le ")
         .replace("≥", r"\ge ")
         .replace("±", r"\pm ")
+        .replace("∈", r"\in ")
     )
 
     # Strip recognized trailing unit annotations like `\text{ cm}` or ` meters`.
@@ -569,12 +576,9 @@ def _tokenize_math(s: str) -> list[_Token]:
                 idx += 1
             word = s[start:idx]
             low = word.lower()
-            if (
-                low in _UNARY_FUNCS
-                or low in _CONST_NAMES
-                or low in {"inf", "nan"}
-                or low in _TEXT_ANSWER_WORDS
-            ):
+            if word in _UNARY_FUNCS or word in _CONST_NAMES or word in {"inf", "nan"}:
+                tokens.append(_Token("WORD", word))
+            elif low in _TEXT_ANSWER_WORDS:
                 tokens.append(_Token("WORD", low))
             else:
                 for letter in word:
@@ -747,7 +751,13 @@ class _MathParser:
                 cur_depth += 1
                 self._tick(cur_depth)
                 self.consume()
-                node = ("fact", node)
+                if self.peek().kind == "!":
+                    self.consume()
+                    if self.peek().kind == "!":
+                        raise _MathParseError("multifactorial not supported")
+                    node = ("dfact", node)
+                else:
+                    node = ("fact", node)
             elif tok.kind == "%":
                 cur_depth += 1
                 self._tick(cur_depth)
@@ -924,7 +934,7 @@ def _collect_ast_info(node: _Expr, vars_out: set[str], nums_out: set[float]) -> 
                 nums_out.add(abs(val))
         elif tag == "const" and cur[1] == "i":
             has_imag = True
-        elif tag in ("neg", "fact"):
+        elif tag in ("neg", "fact", "dfact"):
             stack.append(cur[1])
         elif tag == "func":
             stack.append(cur[2])
@@ -932,6 +942,13 @@ def _collect_ast_info(node: _Expr, vars_out: set[str], nums_out: set[float]) -> 
             stack.append(cur[1])
             stack.append(cur[2])
     return has_imag
+
+
+def _double_factorial(n: int) -> int:
+    res = 1
+    for k in range(n, 1, -2):
+        res *= k
+    return res
 
 
 def _eval_expr(node: _Expr, env: dict[str, complex], deadline: float) -> complex:
@@ -956,6 +973,14 @@ def _eval_expr(node: _Expr, env: dict[str, complex], deadline: float) -> complex
         if abs(val.real - rounded) > 1e-9:
             return complex(math.gamma(val.real + 1.0))
         return complex(float(math.factorial(rounded)))
+    if tag == "dfact":
+        val = _eval_expr(node[1], env, deadline)
+        if abs(val.imag) > 1e-9 or val.real < -1 or val.real > 300:
+            raise _MathParseError("double factorial out of domain")
+        rounded = round(val.real)
+        if abs(val.real - rounded) > 1e-9:
+            raise _MathParseError("non-integer double factorial")
+        return complex(float(_double_factorial(rounded)))
     if tag == "+":
         return _eval_expr(node[1], env, deadline) + _eval_expr(node[2], env, deadline)
     if tag == "-":
@@ -1172,6 +1197,17 @@ def _eval_exact(node: _Expr, deadline: float) -> Fraction | None:
         ):
             return None
         return Fraction(math.factorial(val.numerator))
+    if tag == "dfact":
+        val = _eval_exact(node[1], deadline)
+        if (
+            val is None
+            or val.denominator != 1
+            or val.numerator < -1
+            or val.numerator > 800
+        ):
+            return None
+        res = Fraction(_double_factorial(val.numerator))
+        return res if _exact_fits(res) else None
     if tag == "binom":
         nv, kv = _eval_exact(node[1], deadline), _eval_exact(node[2], deadline)
         if (
@@ -1248,53 +1284,46 @@ def _probe_envs(
     return envs
 
 
-def _decimal_rounding_half_ulp(node: _Expr) -> Fraction | None:
-    """Return the coarsest rounding half-ULP across decimal literals with >= 6 digits of precision.
+def _standalone_decimal_half_ulp(node: _Expr) -> Fraction | None:
+    """Return rounding half-ULP only when `node` is a standalone decimal literal (or `-num` / `num%`).
 
+    Restricting to standalone literals prevents scaling or cancellation in compound expressions
+    (e.g. `0.333333 / 1000000` vs `1e-9`) from leaking an unscaled tolerance to the whole result.
     - Fixed-point decimals with `6 <= frac_digits <= 30` (e.g. `0.333333`, `0.000033`) allow
-      half-ULP `0.5 * 10^(-frac_digits)`, so `1/30000` matches `0.000033` while `0.0000001`
-      never matches `0.0000002`.
+      half-ULP `0.5 * 10^(-frac_digits)`.
     - Scientific-notation literals require at least 6 significant digits and `-30 <= exp <= -6`
-      (e.g. `3.333333e-5`), so coarse values like `1e-8` vs `2e-8` or `1.4e-8` stay unequal.
+      (e.g. `3.333333e-5`), keeping coarse values like `1e-8` vs `2e-8` or `1.4e-8` unequal.
     """
-    coarsest: Fraction | None = None
-    stack: list[_Expr] = [node]
-    while stack:
-        cur = stack.pop()
-        tag = cur[0]
-        if tag == "num":
-            raw = cur[2]
-            if "." not in raw and "e" not in raw and "E" not in raw:
-                continue
-            mantissa, sep, _ = raw.lower().partition("e")
-            if not sep:
-                if "." not in mantissa:
-                    continue
-                frac_digits = len(mantissa.split(".", 1)[1])
-                if not (6 <= frac_digits <= 30):
-                    continue
-                half_ulp = Fraction(1, 2 * (10**frac_digits))
-            else:
-                sig_digits = len(mantissa.replace(".", "").lstrip("0"))
-                if sig_digits < 6:
-                    continue
-                try:
-                    exp = Decimal(raw).as_tuple().exponent
-                except InvalidOperation:
-                    continue
-                if not isinstance(exp, int) or not (-30 <= exp <= -6):
-                    continue
-                half_ulp = Fraction(1, 2 * (10 ** (-exp)))
-            if coarsest is None or half_ulp > coarsest:
-                coarsest = half_ulp
-        elif tag in ("neg", "fact"):
-            stack.append(cur[1])
-        elif tag == "func":
-            stack.append(cur[2])
-        elif tag in ("+", "-", "*", "/", "^", "binom", "nthroot", "logbase"):
-            stack.append(cur[1])
-            stack.append(cur[2])
-    return coarsest
+    cur = node
+    if cur[0] == "neg":
+        cur = cur[1]
+    scale = Fraction(1)
+    if cur[0] == "/" and cur[2] == ("num", 100.0, "100") and cur[1][0] == "num":
+        cur = cur[1]
+        scale = Fraction(1, 100)
+    if cur[0] != "num":
+        return None
+    raw = cur[2]
+    if "." not in raw and "e" not in raw and "E" not in raw:
+        return None
+    mantissa, sep, _ = raw.lower().partition("e")
+    if not sep:
+        if "." not in mantissa:
+            return None
+        frac_digits = len(mantissa.split(".", 1)[1])
+        if not (6 <= frac_digits <= 30):
+            return None
+        return Fraction(1, 2 * (10**frac_digits)) * scale
+    sig_digits = len(mantissa.replace(".", "").lstrip("0"))
+    if sig_digits < 6:
+        return None
+    try:
+        exp = Decimal(raw).as_tuple().exponent
+    except InvalidOperation:
+        return None
+    if not isinstance(exp, int) or not (-30 <= exp <= -6):
+        return None
+    return Fraction(1, 2 * (10 ** (-exp))) * scale
 
 
 def _exprs_equivalent(a_norm: str, b_norm: str, deadline: float) -> bool:
@@ -1332,8 +1361,8 @@ def _exprs_equivalent(a_norm: str, b_norm: str, deadline: float) -> bool:
                 and exact_a != 0
                 and exact_b != 0
             ):
-                tol_a = _decimal_rounding_half_ulp(ast_a)
-                tol_b = _decimal_rounding_half_ulp(ast_b)
+                tol_a = _standalone_decimal_half_ulp(ast_a)
+                tol_b = _standalone_decimal_half_ulp(ast_b)
                 tol = (
                     max(tol_a, tol_b)
                     if tol_a is not None and tol_b is not None
@@ -1507,11 +1536,18 @@ def _parse_container(norm: str) -> tuple[str, list[str]] | None:
     return None
 
 
-def _parse_matrix(norm: str) -> list[list[str]] | None:
-    """Detect LaTeX matrix/vector environments (`pmatrix`, `bmatrix`, `vmatrix`, etc.)."""
+def _parse_matrix(norm: str) -> tuple[str, list[list[str]]] | None:
+    """Detect LaTeX matrix/vector/determinant environments (`pmatrix`, `bmatrix`, `vmatrix`, etc.)."""
     m = _MATRIX_ENV_RE.match(norm)
     if not m:
         return None
+    env = m.group(1)
+    if env == "vmatrix":
+        kind = "det"
+    elif env == "Vmatrix":
+        kind = "norm"
+    else:
+        kind = "matrix"
     body = m.group(2).strip()
     if not body or r"\begin{" in body:
         return None
@@ -1533,7 +1569,7 @@ def _parse_matrix(norm: str) -> list[list[str]] | None:
         elif len(cells) != col_count:
             return None
         rows.append(cells)
-    return rows if rows else None
+    return (kind, rows) if rows else None
 
 
 def _split_top_level_ineq(s: str) -> tuple[list[str], list[str]] | None:
@@ -1603,7 +1639,7 @@ def _canonicalize_ineq(lhs: str, op: str, rhs: str) -> tuple[str, bool]:
 
 def _inequalities_equivalent(g_diff: str, p_diff: str, deadline: float) -> bool:
     """True when `g_diff (>|>=) 0` and `p_diff (>|>=) 0` match up to a positive real scalar."""
-    if _exprs_equivalent(g_diff, p_diff, deadline):
+    if _strip_ws(g_diff) == _strip_ws(p_diff):
         return True
     try:
         ast_g = _parse_expr(g_diff, deadline)
@@ -1617,8 +1653,10 @@ def _inequalities_equivalent(g_diff: str, p_diff: str, deadline: float) -> bool:
         ast_p, vars_p, literal_nums
     )
     all_vars = sorted(vars_g | vars_p)
-    if not all_vars or has_imag:
+    if has_imag:
         return False
+    if not all_vars:
+        return _exprs_equivalent(g_diff, p_diff, deadline)
     ratio: float | None = None
     matched = 0
     for env in _probe_envs(all_vars, literal_nums):
@@ -1683,35 +1721,35 @@ def _compare_inequalities(
     return len(g_pairs) > 1 and _pairs_match(g_pairs, list(reversed(p_pairs)))
 
 
-def _has_top_level_add_sub(s: str) -> bool:
-    """True when `s` contains a binary `+` or `-` at bracket/brace depth 0."""
-    depth = 0
-    seen_term = False
-    idx = 0
-    n = len(s)
-    while idx < n:
-        ch = s[idx]
-        if ch.isspace():
-            idx += 1
-            continue
-        if ch == "\\" and idx + 1 < n and s[idx + 1] in "{}":
-            depth += 1 if s[idx + 1] == "{" else -1
-            seen_term = True
-            idx += 2
-            continue
-        if ch in "([{":
-            depth += 1
-            seen_term = True
-        elif ch in ")]}":
-            depth -= 1
-            seen_term = True
-        elif depth == 0 and ch in "+-":
-            if seen_term and not (idx > 0 and s[idx - 1] in "eE"):
-                return True
-        else:
-            seen_term = True
-        idx += 1
-    return False
+def _is_standalone_postfix(s: str, marker: str, deadline: float) -> bool:
+    """True when `s` is a single value/grouped expression followed by one outer `marker` (`°` or `%`).
+
+    Uses the real parser AST so compound products (`2 * 50%`), sums (`1 + 50%`, `e - 50%`),
+    or repeated markers (`50%%`) are rejected, while grouped expressions (`(1 + 2)%`,
+    `|x - 1|%`, `\\frac{1}{2}%`, `-45°`, `1e-5%`) are accepted.
+    """
+    if not s.endswith(marker):
+        return False
+    base = s[: -len(marker)].strip()
+    if not base or base.endswith(marker):
+        return False
+    try:
+        ast = _parse_expr(s, deadline)
+        base_ast = _parse_expr(base, deadline)
+    except (_MathParseError, ValueError, OverflowError, RecursionError):
+        return False
+    cur = ast
+    base_cur = base_ast
+    while cur[0] == "neg" and base_cur[0] == "neg":
+        cur = cur[1]
+        base_cur = base_cur[1]
+    if marker == "%":
+        return cur == ("/", base_cur, ("num", 100.0, "100"))
+    return cur == (
+        "*",
+        base_cur,
+        ("/", ("const", "pi"), ("num", 180.0, "180")),
+    )
 
 
 def _expand_set_items(items: list[str]) -> list[str]:
@@ -1857,17 +1895,23 @@ def _compare_math_normalized(
             gold, pred[p_in.end() :].strip(), deadline, depth + 1
         )
     if g_in and p_in:
-        if gold[0] != pred[0]:
+        g_var = g_in.group(1).replace("{", "").replace("}", "")
+        p_var = p_in.group(1).replace("{", "").replace("}", "")
+        if g_var != p_var:
             return False
         return _compare_math_normalized(
             gold[g_in.end() :].strip(), pred[p_in.end() :].strip(), deadline, depth + 1
         )
 
-    # Handle matrix/vector environments (`pmatrix`, `bmatrix`, `vmatrix`, etc.).
+    # Handle matrix/vector/determinant environments (`pmatrix`, `bmatrix`, `vmatrix`, etc.).
     g_mat = _parse_matrix(gold)
     p_mat = _parse_matrix(pred)
     if g_mat is not None or p_mat is not None:
-        if g_mat is None or p_mat is None or len(g_mat) != len(p_mat):
+        if g_mat is None or p_mat is None:
+            return False
+        g_kind, g_rows = g_mat
+        p_kind, p_rows = p_mat
+        if g_kind != p_kind or len(g_rows) != len(p_rows):
             return False
         return all(
             len(g_row) == len(p_row)
@@ -1875,7 +1919,7 @@ def _compare_math_normalized(
                 _compare_math_normalized(gc, pc, deadline, depth + 1)
                 for gc, pc in zip(g_row, p_row)
             )
-            for g_row, p_row in zip(g_mat, p_mat)
+            for g_row, p_row in zip(g_rows, p_rows)
         )
 
     # Handle interval unions like `(-\infty, 0) \cup (1, \infty)`.
@@ -1887,16 +1931,16 @@ def _compare_math_normalized(
     g_cont = _parse_container(gold)
     p_cont = _parse_container(pred)
 
-    # Expand `\pm` (including inside grouped arithmetic like `\frac{1\pm1}{2}`)
+    # Expand `\pm` (including inside grouped arithmetic like `\frac{1\pm1}{2}` or `1,000 \pm 2`)
     # when the expression itself is a single item (not a container or comma list).
     g_pm = (
-        _expand_pm_variants(gold)
-        if g_cont is None and len(_split_top_level(gold, ",")) == 1
+        _expand_pm_variants(_strip_thousands(gold))
+        if g_cont is None and len(_split_top_level(_strip_thousands(gold), ",")) == 1
         else None
     )
     p_pm = (
-        _expand_pm_variants(pred)
-        if p_cont is None and len(_split_top_level(pred, ",")) == 1
+        _expand_pm_variants(_strip_thousands(pred))
+        if p_cont is None and len(_split_top_level(_strip_thousands(pred), ",")) == 1
         else None
     )
     if g_pm is not None and p_pm is not None:
@@ -2006,31 +2050,28 @@ def _compare_math_normalized(
     if _exprs_equivalent(g_clean, p_clean, deadline):
         return True
 
-    # Standalone angle boundary: `45^\circ` matches bare `45` (while `\sin(90^\circ)`
-    # does not match `\sin(90)` because its `°` is inside the function call, compound sums
-    # like `1 + 45^\circ` do not strip `°`, and repeated markers like `1°°` do not strip).
+    # Standalone angle boundary: `45^\circ` or `|x - 1|^\circ` matches its bare value,
+    # while compound expressions (`\sin(90^\circ)`, `2 * 45^\circ`, `e - 50^\circ`)
+    # and repeated markers (`1°°`) do not strip `°`.
     if g_clean.endswith("°") != p_clean.endswith("°"):
-        g_deg = g_clean.removesuffix("°").strip()
-        p_deg = p_clean.removesuffix("°").strip()
-        if (
-            not g_deg.endswith("°")
-            and not p_deg.endswith("°")
-            and not _has_top_level_add_sub(g_deg if g_clean.endswith("°") else p_deg)
-            and _exprs_equivalent(g_deg, p_deg, deadline)
+        marked = g_clean if g_clean.endswith("°") else p_clean
+        if _is_standalone_postfix(marked, "°", deadline) and _exprs_equivalent(
+            g_clean.removesuffix("°").strip(),
+            p_clean.removesuffix("°").strip(),
+            deadline,
         ):
             return True
 
-    # Standalone percentage boundary: `50\%` matches bare `50` (in addition to `0.5`,
-    # which already matched above via the postfix `%` operator), while compound sums
-    # like `1 + 50\%` and repeated markers like `50\%\%` do not strip `%`.
+    # Standalone percentage boundary: `50\%` or `|x - 1|\%` matches its bare value
+    # (in addition to `0.5`, which already matched above via the postfix `%` operator),
+    # while compound expressions (`2 \times 50\%`, `1 + 50\%`, `e - 50\%`) and repeated
+    # markers (`50\%\%`) do not strip `%`.
     if g_clean.endswith("%") != p_clean.endswith("%"):
-        g_pct = g_clean.removesuffix("%").strip()
-        p_pct = p_clean.removesuffix("%").strip()
-        if (
-            not g_pct.endswith("%")
-            and not p_pct.endswith("%")
-            and not _has_top_level_add_sub(g_pct if g_clean.endswith("%") else p_pct)
-            and _exprs_equivalent(g_pct, p_pct, deadline)
+        marked = g_clean if g_clean.endswith("%") else p_clean
+        if _is_standalone_postfix(marked, "%", deadline) and _exprs_equivalent(
+            g_clean.removesuffix("%").strip(),
+            p_clean.removesuffix("%").strip(),
+            deadline,
         ):
             return True
 
