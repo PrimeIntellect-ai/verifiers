@@ -8,6 +8,7 @@ import verifiers.v1 as vf
 
 DATASET = "willcb/rare-wiki-pages"
 MODEL = "sentence-transformers/all-MiniLM-L6-v2"
+MODEL_REVISION = "d13954661f83248295ba75c1ed411eef3b7b936e"
 
 
 class WikiSearchToolset(vf.Toolset[vf.SharedToolsetConfig]):
@@ -16,9 +17,11 @@ class WikiSearchToolset(vf.Toolset[vf.SharedToolsetConfig]):
     TOOL_PREFIX = "wiki"  # the model sees `wiki_search_pages` / `wiki_view_sections` / `wiki_read_section`
 
     async def setup(self) -> None:
+        import fastembed
         import numpy as np
         from datasets import load_dataset
-        from fastembed import TextEmbedding
+        from filelock import FileLock
+        from huggingface_hub import snapshot_download
 
         rows = load_dataset(DATASET, split="train")
         self.pages = {
@@ -29,20 +32,25 @@ class WikiSearchToolset(vf.Toolset[vf.SharedToolsetConfig]):
             os.environ.get("WIKI_SEARCH_CACHE", Path.home() / ".cache" / "wiki_search")
         )
         cache.mkdir(parents=True, exist_ok=True)
-        self.embedder = TextEmbedding(MODEL, cache_dir=str(cache))
+        model_dir = snapshot_download(
+            "Qdrant/all-MiniLM-L6-v2-onnx", revision=MODEL_REVISION, cache_dir=cache
+        )
+        self.embedder = fastembed.TextEmbedding(MODEL, specific_model_path=model_dir)
         self.page_ids = list(self.pages)
         titles = [self.pages[pid]["title"] for pid in self.page_ids]
-        key = hashlib.sha256(json.dumps([MODEL, titles]).encode()).hexdigest()
+        inputs = [MODEL, MODEL_REVISION, fastembed.__version__, titles]
+        key = hashlib.sha256(json.dumps(inputs).encode()).hexdigest()
         index = cache / f"titles-{key}.npy"
-        if index.exists():
-            self.embeddings = np.load(index)
-        else:
-            self.embeddings = np.stack(list(self.embedder.embed(titles)))
-            # Workers can start together. Only publish a complete index.
-            with TemporaryDirectory(dir=cache) as tmp:
-                path = Path(tmp) / index.name
-                np.save(path, self.embeddings)
-                path.replace(index)
+        # Only one worker builds the index. Publish atomically in case it is interrupted.
+        with FileLock(index.with_suffix(".lock")):
+            if index.exists():
+                self.embeddings = np.load(index)
+            else:
+                self.embeddings = np.stack(list(self.embedder.embed(titles)))
+                with TemporaryDirectory(dir=cache) as tmp:
+                    path = Path(tmp) / index.name
+                    np.save(path, self.embeddings)
+                    path.replace(index)
 
     @staticmethod
     def _norm(text: str) -> str:

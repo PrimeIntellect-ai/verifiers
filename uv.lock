@@ -4924,6 +4924,8 @@ source = { editable = "environments/wiki_search" }
 dependencies = [
     { name = "datasets" },
     { name = "fastembed" },
+    { name = "filelock" },
+    { name = "huggingface-hub" },
     { name = "numpy", version = "2.4.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.12'" },
     { name = "numpy", version = "2.5.2", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.12'" },
     { name = "verifiers" },
@@ -4933,6 +4935,8 @@ dependencies = [
 requires-dist = [
     { name = "datasets" },
     { name = "fastembed", specifier = ">=0.10.0" },
+    { name = "filelock" },
+    { name = "huggingface-hub" },
     { name = "numpy" },
     { name = "verifiers" },
 ]
