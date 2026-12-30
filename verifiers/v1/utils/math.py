@@ -174,6 +174,27 @@ _GREEK_VARS = frozenset(
 )
 
 _NON_MUL_CMDS = frozenset({"pm", "mp", "le", "ge", "ne", "cup", "rfloor", "rceil"})
+_TRIG_LOG_FUNCS = frozenset(
+    {
+        "sin",
+        "cos",
+        "tan",
+        "cot",
+        "sec",
+        "csc",
+        "asin",
+        "acos",
+        "atan",
+        "sinh",
+        "cosh",
+        "tanh",
+        "ln",
+        "log10",
+        "exp",
+    }
+)
+_SHORT_TEXT_WORDS = frozenset({"no", "ok", "na"})
+_ZERO_PADDED_THOUSANDS_RE = re.compile(r"(?<!\d)\d{1,3}(?:,\d{3})*,0\d{2}(?!\d)")
 
 _UNIT_WORDS = (
     r"(?:degrees?|deg|radians?|rad|meters?|metres?|centimeters?|centimetres?|"
@@ -289,8 +310,10 @@ def _normalize_latex(raw: str) -> str:
     s = re.sub(r"\\(?:cdot|times|ast)\b", " * ", s)
     s = re.sub(r"\\div\b", " / ", s)
 
-    # Normalize `\langle`/`\rangle` and `\lvert`/`\rvert`.
-    s = re.sub(r"\\(?:l|r)vert\b", "|", s)
+    # Normalize `\langle`/`\rangle` and keep `\lvert`/`\rvert` distinct so nested
+    # absolute-value bars like `\lvert 2\lvert x \rvert \rvert` parse unambiguously.
+    s = re.sub(r"\\lvert\b", "⟪", s)
+    s = re.sub(r"\\rvert\b", "⟫", s)
     s = re.sub(r"\\langle\b", "(", s)
     s = re.sub(r"\\rangle\b", ")", s)
 
@@ -431,6 +454,14 @@ def _tokenize_math(s: str) -> list[_Token]:
             tokens.append(_Token(ch, ch))
             idx += 1
             continue
+        if ch == "⟪":
+            tokens.append(_Token("LBAR", "⟪"))
+            idx += 1
+            continue
+        if ch == "⟫":
+            tokens.append(_Token("RBAR", "⟫"))
+            idx += 1
+            continue
         if ch == "°":
             tokens.append(_Token("DEG", "°"))
             idx += 1
@@ -446,6 +477,7 @@ class _MathParser:
         self.pos = 0
         self.deadline = deadline
         self.nodes = 0
+        self.abs_depth = 0
 
     def _tick(self, depth: int) -> None:
         if depth > _MATH_MAX_DEPTH:
@@ -486,9 +518,30 @@ class _MathParser:
         return left
 
     def _starts_implicit_mul(self, tok: _Token) -> bool:
-        if tok.kind in ("NUM", "VAR", "WORD", "(", "{"):
+        if tok.kind in ("NUM", "VAR", "WORD", "(", "{", "LBAR"):
             return True
+        if tok.kind == "|":
+            return self.abs_depth == 0
         return tok.kind == "CMD" and tok.value not in _NON_MUL_CMDS
+
+    def _starts_func_arg_mul(self, tok: _Token) -> bool:
+        if tok.kind in ("WORD", "CMD") and tok.value in _TRIG_LOG_FUNCS:
+            return False
+        return self._starts_implicit_mul(tok)
+
+    def _parse_func_arg(self, depth: int) -> _Expr:
+        """Parse an ungrouped function argument like `\\sin 2\\pi` or `\\cos 2x`.
+
+        Groups implicit products (`2\\pi`, `2x`, `\\pi x`) while stopping before
+        explicit `*`/`/` or another trig/log call (`\\sin x \\cos x`, `\\sin x / 2`).
+        """
+        self._tick(depth)
+        left = self.parse_unary(depth + 1)
+        while self._starts_func_arg_mul(self.peek()):
+            self._tick(depth)
+            right = self.parse_power(depth + 1)
+            left = ("*", left, right)
+        return left
 
     def parse_mul(self, depth: int) -> _Expr:
         self._tick(depth)
@@ -606,7 +659,7 @@ class _MathParser:
             arg = self.parse_add(depth + 1)
             self.consume("}")
         else:
-            arg = self.parse_power(depth + 1)
+            arg = self._parse_func_arg(depth + 1)
 
         if base_expr is not None:
             call: _Expr = ("logbase", arg, base_expr)
@@ -707,22 +760,35 @@ class _MathParser:
             inner = self.parse_add(depth + 1)
             self.consume("}")
             return inner
+        if tok.kind == "LBAR":
+            self.consume("LBAR")
+            inner = self.parse_add(depth + 1)
+            self.consume("RBAR")
+            return ("func", "abs", inner)
         if tok.kind == "|":
             self.consume("|")
-            inner = self.parse_add(depth + 1)
-            self.consume("|")
+            self.abs_depth += 1
+            try:
+                inner = self.parse_add(depth + 1)
+                self.consume("|")
+            finally:
+                self.abs_depth -= 1
             return ("func", "abs", inner)
         raise _MathParseError(f"unexpected token {tok.kind!r} ({tok.value!r})")
 
 
-def _collect_vars_and_imag(node: _Expr, out: set[str]) -> bool:
+def _collect_ast_info(node: _Expr, vars_out: set[str], nums_out: set[float]) -> bool:
     has_imag = False
     stack: list[_Expr] = [node]
     while stack:
         cur = stack.pop()
         tag = cur[0]
         if tag == "var":
-            out.add(cur[1])
+            vars_out.add(cur[1])
+        elif tag == "num":
+            val = cur[1]
+            if math.isfinite(val) and abs(val) <= 1e6:
+                nums_out.add(abs(val))
         elif tag == "const" and cur[1] == "i":
             has_imag = True
         elif tag in ("neg", "fact"):
@@ -774,13 +840,11 @@ def _eval_expr(node: _Expr, env: dict[str, complex], deadline: float) -> complex
             raise _MathParseError("exponent too large")
         if base == 0 and exp.real < 0:
             raise _MathParseError("zero to negative power")
-        if (
-            abs(base.imag) < 1e-12
-            and abs(exp.imag) < 1e-12
-            and base.real < 0
-            and abs(exp.real - round(exp.real)) < 1e-12
-        ):
-            return complex(base.real ** round(exp.real))
+        if abs(base.imag) < 1e-12 and abs(exp.imag) < 1e-12 and base.real < 0:
+            frac = Fraction(exp.real).limit_denominator(1000)
+            if abs(exp.real - float(frac)) < 1e-11 and frac.denominator % 2 == 1:
+                mag = (-base.real) ** exp.real
+                return complex(-mag if frac.numerator % 2 == 1 else mag)
         return base**exp
     if tag == "nthroot":
         rad = _eval_expr(node[1], env, deadline)
@@ -996,10 +1060,52 @@ def _eval_exact(node: _Expr, deadline: float) -> Fraction | None:
     return None
 
 
-def _next_probe_value(state: int, *, negative: bool) -> tuple[int, complex]:
+def _next_probe_value(
+    state: int, *, negative: bool, scale: float
+) -> tuple[int, complex]:
     state = (state * 1664525 + 1013904223) & 0xFFFFFFFF
-    mag = 0.37 + (state / 0xFFFFFFFF) * 4.0
+    frac = state / 0xFFFFFFFF
+    mag = scale * (0.23 + frac * 1.17)
     return state, complex(-mag if negative else mag)
+
+
+def _probe_envs(
+    all_vars: list[str], literal_nums: set[float]
+) -> list[dict[str, complex]]:
+    """Build deterministic signed probes across multiple scales and around AST constants.
+
+    Covers small/medium/large magnitudes as well as offsets straddling any numeric
+    constants appearing in either expression so piecewise/branch-sensitive mismatches
+    like `|x - 5|` vs `5 - x` or `\\lfloor x - 10 \\rfloor` are caught.
+    """
+    state = _MATH_PROBE_SEED
+    scales = (0.7, 3.0, 12.0, 40.0, 150.0)
+    envs: list[dict[str, complex]] = []
+
+    # Multi-scale probes alternating all-positive and mixed-sign assignments.
+    for step in range(_MATH_PROBE_POINTS * 2):
+        scale = scales[(step // 2) % len(scales)]
+        use_negative_pattern = step % 2 == 1
+        env: dict[str, complex] = {}
+        for var_idx, var in enumerate(all_vars):
+            neg = use_negative_pattern and (((step // 2) + var_idx) % 2 == 0)
+            state, val = _next_probe_value(state, negative=neg, scale=scale)
+            env[var] = val
+        envs.append(env)
+
+    # Boundary-straddling probes around numeric literals from both ASTs.
+    anchors = sorted(n for n in literal_nums if n >= 1.0)[:6]
+    for anchor in anchors:
+        for offset in (0.63, -0.63, 1.37, -1.37):
+            for sign in (1.0, -1.0):
+                env = {}
+                for var_idx, var in enumerate(all_vars):
+                    state = (state * 1664525 + 1013904223) & 0xFFFFFFFF
+                    jitter = 0.03 * ((state / 0xFFFFFFFF) + var_idx + 1)
+                    env[var] = complex(sign * (anchor + offset + jitter))
+                envs.append(env)
+
+    return envs
 
 
 def _exprs_equivalent(a_norm: str, b_norm: str, deadline: float) -> bool:
@@ -1011,8 +1117,9 @@ def _exprs_equivalent(a_norm: str, b_norm: str, deadline: float) -> bool:
 
     vars_a: set[str] = set()
     vars_b: set[str] = set()
-    has_imag = _collect_vars_and_imag(ast_a, vars_a) | _collect_vars_and_imag(
-        ast_b, vars_b
+    literal_nums: set[float] = set()
+    has_imag = _collect_ast_info(ast_a, vars_a, literal_nums) | _collect_ast_info(
+        ast_b, vars_b, literal_nums
     )
     all_vars = sorted(vars_a | vars_b)
 
@@ -1046,21 +1153,11 @@ def _exprs_equivalent(a_norm: str, b_norm: str, deadline: float) -> bool:
             return False
         return _complex_close(val_a, val_b)
 
-    # Probe both negative and positive non-integer reals so branch-sensitive
-    # mismatches like `x` vs `\sqrt{x^2}` are rejected while skipping domain errors
+    # Probe across multiple scales and around AST constants, skipping domain errors
     # (and real-expression probes where both sides leave the real domain, e.g.
     # `\sqrt{x^3}` vs `x^{3/2}` at `x < 0`).
-    state = _MATH_PROBE_SEED
     matched = 0
-    for step in range(_MATH_PROBE_POINTS * 2):
-        env: dict[str, complex] = {}
-        # Alternate all-positive probes with mixed/negative probes so multi-variable
-        # real-domain identities like `\sqrt{x^3} + \sqrt{y^3}` have enough valid points.
-        use_negative_pattern = step % 2 == 1
-        for var_idx, var in enumerate(all_vars):
-            neg = use_negative_pattern and (((step // 2) + var_idx) % 2 == 0)
-            state, val = _next_probe_value(state, negative=neg)
-            env[var] = val
+    for env in _probe_envs(all_vars, literal_nums):
         try:
             val_a = _eval_expr(ast_a, env, deadline)
             val_b = _eval_expr(ast_b, env, deadline)
@@ -1081,8 +1178,6 @@ def _exprs_equivalent(a_norm: str, b_norm: str, deadline: float) -> bool:
         if not _complex_close(val_a, val_b):
             return False
         matched += 1
-        if matched >= _MATH_PROBE_POINTS:
-            return True
     return matched >= 4
 
 
@@ -1127,11 +1222,29 @@ def _is_single_wrapped(s: str) -> bool:
     return depth == 0
 
 
+def _split_container_items(inner: str) -> list[str]:
+    """Split container items on top-level commas while preserving thousands commas.
+
+    When comma-space (`, `) separates items (e.g. `1,000, 2,000`), unspaced
+    thousands commas are stripped first. Zero-padded groups like `1,000` are also
+    unambiguous thousands separators, while bare `(1,234)` remains a 2-tuple.
+    """
+    if not inner:
+        return []
+    spaced_items = _split_top_level(inner, ", ")
+    if len(spaced_items) >= 2:
+        return [_strip_thousands(item) for item in spaced_items]
+    if _ZERO_PADDED_THOUSANDS_RE.search(inner):
+        stripped = _strip_thousands(inner)
+        return _split_top_level(stripped, ",")
+    return _split_top_level(inner, ",")
+
+
 def _parse_container(norm: str) -> tuple[str, list[str]] | None:
     """Detect set `\\{a, b\\}`, tuple `(a, b)`, or interval `[a, b)` / `(a, b]` / `[a, b]`."""
     if norm.startswith(r"\{") and norm.endswith(r"\}"):
         inner = norm[2:-2].strip()
-        items = _split_top_level(inner, ",") if inner else []
+        items = _split_container_items(inner) if inner else []
         return ("set", items)
     if (
         len(norm) >= 2
@@ -1140,7 +1253,7 @@ def _parse_container(norm: str) -> tuple[str, list[str]] | None:
         and _is_single_wrapped(norm)
     ):
         inner = norm[1:-1].strip()
-        items = _split_top_level(inner, ",")
+        items = _split_container_items(inner)
         if len(items) >= 2:
             return (f"seq:{norm[0]}{norm[-1]}", items)
     return None
@@ -1159,22 +1272,16 @@ def _equations_equivalent(g_diff: str, p_diff: str, deadline: float) -> bool:
         return False
     vars_g: set[str] = set()
     vars_p: set[str] = set()
-    has_imag = _collect_vars_and_imag(ast_g, vars_g) | _collect_vars_and_imag(
-        ast_p, vars_p
+    literal_nums: set[float] = set()
+    has_imag = _collect_ast_info(ast_g, vars_g, literal_nums) | _collect_ast_info(
+        ast_p, vars_p, literal_nums
     )
     all_vars = sorted(vars_g | vars_p)
     if not all_vars:
         return False
-    state = _MATH_PROBE_SEED
     ratio: complex | None = None
     matched = 0
-    for step in range(_MATH_PROBE_POINTS * 2):
-        env: dict[str, complex] = {}
-        use_negative_pattern = step % 2 == 1
-        for var_idx, var in enumerate(all_vars):
-            neg = use_negative_pattern and (((step // 2) + var_idx) % 2 == 0)
-            state, val = _next_probe_value(state, negative=neg)
-            env[var] = val
+    for env in _probe_envs(all_vars, literal_nums):
         try:
             vg = _eval_expr(ast_g, env, deadline)
             vp = _eval_expr(ast_p, env, deadline)
@@ -1204,18 +1311,18 @@ def _equations_equivalent(g_diff: str, p_diff: str, deadline: float) -> bool:
         elif not _complex_close(cur, ratio):
             return False
         matched += 1
-        if matched >= _MATH_PROBE_POINTS:
-            return True
     return matched >= 4
 
 
-def _compare_unordered(g_items: list[str], p_items: list[str], deadline: float) -> bool:
-    if len(g_items) != len(p_items):
+def _compare_unordered(
+    g_items: list[str], p_items: list[str], deadline: float, depth: int
+) -> bool:
+    if depth > _MATH_MAX_DEPTH or len(g_items) != len(p_items):
         return False
     used = [False] * len(p_items)
     for gi in g_items:
         for idx, pi in enumerate(p_items):
-            if not used[idx] and _compare_math_normalized(gi, pi, deadline):
+            if not used[idx] and _compare_math_normalized(gi, pi, deadline, depth + 1):
                 used[idx] = True
                 break
         else:
@@ -1223,8 +1330,12 @@ def _compare_unordered(g_items: list[str], p_items: list[str], deadline: float) 
     return True
 
 
-def _compare_math_normalized(gold: str, pred: str, deadline: float) -> bool:
-    if not gold or not pred:
+def _compare_math_normalized(
+    gold: str, pred: str, deadline: float, depth: int = 0
+) -> bool:
+    if depth > _MATH_MAX_DEPTH or not gold or not pred:
+        return False
+    if time.monotonic() > deadline:
         return False
     if _strip_ws(gold) == _strip_ws(pred):
         return True
@@ -1233,7 +1344,7 @@ def _compare_math_normalized(gold: str, pred: str, deadline: float) -> bool:
     gold_union = _split_top_level(gold, r"\cup")
     pred_union = _split_top_level(pred, r"\cup")
     if len(gold_union) > 1 or len(pred_union) > 1:
-        return _compare_unordered(gold_union, pred_union, deadline)
+        return _compare_unordered(gold_union, pred_union, deadline, depth + 1)
 
     # Handle `a \pm b` (including unary `\pm b`) by expanding into two unordered solutions.
     g_pm = _split_top_level(gold, r"\pm")
@@ -1241,7 +1352,7 @@ def _compare_math_normalized(gold: str, pred: str, deadline: float) -> bool:
     if len(g_pm) == 2 and len(p_pm) == 2:
         g_pair = [f"{g_pm[0]} + {g_pm[1]}".strip(), f"{g_pm[0]} - {g_pm[1]}".strip()]
         p_pair = [f"{p_pm[0]} + {p_pm[1]}".strip(), f"{p_pm[0]} - {p_pm[1]}".strip()]
-        return _compare_unordered(g_pair, p_pair, deadline)
+        return _compare_unordered(g_pair, p_pair, deadline, depth + 1)
     for expr_str, pm_parts in ((gold, g_pm), (pred, p_pm)):
         if len(pm_parts) == 2:
             lhs, rhs = pm_parts
@@ -1249,10 +1360,10 @@ def _compare_math_normalized(gold: str, pred: str, deadline: float) -> bool:
             other = pred if expr_str is gold else gold
             other_cont = _parse_container(other)
             if other_cont is not None and other_cont[0] == "set":
-                return _compare_unordered(pair, other_cont[1], deadline)
+                return _compare_unordered(pair, other_cont[1], deadline, depth + 1)
             other_list = _split_top_level(other, ",")
             if len(other_list) == 2:
-                return _compare_unordered(pair, other_list, deadline)
+                return _compare_unordered(pair, other_list, deadline, depth + 1)
             return False
 
     # Handle sets, tuples, and intervals BEFORE stripping thousands commas so `(1,234)`
@@ -1267,9 +1378,9 @@ def _compare_math_normalized(gold: str, pred: str, deadline: float) -> bool:
         if g_kind != p_kind or len(g_items) != len(p_items):
             return False
         if g_kind == "set":
-            return _compare_unordered(g_items, p_items, deadline)
+            return _compare_unordered(g_items, p_items, deadline, depth + 1)
         return all(
-            _compare_math_normalized(gi, pi, deadline)
+            _compare_math_normalized(gi, pi, deadline, depth + 1)
             for gi, pi in zip(g_items, p_items)
         )
 
@@ -1286,18 +1397,19 @@ def _compare_math_normalized(gold: str, pred: str, deadline: float) -> bool:
         if len(g_list) != len(p_list):
             return False
         if all(
-            _compare_math_normalized(gi, pi, deadline) for gi, pi in zip(g_list, p_list)
+            _compare_math_normalized(gi, pi, deadline, depth + 1)
+            for gi, pi in zip(g_list, p_list)
         ):
             return True
-        return _compare_unordered(g_list, p_list, deadline)
+        return _compare_unordered(g_list, p_list, deadline, depth + 1)
 
     # Handle equations: `x = 5` vs `5` or `y = 2x + 1` vs `2x - y + 1 = 0`.
     g_eq = _split_top_level(g_clean, "=")
     p_eq = _split_top_level(p_clean, "=")
     if len(g_eq) == 2 and len(p_eq) == 1 and _LEADING_EQ_RE.match(g_clean):
-        return _compare_math_normalized(g_eq[1], p_clean, deadline)
+        return _compare_math_normalized(g_eq[1], p_clean, deadline, depth + 1)
     if len(p_eq) == 2 and len(g_eq) == 1 and _LEADING_EQ_RE.match(p_clean):
-        return _compare_math_normalized(g_clean, p_eq[1], deadline)
+        return _compare_math_normalized(g_clean, p_eq[1], deadline, depth + 1)
     if len(g_eq) == 2 and len(p_eq) == 2:
         g_diff = f"({g_eq[0]}) - ({g_eq[1]})"
         p_diff = f"({p_eq[0]}) - ({p_eq[1]})"
@@ -1324,11 +1436,12 @@ def _is_textual_match(
     """Case-insensitive match restricted to prose/word answers (never variable formulas like `X+1`)."""
     g_text = _strip_ws(norm_gold)
     p_text = _strip_ws(norm_pred)
-    if g_text.lower() != p_text.lower():
+    g_low = g_text.lower()
+    if g_low != p_text.lower():
         return False
     if _TEXT_WRAPPER_RE.search(raw_gold) or _TEXT_WRAPPER_RE.search(raw_pred):
         return g_text.isalpha()
-    return g_text.isalpha() and len(g_text) >= 3
+    return g_text.isalpha() and (len(g_text) >= 3 or g_low in _SHORT_TEXT_WORDS)
 
 
 def compare_math_answers(
@@ -1344,6 +1457,9 @@ def compare_math_answers(
         p_stripped = _strip_ws(_strip_tex_delimiters(prediction))
         return bool(g_stripped) and g_stripped == p_stripped
 
-    if _compare_math_normalized(norm_gold, norm_pred, deadline):
-        return True
+    try:
+        if _compare_math_normalized(norm_gold, norm_pred, deadline):
+            return True
+    except RecursionError:
+        return False
     return _is_textual_match(gold, prediction, norm_gold, norm_pred)
