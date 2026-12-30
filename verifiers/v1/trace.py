@@ -846,6 +846,9 @@ class Trace(BaseModel, Generic[DataT, StateT, AgentConfigT]):
     dropped: str | None = None
     """Why consumers leave this trace out of reward means and training batches; `None`
     keeps it. Independent of `ok`: a trace that completed cleanly can be dropped."""
+    scoring_skipped: str | None = None
+    """Why the rollout skipped task scoring; `None` when it did not, and on traces saved
+    before this field. `Task.rescore` keeps the scores of a trace that has it."""
     timing: Timing = Field(default_factory=Timing)
 
     _retry_usage: dict[str, int] | None = PrivateAttr(default=None)
@@ -1303,6 +1306,7 @@ class Trace(BaseModel, Generic[DataT, StateT, AgentConfigT]):
         self.rewards = {}
         self.metrics = {}
         self.dropped = None
+        self.scoring_skipped = None
         self.root_reply = None
         self.is_completed = False
         self.ok = False
