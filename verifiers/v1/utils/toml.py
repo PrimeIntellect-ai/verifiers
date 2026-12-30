@@ -38,7 +38,7 @@ def _format_string(value: str) -> str:
 def _format_key(key: str) -> str:
     if not isinstance(key, str):
         raise TypeError(f"TOML keys must be strings, got {type(key).__name__}")
-    if _BARE_KEY_RE.match(key):
+    if _BARE_KEY_RE.fullmatch(key):
         return key
     return _format_string(key)
 
