@@ -410,11 +410,17 @@ class KVTrainClient(TrainClient):
             if ctrl.kv_live_limit_tokens is not None:
                 safe_limit = max(1, ctrl.kv_live_limit_tokens - 2)
                 next_live = len(ctrl.live_tokens) + len(vllm_input_ids)
+                _no_tools_or_none = (body.get("tool_choice") == "none") or (not body.get("tools"))
+                _msgs = body.get("messages") or []
+                _last_u = str((_msgs[-1].get("content") if _msgs and isinstance(_msgs[-1], dict) else "") or "").lower()
+                _looks_like_compact_prompt = any(w in _last_u for w in ("summar", "compact", "checkpoint"))
                 is_compaction_summary = (
                     ctrl.kv_fallback_compaction
-                    and ctrl.awaiting_emergency_compaction
-                    and body.get("tool_choice") == "none"
+                    and _no_tools_or_none
+                    and (ctrl.awaiting_emergency_compaction or _looks_like_compact_prompt)
                 )
+                if is_compaction_summary:
+                    ctrl.awaiting_emergency_compaction = True
                 if not is_compaction_summary:
                     if next_live >= safe_limit:
                         if ctrl.kv_fallback_compaction:

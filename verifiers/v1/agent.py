@@ -1262,13 +1262,14 @@ class Agent:
             }
             if fallback_on and hasattr(harness.config, "compaction"):
                 comp = harness.config.compaction
+                emerg_at = max(1024, int(limit * 0.90))
                 if comp is None or comp is False or comp is True:
                     from verifiers.v1.harnesses.rlm.harness import CompactionConfig
 
-                    updates["compaction"] = CompactionConfig(summarize_at_tokens=limit)
+                    updates["compaction"] = CompactionConfig(summarize_at_tokens=emerg_at)
                 elif hasattr(comp, "summarize_at_tokens") and comp.summarize_at_tokens is None:
                     updates["compaction"] = comp.model_copy(
-                        update={"summarize_at_tokens": limit}
+                        update={"summarize_at_tokens": emerg_at}
                     )
             harness = type(harness)(harness.config.model_copy(update=updates))
         skills = [*task.data.skills, *harness.config.skills]

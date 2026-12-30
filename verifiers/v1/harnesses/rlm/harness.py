@@ -342,7 +342,7 @@ class RLMHarness(ACPHarness[RLMHarnessConfig]):
                 and self.config.kv_fallback_compaction
                 and self.config.kv_live_limit_tokens is not None
             ):
-                summarize_at = self.config.kv_live_limit_tokens
+                summarize_at = max(1024, int(self.config.kv_live_limit_tokens * 0.90))
             policy_knobs["summarize_at_tokens"] = summarize_at
             policy_knobs["max_compactions"] = compaction.max_compactions
             policy_knobs["max_compaction_attempts"] = compaction.max_attempts

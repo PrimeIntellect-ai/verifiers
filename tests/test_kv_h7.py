@@ -231,7 +231,7 @@ def test_rlm_config_fallback_compaction_defaults_and_opt_in(monkeypatch):
     )
     policy = meta[RLM_RUNTIME_METADATA_KEY]["policy"]
     assert policy["compaction"] is True
-    assert policy["summarize_at_tokens"] == 12288
+    assert policy["summarize_at_tokens"] == int(12288 * 0.90)
 
     # Agent._rollout_params propagates resolved budget to summarize_at_tokens and system prompt
     import verifiers.v1.agent as ag_mod
@@ -262,7 +262,7 @@ def test_rlm_config_fallback_compaction_defaults_and_opt_in(monkeypatch):
     resolved_cfg = params["harness"].config
     assert resolved_cfg.kv_live_limit_tokens == 10240
     assert isinstance(resolved_cfg.compaction, CompactionConfig)
-    assert resolved_cfg.compaction.summarize_at_tokens == 10240
+    assert resolved_cfg.compaction.summarize_at_tokens == int(10240 * 0.90)
     assert "emergency text compaction" in (resolved_cfg.append_to_system_prompt or "").lower()
 
     # _consume_snapshot mirrors nano-rlm's num_compactions into kv_emergency_compactions
