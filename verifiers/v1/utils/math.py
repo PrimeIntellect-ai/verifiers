@@ -1213,6 +1213,24 @@ def _probe_envs(
     return envs
 
 
+def _has_decimal_literal(node: _Expr) -> bool:
+    stack: list[_Expr] = [node]
+    while stack:
+        cur = stack.pop()
+        tag = cur[0]
+        if tag == "num":
+            if "." in cur[2]:
+                return True
+        elif tag in ("neg", "fact"):
+            stack.append(cur[1])
+        elif tag == "func":
+            stack.append(cur[2])
+        elif tag in ("+", "-", "*", "/", "^", "binom", "nthroot", "logbase"):
+            stack.append(cur[1])
+            stack.append(cur[2])
+    return False
+
+
 def _exprs_equivalent(a_norm: str, b_norm: str, deadline: float) -> bool:
     try:
         ast_a = _parse_expr(a_norm, deadline)
@@ -1241,7 +1259,13 @@ def _exprs_equivalent(a_norm: str, b_norm: str, deadline: float) -> bool:
         ):
             return False
         if exact_a is not None and exact_b is not None:
-            return exact_a == exact_b
+            if exact_a == exact_b:
+                return True
+            if _has_decimal_literal(ast_a) or _has_decimal_literal(ast_b):
+                return abs(exact_a - exact_b) * 1_000_000 <= max(
+                    abs(exact_a), abs(exact_b)
+                )
+            return False
         try:
             val_a = _eval_expr(ast_a, {}, deadline)
             val_b = _eval_expr(ast_b, {}, deadline)
