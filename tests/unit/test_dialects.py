@@ -265,6 +265,41 @@ def sse(chunk: dict) -> bytes:
     return b"data: " + json.dumps(chunk).encode() + b"\n\n"
 
 
+def test_chat_stream_accumulates_tool_names_by_index():
+    parser = ChatDialect().stream_parser()
+    for calls in [
+        [
+            {
+                "index": 1,
+                "id": "b",
+                "type": "custom",
+                "custom": {"name": "ha", "input": "x"},
+            },
+            {
+                "index": 0,
+                "id": "a",
+                "type": "function",
+                "function": {"name": "ba", "namespace": "shell", "arguments": "{"},
+            },
+        ],
+        [
+            {"index": 0, "function": {"name": "sh"}},
+            {"index": 1, "custom": {"name": "ha", "input": "y"}},
+        ],
+        [{"index": 0, "function": {"arguments": "}"}}],
+    ]:
+        parser.feed(sse({"choices": [{"index": 0, "delta": {"tool_calls": calls}}]}))
+
+    response = parser.finish()
+    assert response.message.tool_calls == [
+        ToolCall(id="a", name="bash", namespace="shell", arguments="{}"),
+        ToolCall(id="b", type="custom", name="haha", arguments="xy"),
+    ]
+    raw_calls = response.raw["choices"][0]["message"]["tool_calls"]
+    assert raw_calls[0]["function"]["name"] == "bash"
+    assert raw_calls[1]["custom"]["name"] == "haha"
+
+
 @pytest.mark.parametrize(
     "code,status", [("server_error", 502), (500, 500), ("400", 400), (429, 429)]
 )
