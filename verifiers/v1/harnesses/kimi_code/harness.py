@@ -3,8 +3,6 @@
 import tomllib
 from typing import Literal
 
-import tomli_w
-
 from verifiers.v1.acp import ACPConfig, ACPHarness
 from verifiers.v1.clients import ModelContext
 from verifiers.v1.configs.harness import DialectName, HarnessConfig, PinnedVersion
@@ -16,6 +14,7 @@ from verifiers.v1.task import TaskData
 from verifiers.v1.trace import Trace
 from verifiers.v1.types import Message
 from verifiers.v1.utils.logging import get_logger
+from verifiers.v1.utils.toml import dumps as dumps_toml
 
 logger = get_logger(__name__)
 
@@ -109,7 +108,7 @@ class KimiCodeHarness(ACPHarness[KimiCodeHarnessConfig]):
                 else {}
             ),
         }
-        await runtime.write(f"{kimi_home}/config.toml", tomli_w.dumps(config).encode())
+        await runtime.write(f"{kimi_home}/config.toml", dumps_toml(config).encode())
 
         system_prompt, prompt = self.resolve_prompt(data)
         return ACPConfig(
@@ -141,4 +140,4 @@ class KimiCodeHarness(ACPHarness[KimiCodeHarnessConfig]):
         settings.setdefault("permission", {}).setdefault("rules", []).append(
             {"decision": "ask", "scope": "user", "pattern": "*"}
         )
-        await runtime.write(path, tomli_w.dumps(settings).encode())
+        await runtime.write(path, dumps_toml(settings).encode())

@@ -6,8 +6,6 @@ import tomllib
 from pathlib import Path
 from typing import Literal
 
-import tomli_w
-
 from verifiers.v1.acp import ACPConfig, ACPHarness, ACPTurn
 from verifiers.v1.clients import ModelContext
 from verifiers.v1.configs.harness import HarnessConfig, PinnedVersion
@@ -17,6 +15,7 @@ from verifiers.v1.runtimes import Runtime
 from verifiers.v1.task import TaskData
 from verifiers.v1.trace import Trace
 from verifiers.v1.utils.logging import get_logger
+from verifiers.v1.utils.toml import dumps as dumps_toml
 
 logger = get_logger(__name__)
 
@@ -154,7 +153,7 @@ class CodexHarness(ACPHarness[CodexHarnessConfig]):
             "PreToolUse": [{"hooks": [GATE_HANDLER]}],
             "state": {f"{path}:pre_tool_use:0:0": {"trusted_hash": f"sha256:{digest}"}},
         }
-        await runtime.write(path, tomli_w.dumps(settings).encode())
+        await runtime.write(path, dumps_toml(settings).encode())
 
     async def cleanup(self, trace: Trace, runtime: Runtime) -> None:
         await remove_dir(runtime, self.trace_home(trace), "Codex home")
@@ -201,7 +200,7 @@ class CodexHarness(ACPHarness[CodexHarnessConfig]):
                 for name, url in mcp_urls.items()
             },
         }
-        await runtime.write(f"{home}/config.toml", tomli_w.dumps(settings).encode())
+        await runtime.write(f"{home}/config.toml", dumps_toml(settings).encode())
 
         features: dict[str, object] = {
             "apps": False,

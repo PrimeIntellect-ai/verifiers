@@ -40,7 +40,6 @@ dependencies = [
     "uvicorn>=0.52.0",
     "aiohttp>=3.14.1",
     "prime-pydantic-config[toml]>=0.4.3",
-    "tomli-w>=1.0.0",
     "renderers[multimodal]>=0.4.2.dev38",
     "typing_extensions>=4.12.2",
     "mcp==2.2.0",

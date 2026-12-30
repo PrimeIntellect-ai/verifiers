@@ -4296,7 +4296,6 @@ dependencies = [
     { name = "pydantic" },
     { name = "renderers", extra = ["multimodal"] },
     { name = "tenacity" },
-    { name = "tomli-w" },
     { name = "typing-extensions" },
     { name = "uvicorn" },
 ]
