@@ -326,7 +326,7 @@ class AnthropicUsage(BaseModel):
 
 
 class AnthropicMessage(BaseModel):
-    """Permissive parse-only view of an Anthropic `Message` payload."""
+    """Parse-only view of an Anthropic `Message` payload (requires core envelope fields, allows extra keys)."""
 
     model_config = ConfigDict(extra="allow")
 

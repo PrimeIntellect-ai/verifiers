@@ -267,33 +267,53 @@ class _UVProcess:
             repo_url = project_path[len(_GIT_URL_PREFIX) :]
             clone_dir = tempfile.mkdtemp(prefix="openenv-uv-clone-")
             self._clone_dir = clone_dir
+            git_proc: asyncio.subprocess.Process | None = None
             try:
-                await asyncio.to_thread(
-                    subprocess.run,
-                    ["git", "clone", "--depth", "1", repo_url, clone_dir],
-                    check=True,
-                    capture_output=True,
-                    text=True,
-                    timeout=self.context_timeout_s,
+                git_proc = await asyncio.create_subprocess_exec(
+                    "git",
+                    "clone",
+                    "--depth",
+                    "1",
+                    repo_url,
+                    clone_dir,
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE,
+                )
+                _, stderr = await asyncio.wait_for(
+                    git_proc.communicate(),
+                    timeout=max(0.0, deadline - time.monotonic()),
                 )
             except FileNotFoundError as exc:
                 await run_shielded(self.stop())
                 raise RuntimeError(
                     f"`git` executable not found; required to clone {project_path!r}."
                 ) from exc
-            except subprocess.CalledProcessError as exc:
-                await run_shielded(self.stop())
-                raise RuntimeError(
-                    f"Failed to clone {repo_url!r}: {exc.stderr}"
-                ) from exc
-            except subprocess.TimeoutExpired as exc:
+            except TimeoutError as exc:
+                if git_proc is not None and git_proc.returncode is None:
+                    git_proc.kill()
+                    with suppress(TimeoutError, OSError):
+                        await run_shielded(
+                            asyncio.wait_for(git_proc.wait(), timeout=5.0)
+                        )
                 await run_shielded(self.stop())
                 raise RuntimeError(
                     f"Timed out cloning {repo_url!r} after {self.context_timeout_s:.1f}s"
                 ) from exc
             except BaseException:
+                if git_proc is not None and git_proc.returncode is None:
+                    git_proc.kill()
+                    with suppress(TimeoutError, OSError):
+                        await run_shielded(
+                            asyncio.wait_for(git_proc.wait(), timeout=5.0)
+                        )
                 await run_shielded(self.stop())
                 raise
+            if git_proc.returncode != 0:
+                await run_shielded(self.stop())
+                raise RuntimeError(
+                    f"Failed to clone {repo_url!r}: "
+                    f"{stderr.decode('utf-8', errors='replace')}"
+                )
             project_path = clone_dir
 
         command = [

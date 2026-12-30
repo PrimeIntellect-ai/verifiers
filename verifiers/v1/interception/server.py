@@ -1131,8 +1131,12 @@ class InterceptionServer(Interception):
         while not server.started and not self._serve_task.done():
             await asyncio.sleep(0.005)
         if not server.started:
+            task = self._serve_task
+            self._server = None
+            self._serve_task = None
             sock.close()
-            await self._serve_task
+            if task is not None:
+                await task
             raise RuntimeError(
                 f"Failed to start interception server on {self.host}:{self.port}"
             )
