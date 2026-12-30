@@ -327,6 +327,7 @@ def _networks(services: dict, networks: dict) -> None:
         if mode is None:
             if not service.get("networks"):
                 service["networks"] = {"default": {}}
+            if "default" in service["networks"]:
                 networks.setdefault("default", {})
         elif "networks" in service:
             raise SandboxError(f"{name!r} cannot set both network_mode and networks")
