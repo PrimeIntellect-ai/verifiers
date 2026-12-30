@@ -838,6 +838,19 @@ class _MathParser:
             return ("^", call, power_expr)
         return call
 
+    def _parse_var_subscript(self, name: str) -> str:
+        if self.peek().kind != "_":
+            return name
+        self.consume("_")
+        if self.peek().kind == "{":
+            self.consume("{")
+            parts: list[str] = []
+            while self.peek().kind not in ("}", "EOF"):
+                parts.append(self.consume().value)
+            self.consume("}")
+            return f"{name}_{''.join(parts)}"
+        return f"{name}_{self.consume().value}"
+
     def parse_atom(self, depth: int) -> _Expr:
         self._tick(depth)
         tok = self.peek()
@@ -846,18 +859,7 @@ class _MathParser:
             return ("num", float(tok.value), tok.value)
         if tok.kind == "VAR":
             self.consume()
-            name = tok.value
-            if self.peek().kind == "_":
-                self.consume("_")
-                if self.peek().kind == "{":
-                    self.consume("{")
-                    parts: list[str] = []
-                    while self.peek().kind not in ("}", "EOF"):
-                        parts.append(self.consume().value)
-                    self.consume("}")
-                    name = f"{name}_{''.join(parts)}"
-                else:
-                    name = f"{name}_{self.consume().value}"
+            name = self._parse_var_subscript(tok.value)
             if name in _CONST_NAMES:
                 return ("const", name)
             return ("var", name)
@@ -904,7 +906,7 @@ class _MathParser:
             if cmd in _UNARY_FUNCS:
                 return self._parse_func_call(_UNARY_FUNCS[cmd], depth + 1)
             if cmd in _GREEK_VARS:
-                return ("var", cmd)
+                return ("var", self._parse_var_subscript(cmd))
             raise _MathParseError(f"unsupported command \\{cmd}")
         if tok.kind == "(":
             self.consume("(")
@@ -1313,14 +1315,164 @@ def _probe_envs(
     return envs
 
 
+_EXACT_PROBE_DENOMS = (
+    10007,
+    10009,
+    10037,
+    10039,
+    10061,
+    10067,
+    10069,
+    10079,
+    10091,
+    10093,
+    10099,
+    10103,
+)
+
+
 def _probe_exact_envs(
     all_vars: list[str], literal_nums: set[float]
 ) -> list[dict[str, Fraction]]:
-    """Convert probe environments into exact bounded `Fraction` assignments."""
-    return [
-        {k: Fraction(round(v.real * 1000), 1000) for k, v in env.items()}
-        for env in _probe_envs(all_vars, literal_nums)
-    ]
+    """Convert probe environments into exact `Fraction` assignments with distinct prime denominators.
+
+    Using distinct large prime denominators (`10007..10103`) avoids aligning with decimal
+    lattices such as `1/1000`, so `\\lfloor 1000x \\rfloor` cannot match `1000x` across probes.
+    """
+    envs = _probe_envs(all_vars, literal_nums)
+    result: list[dict[str, Fraction]] = []
+    for step, env in enumerate(envs):
+        denom = _EXACT_PROBE_DENOMS[step % len(_EXACT_PROBE_DENOMS)]
+        result.append(
+            {k: Fraction(round(v.real * denom), denom) for k, v in env.items()}
+        )
+    return result
+
+
+def _ast_has_decimal_literal(node: _Expr) -> bool:
+    stack: list[_Expr] = [node]
+    while stack:
+        cur = stack.pop()
+        tag = cur[0]
+        if tag == "num":
+            raw = cur[2]
+            if "." in raw or "e" in raw or "E" in raw:
+                return True
+        elif tag in ("neg", "fact", "dfact"):
+            stack.append(cur[1])
+        elif tag == "func":
+            stack.append(cur[2])
+        elif tag in ("+", "-", "*", "/", "^", "binom", "nthroot", "logbase"):
+            stack.append(cur[1])
+            stack.append(cur[2])
+    return False
+
+
+def _frac_to_num_node(val: Fraction) -> _Expr:
+    if val.denominator == 1:
+        num = val.numerator
+        if num < 0:
+            return ("neg", ("num", float(-num), str(-num)))
+        return ("num", float(num), str(num))
+    num = val.numerator
+    den = val.denominator
+    if num < 0:
+        return (
+            "neg",
+            ("/", ("num", float(-num), str(-num)), ("num", float(den), str(den))),
+        )
+    return ("/", ("num", float(num), str(num)), ("num", float(den), str(den)))
+
+
+def _simplify_exact_sums(node: _Expr, deadline: float) -> _Expr:
+    """Fold exact rational subtrees and cancel exact additive constants across sums/differences.
+
+    Preserves exact integer/rational differences inside mixed irrational expressions such as
+    `(10000000000000001 + \\sqrt{2}) - 10000000000000000` -> `1 + \\sqrt{2}`, preventing float
+    cancellation from dropping the unit difference before numerical evaluation.
+    """
+    tag = node[0]
+    if tag in ("num", "const", "var"):
+        return node
+    if tag == "neg":
+        inner = _simplify_exact_sums(node[1], deadline)
+        val = _eval_exact(inner, deadline)
+        if val is not None:
+            return _frac_to_num_node(-val)
+        return ("neg", inner)
+    if tag in ("+", "-"):
+        terms: list[tuple[int, _Expr]] = []
+        stack: list[tuple[int, _Expr]] = [(1, node)]
+        while stack:
+            sgn, cur = stack.pop()
+            if cur[0] == "+":
+                stack.append((sgn, cur[2]))
+                stack.append((sgn, cur[1]))
+            elif cur[0] == "-":
+                stack.append((-sgn, cur[2]))
+                stack.append((sgn, cur[1]))
+            elif cur[0] == "neg":
+                stack.append((-sgn, cur[1]))
+            else:
+                terms.append((sgn, _simplify_exact_sums(cur, deadline)))
+        exact_sum = Fraction(0)
+        has_exact = False
+        symbolic_terms: list[tuple[int, _Expr]] = []
+        for sgn, term in terms:
+            val = _eval_exact(term, deadline)
+            if val is not None:
+                cand = exact_sum + (val if sgn > 0 else -val)
+                if _exact_fits(cand):
+                    exact_sum = cand
+                    has_exact = True
+                    continue
+            symbolic_terms.append((sgn, term))
+        rebuilt: _Expr | None = None
+        if has_exact and (exact_sum != 0 or not symbolic_terms):
+            rebuilt = _frac_to_num_node(exact_sum)
+        for sgn, term in symbolic_terms:
+            if rebuilt is None:
+                rebuilt = term if sgn > 0 else ("neg", term)
+            elif sgn > 0:
+                rebuilt = ("+", rebuilt, term)
+            else:
+                rebuilt = ("-", rebuilt, term)
+        assert rebuilt is not None
+        return rebuilt
+    if tag == "func":
+        return ("func", node[1], _simplify_exact_sums(node[2], deadline))
+    if tag in ("fact", "dfact"):
+        inner = _simplify_exact_sums(node[1], deadline)
+        rebuilt_u: _Expr = (tag, inner)
+        val = _eval_exact(rebuilt_u, deadline)
+        return _frac_to_num_node(val) if val is not None else rebuilt_u
+    if tag in ("*", "/", "^", "binom", "nthroot", "logbase"):
+        left = _simplify_exact_sums(node[1], deadline)
+        right = _simplify_exact_sums(node[2], deadline)
+        rebuilt_b: _Expr = (tag, left, right)
+        val = _eval_exact(rebuilt_b, deadline)
+        return _frac_to_num_node(val) if val is not None else rebuilt_b
+    return node
+
+
+def _has_inexact_float_literal(node: _Expr) -> bool:
+    """True when an AST still contains a large integer literal (> 2^53) that float() rounds."""
+    stack: list[_Expr] = [node]
+    while stack:
+        cur = stack.pop()
+        tag = cur[0]
+        if tag == "num":
+            raw = cur[2]
+            if raw.isdigit() and len(raw) >= 16 and int(raw) > (1 << 53):
+                return True
+        elif tag in ("neg", "fact", "dfact"):
+            stack.append(cur[1])
+        elif tag == "func":
+            stack.append(cur[2])
+        elif tag in ("+", "-", "*", "/", "^", "binom", "nthroot", "logbase"):
+            stack.append(cur[1])
+            stack.append(cur[2])
+    return False
 
 
 def _probe_exact_ratio(
@@ -1473,8 +1625,12 @@ def _exprs_equivalent(a_norm: str, b_norm: str, deadline: float) -> bool:
                     return abs(exact_a - exact_b) <= tol
             return False
         try:
-            val_a = _eval_expr(ast_a, {}, deadline)
-            val_b = _eval_expr(ast_b, {}, deadline)
+            simp_a = _simplify_exact_sums(ast_a, deadline)
+            simp_b = _simplify_exact_sums(ast_b, deadline)
+            if _has_inexact_float_literal(simp_a) or _has_inexact_float_literal(simp_b):
+                return False
+            val_a = _eval_expr(simp_a, {}, deadline)
+            val_b = _eval_expr(simp_b, {}, deadline)
         except (
             _MathParseError,
             ValueError,
@@ -1485,8 +1641,10 @@ def _exprs_equivalent(a_norm: str, b_norm: str, deadline: float) -> bool:
             return False
         return _complex_close(val_a, val_b)
 
-    # Try exact rational probing first (immune to catastrophic float cancellation such as
-    # `(x + 1e16) - 1e16` vs `x`, and exact on tiny coefficients like `1e-20*x` vs `-1e-20*x`).
+    # Try exact rational probing first when no decimal literals are present (immune to
+    # catastrophic float cancellation such as `(x + 1e16) - 1e16` vs `x`). When decimal
+    # literals are present (e.g. `0.3333333333x` vs `x/3`), fall through to float probing
+    # unless exact probing confirms equality.
     if not has_imag:
         exact_res = _probe_exact_ratio(
             ast_a,
@@ -1497,8 +1655,12 @@ def _exprs_equivalent(a_norm: str, b_norm: str, deadline: float) -> bool:
             require_positive=False,
             require_unit=True,
         )
-        if exact_res is not None:
-            return exact_res
+        if exact_res is True:
+            return True
+        if exact_res is False and not (
+            _ast_has_decimal_literal(ast_a) or _ast_has_decimal_literal(ast_b)
+        ):
+            return False
 
     # Probe across multiple scales and around AST constants, skipping domain errors
     # (and real-expression probes where both sides leave the real domain AND disagree,
@@ -1821,6 +1983,19 @@ def _inequalities_equivalent(g_diff: str, p_diff: str, deadline: float) -> bool:
     return ratio is None and zero_matched >= 4
 
 
+def _has_symbolic_var(*exprs: str, deadline: float) -> bool:
+    for s in exprs:
+        try:
+            ast = _parse_expr(s, deadline)
+        except (_MathParseError, ValueError, OverflowError, RecursionError):
+            return True
+        v: set[str] = set()
+        _collect_ast_info(ast, v, set())
+        if v:
+            return True
+    return False
+
+
 def _compare_inequalities(
     g_ineq: tuple[list[str], list[str]],
     p_ineq: tuple[list[str], list[str]],
@@ -1840,20 +2015,24 @@ def _compare_inequalities(
             return False
         # Direct operand match preserves per-operand decimal rounding tolerance
         # (e.g. `0.333333 < 1` vs `\frac{1}{3} < 1` and `1 > 0.333333` vs `\frac{1}{3} < 1`).
+        # Skip direct shortcut when `_inequalities_equivalent` would be needed to distinguish
+        # tiny opposite-sign symbolic expressions (`1e-20*x > 0` vs `-1e-20*x > 0`).
         same_dir = g_op == p_op
+        if _inequalities_equivalent(g_diff, p_diff, deadline):
+            return True
         if (
             same_dir
             and _exprs_equivalent(g_lhs, p_lhs, deadline)
             and _exprs_equivalent(g_rhs, p_rhs, deadline)
+            and not _has_symbolic_var(g_lhs, g_rhs, p_lhs, p_rhs, deadline=deadline)
         ):
             return True
-        if (
+        return (
             not same_dir
             and _exprs_equivalent(g_lhs, p_rhs, deadline)
             and _exprs_equivalent(g_rhs, p_lhs, deadline)
-        ):
-            return True
-        return _inequalities_equivalent(g_diff, p_diff, deadline)
+            and not _has_symbolic_var(g_lhs, g_rhs, p_lhs, p_rhs, deadline=deadline)
+        )
 
     g_triples = [
         (g_operands[i], g_ops[i], g_operands[i + 1]) for i in range(len(g_ops))
@@ -1956,6 +2135,8 @@ def _equations_equivalent(g_diff: str, p_diff: str, deadline: float) -> bool:
         try:
             vg = _eval_expr(ast_g, env, deadline)
             vp = _eval_expr(ast_p, env, deadline)
+            abs_vp = abs(vp)
+            abs_vg = abs(vg)
         except (
             _MathParseError,
             ValueError,
@@ -1964,27 +2145,28 @@ def _equations_equivalent(g_diff: str, p_diff: str, deadline: float) -> bool:
             RecursionError,
         ):
             continue
-        if (
-            not has_imag
-            and abs(vg.imag) > _MATH_ABS_TOL
-            and abs(vp.imag) > _MATH_ABS_TOL
-            and not _complex_close(vg, vp)
-        ):
-            continue
-        if abs(vp) <= _MATH_ABS_TOL:
-            if abs(vg) > _MATH_ABS_TOL:
+        if abs_vp <= _MATH_ABS_TOL:
+            if abs_vg > _MATH_ABS_TOL:
                 return False
             zero_matched += 1
             continue
-        if abs(vg) <= _MATH_ABS_TOL:
+        if abs_vg <= _MATH_ABS_TOL:
             return False
-        cur = vg / vp
+        try:
+            cur = vg / vp
+            abs_cur = abs(cur)
+        except (OverflowError, ZeroDivisionError):
+            continue
         if cur == 0 or not (math.isfinite(cur.real) and math.isfinite(cur.imag)):
             return False
         if ratio is None:
             ratio = cur
-        elif abs(cur - ratio) > _MATH_REL_TOL * max(abs(cur), abs(ratio)):
-            return False
+        else:
+            try:
+                if abs(cur - ratio) > _MATH_REL_TOL * max(abs_cur, abs(ratio)):
+                    return False
+            except OverflowError:
+                return False
         matched += 1
     if matched >= 4:
         return True
@@ -2020,15 +2202,40 @@ def _dedupe_math_items(items: list[str], deadline: float, depth: int) -> list[st
 def _compare_unordered(
     g_items: list[str], p_items: list[str], deadline: float, depth: int
 ) -> bool:
-    if depth > _MATH_MAX_DEPTH or len(g_items) != len(p_items):
+    """Perfect bipartite matching between unordered items (handles overlapping tolerances)."""
+    n = len(g_items)
+    if depth > _MATH_MAX_DEPTH or n != len(p_items):
         return False
-    used = [False] * len(p_items)
-    for gi in g_items:
-        for idx, pi in enumerate(p_items):
-            if not used[idx] and _compare_math_normalized(gi, pi, deadline, depth + 1):
-                used[idx] = True
-                break
-        else:
+    match_p = [-1] * n
+    adj_cache: dict[int, list[int]] = {}
+
+    def _neighbors(g_idx: int) -> list[int]:
+        cached = adj_cache.get(g_idx)
+        if cached is not None:
+            return cached
+        gi = g_items[g_idx]
+        neighbors = [
+            p_idx
+            for p_idx, pi in enumerate(p_items)
+            if _compare_math_normalized(gi, pi, deadline, depth + 1)
+        ]
+        adj_cache[g_idx] = neighbors
+        return neighbors
+
+    def _augment(g_idx: int, visited: list[bool]) -> bool:
+        for p_idx in _neighbors(g_idx):
+            if visited[p_idx]:
+                continue
+            visited[p_idx] = True
+            if match_p[p_idx] == -1 or _augment(match_p[p_idx], visited):
+                match_p[p_idx] = g_idx
+                return True
+        return False
+
+    for g_idx in range(n):
+        if time.monotonic() > deadline:
+            return False
+        if not _augment(g_idx, [False] * n):
             return False
     return True
 
