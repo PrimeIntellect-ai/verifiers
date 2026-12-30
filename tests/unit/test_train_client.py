@@ -4,15 +4,22 @@ import json
 import threading
 
 import httpx
+import numpy as np
 import pytest
 from openai import AsyncOpenAI
 from renderers.base import MediaPlaceholder, ParsedResponse, RenderedTokens
 
 import verifiers.v1 as vf
 from verifiers.v1 import graph
-from verifiers.v1.clients.train import ElasticRendererPool, RendererSlot, TrainClient
+from verifiers.v1.clients.train import (
+    ElasticRendererPool,
+    RendererSlot,
+    TrainClient,
+    response_from_generate,
+)
 from verifiers.v1.configs.sampling import SamplingConfig
 from verifiers.v1.dialects import ChatDialect
+from verifiers.v1.errors import ProviderError
 from verifiers.v1.types import ImageUrlContentPart, UserMessage
 
 MODEL = "scripted-image-model"
@@ -70,7 +77,7 @@ def renderer():
     del ElasticRendererPool._renderers[pool.key]
 
 
-def _engine(requests: list[dict]) -> AsyncOpenAI:
+def _engine(requests: list[dict], *, truncate_logprobs: bool = False) -> AsyncOpenAI:
     def respond(request: httpx.Request) -> httpx.Response:
         if request.url.path == "/v1/models":
             return httpx.Response(200, json={"data": []})
@@ -79,6 +86,8 @@ def _engine(requests: list[dict]) -> AsyncOpenAI:
         ids = body["token_ids"]
         images = [i for i, token in enumerate(ids) if token == IMAGE]
         logprobs = [{"token": f"token_id:{i}", "logprob": -0.5} for i in (5, STOP)]
+        if truncate_logprobs:
+            logprobs.pop()
         choice = {
             "token_ids": [5, STOP],
             "finish_reason": "stop",
@@ -154,3 +163,30 @@ async def test_images_for_a_text_model_are_not_sent(monkeypatch, renderer):
         )
     assert (requests, renderer.calls) == ([], [])
     await client.close()
+
+
+@pytest.mark.parametrize(
+    "values",
+    [[], [0.0, 0.0], [True], ["0"], [np.nan], [np.inf], [1e100], [[0.0]], None],
+)
+def test_invalid_sampled_evidence_is_a_provider_error(values):
+    with pytest.raises(ProviderError, match="logprobs"):
+        response_from_generate(
+            {"completion_ids": [42], "completion_logprobs": values},
+            "test",
+            RenderedTokens(token_ids=[]),
+        )
+
+
+async def test_truncated_engine_logprobs_are_a_provider_error(monkeypatch, renderer):
+    monkeypatch.setenv("SCRIPTED_KEY", "scripted")
+    client = TrainClient(vf.TrainClientConfig(api_key_var="SCRIPTED_KEY"))
+    client.client = _engine([], truncate_logprobs=True)
+    turn = graph.prepare_turn(_trace(), [_user("https://a.invalid/0.png")])
+    try:
+        with pytest.raises(ProviderError, match="does not match logprob count"):
+            await client.get_response(
+                ChatDialect(), {"model": MODEL}, SamplingConfig(), turn=turn
+            )
+    finally:
+        await client.close()
