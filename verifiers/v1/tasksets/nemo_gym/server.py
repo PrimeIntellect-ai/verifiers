@@ -13,9 +13,9 @@
 #     "hydra-core",
 #     "itsdangerous",
 #     "mcp>=1.27,<2",
+#     "meteorjson[orjson]>=3.13.0,<4",  # NeMo's server_utils imports orjson.
 #     "omegaconf",
 #     "openai>=2.9",
-#     "orjson",
 #     "pandas",
 #     "pydantic",
 #     "pydot",
