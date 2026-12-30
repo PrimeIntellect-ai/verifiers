@@ -15,6 +15,7 @@ from uuid import uuid4
 from pydantic_config import cli
 
 import verifiers.v1 as vf
+from verifiers.v1.cli.checks import selected_tasks
 from verifiers.v1.cli.output import save_config
 from verifiers.v1.cli.resolve import (
     extract_id,
@@ -31,7 +32,7 @@ from verifiers.v1.trace import AgentInfo, Error, Trace, TraceTask
 from verifiers.v1.utils.compile import resolve_runtime_config
 from verifiers.v1.utils.concurrency import gather_owned
 from verifiers.v1.utils.decorators import invoke
-from verifiers.v1.utils.interrupt import preparing_taskset, run_interruptible
+from verifiers.v1.utils.interrupt import run_interruptible
 from verifiers.v1.utils.logging import get_logger, setup_logging
 from verifiers.v1.utils.trace_store import append_trace
 
@@ -261,19 +262,7 @@ async def debug_task(task: Task, config: DebugConfig) -> tuple[Trace, bool]:
 
 
 async def run_debug(config: DebugConfig) -> list[Trace]:
-    with preparing_taskset():
-        taskset = vf.load_taskset(config.taskset).select(config.select)
-        if not taskset.bounded:
-            raise ValueError(
-                f"{type(taskset).__name__} is infinite - bound the run with -n"
-            )
-        tasks = list(taskset)
-    if isinstance(config.runtime, vf.SubprocessConfig) and any(
-        type(t).NEEDS_CONTAINER or t.data.image for t in tasks
-    ):
-        raise SystemExit(
-            "taskset needs a container runtime to debug - pass --runtime.type docker (or prime)"
-        )
+    tasks = selected_tasks(config, "debug")
 
     out = output_path(config)
     save_config(config, out, "debug.json")
@@ -305,7 +294,12 @@ async def run_debug(config: DebugConfig) -> list[Trace]:
             raise asyncio.CancelledError
         return trace
 
-    return await gather_owned(one(task) for task in tasks)
+    # Keep a window of completed traces waiting to be written alongside the
+    # active debug tasks, as in validation.
+    return await gather_owned(
+        (one(task) for task in tasks),
+        max_pending=2 * config.max_concurrent if config.max_concurrent else None,
+    )
 
 
 def main(argv: list[str] | None = None) -> None:

@@ -52,7 +52,7 @@ def run_interruptible(coro: Coroutine[Any, Any, T]) -> T:
                 and asyncio.current_task(loop) is owner
             ):
                 # A synchronous loader can block in e.g. subprocess.run. Unwind
-                # that call now, before any work from the taskset is running.
+                # that call now. The owner still joins any earlier rollouts.
                 interrupted = True
                 raise asyncio.CancelledError
             # Raising KeyboardInterrupt in the loop itself would cancel every

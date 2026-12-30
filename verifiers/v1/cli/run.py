@@ -114,8 +114,17 @@ async def run_episodes(
                 return
             yield run_one(slot)
 
+    # Allow one window of writes alongside the active episodes. An episode
+    # retry releases its permit during backoff. Keep admitting work in that
+    # case so sleeping retries cannot stall the whole run.
+    retries = config.env.retries
+    window = None
+    if config.max_concurrent and not (
+        retries.max_retries or any(rule.max_retries for rule in retries.rules)
+    ):
+        window = 2 * config.max_concurrent
     async with env.serving():
-        results = await gather_owned(rollouts())
+        results = await gather_owned(rollouts(), max_pending=window, collect=collect)
     if collect:
         return [episode for episode in results if episode is not None]
     return ok, episodes, reward_sum / traces if traces else 0.0
