@@ -499,7 +499,7 @@ class _WebSocket:
         self._writer = writer
         self._max_msg_size = max_msg_size
         self._write_lock = asyncio.Lock()
-        self._messages: asyncio.Queue[str | BaseException] = asyncio.Queue()
+        self._messages: asyncio.Queue[str | BaseException] = asyncio.Queue(maxsize=16)
         self._error: BaseException | None = None
         self.closed = False
         self._reader_task = asyncio.create_task(self._read_loop())
@@ -644,8 +644,7 @@ class _WebSocket:
             await self._writer.drain()
 
     async def _read_loop(self) -> None:
-        fragments: list[bytes] = []
-        total = 0
+        buf = bytearray()
         try:
             while True:
                 head = await self._reader.readexactly(2)
@@ -662,7 +661,7 @@ class _WebSocket:
                 if opcode in (0x8, 0x9, 0xA):
                     if length > 125:
                         raise RuntimeError("WebSocket control frame exceeded 125 bytes")
-                elif total + length > self._max_msg_size:
+                elif len(buf) + length > self._max_msg_size:
                     raise RuntimeError(
                         f"WebSocket message exceeded max size ({self._max_msg_size} bytes)"
                     )
@@ -678,16 +677,16 @@ class _WebSocket:
                 if opcode == 0x8:  # close
                     self.closed = True
                     self._error = ConnectionError("WebSocket closed by server")
-                    self._messages.put_nowait(self._error)
+                    with suppress(asyncio.QueueFull):
+                        self._messages.put_nowait(self._error)
                     return
                 if opcode in (0x0, 0x1, 0x2):
-                    fragments.append(payload)
-                    total += len(payload)
+                    if payload:
+                        buf.extend(payload)
                     if fin:
-                        message = b"".join(fragments).decode("utf-8")
-                        fragments.clear()
-                        total = 0
-                        self._messages.put_nowait(message)
+                        message = bytes(buf).decode("utf-8")
+                        buf.clear()
+                        await self._messages.put(message)
         except asyncio.CancelledError:
             raise
         except (
@@ -699,7 +698,8 @@ class _WebSocket:
         ) as exc:
             self.closed = True
             self._error = exc
-            self._messages.put_nowait(exc)
+            with suppress(asyncio.QueueFull):
+                self._messages.put_nowait(exc)
 
     async def send_json(self, data: dict[str, Any]) -> None:
         await self._send_frame(0x1, json.dumps(data).encode("utf-8"))
@@ -754,6 +754,11 @@ class _OpenEnvClient:
         cls, repo_id: str, *, use_docker: bool = False, **provider_kwargs: Any
     ) -> _OpenEnvClient:
         kwargs = dict(provider_kwargs)
+        if "provider" in kwargs:
+            raise ValueError(
+                "The `provider` argument is not supported; pass `use_docker=True` "
+                "or `base_url` to connect to a remote OpenEnv server."
+            )
         port = kwargs.pop("port", None)
         env_vars = kwargs.pop("env_vars", None)
         workers = kwargs.pop("workers", 1)
