@@ -512,8 +512,26 @@ def _strip_thousands(s: str) -> str:
     return _THOUSANDS_RE.sub(lambda m: m.group(1).replace(",", ""), s)
 
 
+_WS_TOKEN_BOUNDARY_RE = re.compile(
+    r"(?:\d\s+\d|[0-9.]\s+[eE]\s*[+-]?\s*\d|[0-9.][eE]\s+[+-]?\s*\d|[0-9.][eE][+-]\s+\d|[a-zA-Z]\s+[a-zA-Z])"
+)
+
+
 def _strip_ws(s: str) -> str:
     return re.sub(r"\s+", "", s)
+
+
+def _same_normalized_text(a: str, b: str) -> bool:
+    """Fast-path equality that rejects whitespace removals which would merge distinct tokens.
+
+    For example, `2 e + 3` (`2 * e + 3`) must not collapse into `2e+3` (`2000`), and
+    `s i n x` must not collapse into `sinx`.
+    """
+    if a == b:
+        return True
+    if _strip_ws(a) != _strip_ws(b):
+        return False
+    return not (_WS_TOKEN_BOUNDARY_RE.search(a) or _WS_TOKEN_BOUNDARY_RE.search(b))
 
 
 class _Token:
@@ -1127,11 +1145,17 @@ def _exact_fits(val: Fraction) -> bool:
     )
 
 
-def _eval_exact(node: _Expr, deadline: float) -> Fraction | None:
+def _eval_exact(
+    node: _Expr, deadline: float, env: dict[str, Fraction] | None = None
+) -> Fraction | None:
     """Evaluate a pure rational expression with bounded exact precision, or return None."""
     if time.monotonic() > deadline:
         raise _MathParseError("evaluation timeout")
     tag = node[0]
+    if tag == "var":
+        if env is None or node[1] not in env:
+            return None
+        return env[node[1]]
     if tag == "num":
         try:
             decimal_value = Decimal(node[2])
@@ -1146,28 +1170,28 @@ def _eval_exact(node: _Expr, deadline: float) -> Fraction | None:
         val = Fraction(decimal_value)
         return val if _exact_fits(val) else None
     if tag == "neg":
-        val = _eval_exact(node[1], deadline)
+        val = _eval_exact(node[1], deadline, env)
         return None if val is None else -val
     if tag == "+":
-        a, b = _eval_exact(node[1], deadline), _eval_exact(node[2], deadline)
+        a, b = _eval_exact(node[1], deadline, env), _eval_exact(node[2], deadline, env)
         if a is None or b is None:
             return None
         res = a + b
         return res if _exact_fits(res) else None
     if tag == "-":
-        a, b = _eval_exact(node[1], deadline), _eval_exact(node[2], deadline)
+        a, b = _eval_exact(node[1], deadline, env), _eval_exact(node[2], deadline, env)
         if a is None or b is None:
             return None
         res = a - b
         return res if _exact_fits(res) else None
     if tag == "*":
-        a, b = _eval_exact(node[1], deadline), _eval_exact(node[2], deadline)
+        a, b = _eval_exact(node[1], deadline, env), _eval_exact(node[2], deadline, env)
         if a is None or b is None:
             return None
         res = a * b
         return res if _exact_fits(res) else None
     if tag == "/":
-        a, b = _eval_exact(node[1], deadline), _eval_exact(node[2], deadline)
+        a, b = _eval_exact(node[1], deadline, env), _eval_exact(node[2], deadline, env)
         if a is None or b is None:
             return None
         if b == 0:
@@ -1175,7 +1199,7 @@ def _eval_exact(node: _Expr, deadline: float) -> Fraction | None:
         res = a / b
         return res if _exact_fits(res) else None
     if tag == "^":
-        a, b = _eval_exact(node[1], deadline), _eval_exact(node[2], deadline)
+        a, b = _eval_exact(node[1], deadline, env), _eval_exact(node[2], deadline, env)
         if a is None or b is None or b.denominator != 1 or abs(b.numerator) > 1000:
             return None
         if a == 0 and b.numerator < 0:
@@ -1188,7 +1212,7 @@ def _eval_exact(node: _Expr, deadline: float) -> Fraction | None:
             return None
         return a**b.numerator
     if tag == "fact":
-        val = _eval_exact(node[1], deadline)
+        val = _eval_exact(node[1], deadline, env)
         if (
             val is None
             or val.denominator != 1
@@ -1198,7 +1222,7 @@ def _eval_exact(node: _Expr, deadline: float) -> Fraction | None:
             return None
         return Fraction(math.factorial(val.numerator))
     if tag == "dfact":
-        val = _eval_exact(node[1], deadline)
+        val = _eval_exact(node[1], deadline, env)
         if (
             val is None
             or val.denominator != 1
@@ -1209,7 +1233,10 @@ def _eval_exact(node: _Expr, deadline: float) -> Fraction | None:
         res = Fraction(_double_factorial(val.numerator))
         return res if _exact_fits(res) else None
     if tag == "binom":
-        nv, kv = _eval_exact(node[1], deadline), _eval_exact(node[2], deadline)
+        nv, kv = (
+            _eval_exact(node[1], deadline, env),
+            _eval_exact(node[2], deadline, env),
+        )
         if (
             nv is None
             or kv is None
@@ -1223,7 +1250,7 @@ def _eval_exact(node: _Expr, deadline: float) -> Fraction | None:
         res = Fraction(math.comb(nv.numerator, kv.numerator))
         return res if _exact_fits(res) else None
     if tag == "func" and node[1] in {"abs", "floor", "ceil"}:
-        val = _eval_exact(node[2], deadline)
+        val = _eval_exact(node[2], deadline, env)
         if val is None:
             return None
         if node[1] == "abs":
@@ -1256,13 +1283,14 @@ def _probe_envs(
     scales = (0.7, 3.0, 12.0, 40.0, 150.0)
     envs: list[dict[str, complex]] = []
 
-    # Multi-scale probes alternating all-positive and mixed-sign assignments.
+    # Multi-scale probes alternating all-positive and independently signed assignments.
     for step in range(_MATH_PROBE_POINTS * 2):
         scale = scales[(step // 2) % len(scales)]
         use_negative_pattern = step % 2 == 1
         env: dict[str, complex] = {}
-        for var_idx, var in enumerate(all_vars):
-            neg = use_negative_pattern and (((step // 2) + var_idx) % 2 == 0)
+        for var in all_vars:
+            state = (state * 1664525 + 1013904223) & 0xFFFFFFFF
+            neg = use_negative_pattern and bool(state & 0x80000000)
             state, val = _next_probe_value(state, negative=neg, scale=scale)
             env[var] = val
         envs.append(env)
@@ -1277,11 +1305,80 @@ def _probe_envs(
                 env = {}
                 for var_idx, var in enumerate(all_vars):
                     state = (state * 1664525 + 1013904223) & 0xFFFFFFFF
+                    var_sign = -1.0 if (state & 0x80000000) else 1.0
                     jitter = 0.03 * ((state / 0xFFFFFFFF) + var_idx + 1)
-                    env[var] = complex(sign * (anchor + offset + jitter))
+                    env[var] = complex(sign * var_sign * (anchor + offset + jitter))
                 envs.append(env)
 
     return envs
+
+
+def _probe_exact_envs(
+    all_vars: list[str], literal_nums: set[float]
+) -> list[dict[str, Fraction]]:
+    """Convert probe environments into exact bounded `Fraction` assignments."""
+    return [
+        {k: Fraction(round(v.real * 1000), 1000) for k, v in env.items()}
+        for env in _probe_envs(all_vars, literal_nums)
+    ]
+
+
+def _probe_exact_ratio(
+    ast_g: _Expr,
+    ast_p: _Expr,
+    all_vars: list[str],
+    literal_nums: set[float],
+    deadline: float,
+    *,
+    require_positive: bool,
+    require_unit: bool = False,
+) -> bool | None:
+    """Exact `Fraction` ratio/equality check for rational symbolic expressions.
+
+    Returns `True`/`False` when exact evaluation covers at least 4 probes without
+    falling back to floats, or `None` when either AST uses non-rational operations
+    (trig, logs, radicals, etc.) or overflows exact bit limits.
+    """
+    ratio: Fraction | None = None
+    matched = 0
+    zero_matched = 0
+    for fenv in _probe_exact_envs(all_vars, literal_nums):
+        try:
+            eg = _eval_exact(ast_g, deadline, fenv)
+            ep = _eval_exact(ast_p, deadline, fenv)
+        except (
+            _MathParseError,
+            ValueError,
+            OverflowError,
+            ZeroDivisionError,
+            RecursionError,
+        ):
+            continue
+        if eg is None or ep is None:
+            return None
+        if require_unit:
+            if eg != ep:
+                return False
+            matched += 1
+            continue
+        if ep == 0:
+            if eg != 0:
+                return False
+            zero_matched += 1
+            continue
+        if eg == 0:
+            return False
+        cur = eg / ep
+        if require_positive and cur <= 0:
+            return False
+        if ratio is None:
+            ratio = cur
+        elif cur != ratio:
+            return False
+        matched += 1
+    if matched >= 4:
+        return True
+    return not require_unit and ratio is None and zero_matched >= 4
 
 
 def _standalone_decimal_half_ulp(node: _Expr) -> Fraction | None:
@@ -1298,9 +1395,13 @@ def _standalone_decimal_half_ulp(node: _Expr) -> Fraction | None:
     if cur[0] == "neg":
         cur = cur[1]
     scale = Fraction(1)
-    if cur[0] == "/" and cur[2] == ("num", 100.0, "100") and cur[1][0] == "num":
-        cur = cur[1]
-        scale = Fraction(1, 100)
+    if cur[0] == "/" and cur[2] == ("num", 100.0, "100"):
+        inner = cur[1]
+        if inner[0] == "neg":
+            inner = inner[1]
+        if inner[0] == "num":
+            cur = inner
+            scale = Fraction(1, 100)
     if cur[0] != "num":
         return None
     raw = cur[2]
@@ -1384,9 +1485,25 @@ def _exprs_equivalent(a_norm: str, b_norm: str, deadline: float) -> bool:
             return False
         return _complex_close(val_a, val_b)
 
+    # Try exact rational probing first (immune to catastrophic float cancellation such as
+    # `(x + 1e16) - 1e16` vs `x`, and exact on tiny coefficients like `1e-20*x` vs `-1e-20*x`).
+    if not has_imag:
+        exact_res = _probe_exact_ratio(
+            ast_a,
+            ast_b,
+            all_vars,
+            literal_nums,
+            deadline,
+            require_positive=False,
+            require_unit=True,
+        )
+        if exact_res is not None:
+            return exact_res
+
     # Probe across multiple scales and around AST constants, skipping domain errors
-    # (and real-expression probes where both sides leave the real domain, e.g.
-    # `\sqrt{x^3}` vs `x^{3/2}` at `x < 0`).
+    # (and real-expression probes where both sides leave the real domain AND disagree,
+    # e.g. `\sqrt{x^3}` vs `x^{3/2}` at `x < 0` with different branch cuts, while still
+    # counting matching complex values like `\sqrt{-1}x` vs `x\sqrt{-1}`).
     matched = 0
     for env in _probe_envs(all_vars, literal_nums):
         try:
@@ -1404,6 +1521,7 @@ def _exprs_equivalent(a_norm: str, b_norm: str, deadline: float) -> bool:
             not has_imag
             and abs(val_a.imag) > _MATH_ABS_TOL
             and abs(val_b.imag) > _MATH_ABS_TOL
+            and not _complex_close(val_a, val_b)
         ):
             continue
         if not _complex_close(val_a, val_b):
@@ -1639,7 +1757,7 @@ def _canonicalize_ineq(lhs: str, op: str, rhs: str) -> tuple[str, bool]:
 
 def _inequalities_equivalent(g_diff: str, p_diff: str, deadline: float) -> bool:
     """True when `g_diff (>|>=) 0` and `p_diff (>|>=) 0` match up to a positive real scalar."""
-    if _strip_ws(g_diff) == _strip_ws(p_diff):
+    if _same_normalized_text(g_diff, p_diff):
         return True
     try:
         ast_g = _parse_expr(g_diff, deadline)
@@ -1653,12 +1771,22 @@ def _inequalities_equivalent(g_diff: str, p_diff: str, deadline: float) -> bool:
         ast_p, vars_p, literal_nums
     )
     all_vars = sorted(vars_g | vars_p)
-    if has_imag:
-        return False
     if not all_vars:
         return _exprs_equivalent(g_diff, p_diff, deadline)
+    if not has_imag:
+        exact_res = _probe_exact_ratio(
+            ast_g,
+            ast_p,
+            all_vars,
+            literal_nums,
+            deadline,
+            require_positive=True,
+        )
+        if exact_res is not None:
+            return exact_res
     ratio: float | None = None
     matched = 0
+    zero_matched = 0
     for env in _probe_envs(all_vars, literal_nums):
         try:
             vg = _eval_expr(ast_g, env, deadline)
@@ -1673,11 +1801,12 @@ def _inequalities_equivalent(g_diff: str, p_diff: str, deadline: float) -> bool:
             continue
         if abs(vg.imag) > _MATH_ABS_TOL or abs(vp.imag) > _MATH_ABS_TOL:
             continue
-        if vp.real == 0.0:
-            if vg.real != 0.0:
+        if abs(vp.real) <= _MATH_ABS_TOL:
+            if abs(vg.real) > _MATH_ABS_TOL:
                 return False
+            zero_matched += 1
             continue
-        if vg.real == 0.0:
+        if abs(vg.real) <= _MATH_ABS_TOL:
             return False
         cur = vg.real / vp.real
         if cur <= 0.0 or not math.isfinite(cur):
@@ -1687,7 +1816,9 @@ def _inequalities_equivalent(g_diff: str, p_diff: str, deadline: float) -> bool:
         elif abs(cur - ratio) > _MATH_REL_TOL * max(abs(cur), abs(ratio)):
             return False
         matched += 1
-    return matched >= 4
+    if matched >= 4:
+        return True
+    return ratio is None and zero_matched >= 4
 
 
 def _compare_inequalities(
@@ -1699,26 +1830,49 @@ def _compare_inequalities(
     p_operands, p_ops = p_ineq
     if len(g_ops) != len(p_ops):
         return False
-    g_pairs = [
-        _canonicalize_ineq(g_operands[i], g_ops[i], g_operands[i + 1])
-        for i in range(len(g_ops))
+
+    def _pair_equiv(
+        g_lhs: str, g_op: str, g_rhs: str, p_lhs: str, p_op: str, p_rhs: str
+    ) -> bool:
+        g_diff, g_strict = _canonicalize_ineq(g_lhs, g_op, g_rhs)
+        p_diff, p_strict = _canonicalize_ineq(p_lhs, p_op, p_rhs)
+        if g_strict != p_strict:
+            return False
+        # Direct operand match preserves per-operand decimal rounding tolerance
+        # (e.g. `0.333333 < 1` vs `\frac{1}{3} < 1` and `1 > 0.333333` vs `\frac{1}{3} < 1`).
+        same_dir = g_op == p_op
+        if (
+            same_dir
+            and _exprs_equivalent(g_lhs, p_lhs, deadline)
+            and _exprs_equivalent(g_rhs, p_rhs, deadline)
+        ):
+            return True
+        if (
+            not same_dir
+            and _exprs_equivalent(g_lhs, p_rhs, deadline)
+            and _exprs_equivalent(g_rhs, p_lhs, deadline)
+        ):
+            return True
+        return _inequalities_equivalent(g_diff, p_diff, deadline)
+
+    g_triples = [
+        (g_operands[i], g_ops[i], g_operands[i + 1]) for i in range(len(g_ops))
     ]
-    p_pairs = [
-        _canonicalize_ineq(p_operands[i], p_ops[i], p_operands[i + 1])
-        for i in range(len(p_ops))
+    p_triples = [
+        (p_operands[i], p_ops[i], p_operands[i + 1]) for i in range(len(p_ops))
     ]
 
-    def _pairs_match(
-        lhs_pairs: list[tuple[str, bool]], rhs_pairs: list[tuple[str, bool]]
+    def _triples_match(
+        lhs_t: list[tuple[str, str, str]], rhs_t: list[tuple[str, str, str]]
     ) -> bool:
         return all(
-            g_strict == p_strict and _inequalities_equivalent(g_diff, p_diff, deadline)
-            for (g_diff, g_strict), (p_diff, p_strict) in zip(lhs_pairs, rhs_pairs)
+            _pair_equiv(gl, go, gr, pl, po, pr)
+            for (gl, go, gr), (pl, po, pr) in zip(lhs_t, rhs_t)
         )
 
-    if _pairs_match(g_pairs, p_pairs):
+    if _triples_match(g_triples, p_triples):
         return True
-    return len(g_pairs) > 1 and _pairs_match(g_pairs, list(reversed(p_pairs)))
+    return len(g_triples) > 1 and _triples_match(g_triples, list(reversed(p_triples)))
 
 
 def _is_standalone_postfix(s: str, marker: str, deadline: float) -> bool:
@@ -1784,8 +1938,20 @@ def _equations_equivalent(g_diff: str, p_diff: str, deadline: float) -> bool:
     all_vars = sorted(vars_g | vars_p)
     if not all_vars:
         return False
+    if not has_imag:
+        exact_res = _probe_exact_ratio(
+            ast_g,
+            ast_p,
+            all_vars,
+            literal_nums,
+            deadline,
+            require_positive=False,
+        )
+        if exact_res is not None:
+            return exact_res
     ratio: complex | None = None
     matched = 0
+    zero_matched = 0
     for env in _probe_envs(all_vars, literal_nums):
         try:
             vg = _eval_expr(ast_g, env, deadline)
@@ -1802,13 +1968,15 @@ def _equations_equivalent(g_diff: str, p_diff: str, deadline: float) -> bool:
             not has_imag
             and abs(vg.imag) > _MATH_ABS_TOL
             and abs(vp.imag) > _MATH_ABS_TOL
+            and not _complex_close(vg, vp)
         ):
             continue
-        if vp == 0:
-            if vg != 0:
+        if abs(vp) <= _MATH_ABS_TOL:
+            if abs(vg) > _MATH_ABS_TOL:
                 return False
+            zero_matched += 1
             continue
-        if vg == 0:
+        if abs(vg) <= _MATH_ABS_TOL:
             return False
         cur = vg / vp
         if cur == 0 or not (math.isfinite(cur.real) and math.isfinite(cur.imag)):
@@ -1818,7 +1986,9 @@ def _equations_equivalent(g_diff: str, p_diff: str, deadline: float) -> bool:
         elif abs(cur - ratio) > _MATH_REL_TOL * max(abs(cur), abs(ratio)):
             return False
         matched += 1
-    return matched >= 4
+    if matched >= 4:
+        return True
+    return ratio is None and zero_matched >= 4
 
 
 def _expand_pm_variants(s: str) -> list[str] | None:
@@ -1880,7 +2050,7 @@ def _compare_math_normalized(
         return False
     if time.monotonic() > deadline:
         return False
-    if _strip_ws(gold) == _strip_ws(pred):
+    if _same_normalized_text(gold, pred):
         return True
 
     # Handle leading membership prefixes like `x \in [-2, 7]` vs `[-2, 7]`.
@@ -1990,7 +2160,7 @@ def _compare_math_normalized(
     # Strip thousands commas on bare numbers (`1,234,567`) before checking comma-separated lists.
     g_clean = _strip_thousands(gold)
     p_clean = _strip_thousands(pred)
-    if _strip_ws(g_clean) == _strip_ws(p_clean):
+    if _same_normalized_text(g_clean, p_clean):
         return True
 
     # Handle comma-separated answer lists like `1, 2` vs `2, 1` or `1\pm\sqrt{5}, -2`.
@@ -2026,6 +2196,14 @@ def _compare_math_normalized(
     if len(p_eq) == 2 and len(g_eq) == 1 and _LEADING_EQ_RE.match(p_clean):
         return _compare_math_normalized(g_clean, p_eq[1], deadline, depth + 1)
     if len(g_eq) == 2 and len(p_eq) == 2:
+        if (
+            _exprs_equivalent(g_eq[0], p_eq[0], deadline)
+            and _exprs_equivalent(g_eq[1], p_eq[1], deadline)
+        ) or (
+            _exprs_equivalent(g_eq[0], p_eq[1], deadline)
+            and _exprs_equivalent(g_eq[1], p_eq[0], deadline)
+        ):
+            return True
         g_diff = f"({g_eq[0]}) - ({g_eq[1]})"
         p_diff = f"({p_eq[0]}) - ({p_eq[1]})"
         return _equations_equivalent(g_diff, p_diff, deadline)
@@ -2117,9 +2295,9 @@ def compare_math_answers(
         norm_gold = _normalize_latex(gold)
         norm_pred = _normalize_latex(prediction)
     except _MathParseError:
-        g_stripped = _strip_ws(_strip_tex_delimiters(gold))
-        p_stripped = _strip_ws(_strip_tex_delimiters(prediction))
-        return bool(g_stripped) and g_stripped == p_stripped
+        g_stripped = _strip_tex_delimiters(gold)
+        p_stripped = _strip_tex_delimiters(prediction)
+        return bool(g_stripped) and _same_normalized_text(g_stripped, p_stripped)
 
     try:
         if _compare_math_normalized(norm_gold, norm_pred, deadline):
