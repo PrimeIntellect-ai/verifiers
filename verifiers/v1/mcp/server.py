@@ -113,7 +113,7 @@ def _request_query(name: str) -> str | None:
 
 
 class MCPURL(str):
-    """A URL carrying a separate bearer credential for a published or tunneled MCP server."""
+    """A managed MCP server's URL, with its bearer credential kept out of the string."""
 
     mcp_secret: str
 
@@ -308,8 +308,11 @@ class ServerBase(Generic[ConfigT, StateT]):
 
         from verifiers import __version__
 
+        # Consume the credential before setup can launch any child processes.
+        mcp_secret = os.environ.pop("TOOL_SERVICE_MCP_SECRET", "")
+        if not mcp_secret:
+            raise ValueError("TOOL_SERVICE_MCP_SECRET is required to serve MCP")
         _die_with_parent()
-        mcp_secret = os.environ.get("TOOL_SERVICE_MCP_SECRET", "")
         host = os.environ.get("MCP_HOST", "127.0.0.1")
         # Remote runtimes require their forwarded port; local servers let the OS choose. Report it
         # before setup so an expensive setup does not block port discovery.
@@ -340,7 +343,7 @@ class ServerBase(Generic[ConfigT, StateT]):
                     await self.setup()
                     state_url, secret, _ = self._state_channel()
                     await self._setup_task_from_channel(state_url, secret)
-                    # These servers are reached through localhost or a tunnel, never a browser.
+                    # Clients reach this server under different hostnames across runtimes.
                     security = TransportSecuritySettings(
                         enable_dns_rebinding_protection=False
                     )
@@ -363,8 +366,7 @@ class ServerBase(Generic[ConfigT, StateT]):
 
                     async def app(scope, receive, send):
                         if (
-                            mcp_secret
-                            and scope["type"] == "http"
+                            scope["type"] == "http"
                             and scope.get("path") != HEALTH_PATH
                             and not _authorized(scope.get("headers", []), mcp_secret)
                         ):
