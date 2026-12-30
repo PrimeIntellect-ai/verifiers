@@ -10,6 +10,7 @@ as native JSON (an `aux_route`), never recorded.
 
 import json
 import re
+from collections import defaultdict, deque
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any
@@ -25,6 +26,7 @@ from verifiers.v1.dialects.base import (
     RequestFilter,
     StreamParser,
     parse_sse_event,
+    terminal_sse_payload,
 )
 from verifiers.v1.errors import ProviderError, model_error
 from verifiers.v1.types import (
@@ -97,11 +99,6 @@ _TERMINAL_FINISH_REASONS = (
     "MISSING_THOUGHT_SIGNATURE",
     "MALFORMED_RESPONSE",
 )
-_TERMINAL_MARKERS = tuple(
-    marker.encode()
-    for reason in _TERMINAL_FINISH_REASONS
-    for marker in (f'"finishReason":"{reason}"', f'"finishReason": "{reason}"')
-) + (b'"blockReason":', b'"blockReason" :')
 _SAMPLING_CONFIG_KEYS = frozenset(
     {
         "temperature",
@@ -349,8 +346,8 @@ def parse_messages(body: dict[str, Any]) -> Messages:
     elif isinstance(system, str) and system:
         prompt.append(SystemMessage(content=system))
 
-    # Track recent functionCall ids by name so unnamed functionResponse parts match.
-    pending_ids: dict[str, list[str]] = {}
+    # Responses without an id match outstanding calls of the same name in order.
+    pending_ids: dict[str, deque[str]] = defaultdict(deque)
     for content_obj in body.get("contents") or []:
         if not isinstance(content_obj, dict):
             continue
@@ -359,7 +356,7 @@ def parse_messages(body: dict[str, Any]) -> Messages:
         if role == "model":
             msg = _fold_model_parts(parts)
             for call in msg.tool_calls or []:
-                pending_ids.setdefault(call.name, []).append(call.id)
+                pending_ids[call.name].append(call.id)
             prompt.append(msg)
             continue
 
@@ -377,7 +374,7 @@ def parse_messages(body: dict[str, Any]) -> Messages:
                         if call_id_str in pending_ids[name]:
                             pending_ids[name].remove(call_id_str)
                     else:
-                        call_id = pending_ids[name].pop(0)
+                        call_id = pending_ids[name].popleft()
                 prompt.append(
                     ToolMessage(
                         tool_call_id=str(call_id or ""),
@@ -432,18 +429,31 @@ class GeminiGenerateContentRequestFilter(RequestFilter):
         unknown = [key for key in value if key not in _SAFE_PART_KEYS]
         if unknown:
             return f"{path}.{unknown[0]}"
-        if file_data := _get(value, "fileData", "file_data"):
+        for key in ("fileData", "file_data"):
+            if key not in value or value[key] is None:
+                continue
+            file_data = value[key]
             if not isinstance(file_data, dict):
                 return f"{path}.fileData"
-            uri = _get(file_data, "fileUri", "file_uri")
-            if self.blocked_url(uri):
+            uris = [
+                file_data[uri_key]
+                for uri_key in ("fileUri", "file_uri")
+                if uri_key in file_data and file_data[uri_key] is not None
+            ]
+            if not uris or any(self.blocked_url(uri) for uri in uris):
                 return f"{path}.fileData.fileUri"
-        if (
-            (fn_resp := _get(value, "functionResponse", "function_response"))
-            and isinstance(fn_resp, dict)
-            and isinstance(fn_resp.get("parts"), list)
-        ):
-            return self.blocked(fn_resp["parts"], f"{path}.functionResponse.parts")
+        for key in ("functionResponse", "function_response"):
+            fn_resp = value.get(key)
+            if (
+                isinstance(fn_resp, dict)
+                and isinstance(fn_resp.get("parts"), list)
+                and (
+                    blocked := self.blocked(
+                        fn_resp["parts"], f"{path}.functionResponse.parts"
+                    )
+                )
+            ):
+                return blocked
         return None
 
 
@@ -686,7 +696,16 @@ class GeminiGenerateContentDialect(Dialect[GenerateContentResponse]):
         return {k: v for k, v in body.items() if k != "model"}
 
     def is_terminal_event(self, chunk: bytes) -> bool:
-        return any(marker in chunk for marker in _TERMINAL_MARKERS)
+        event = terminal_sse_payload(chunk, (b"finishReason", b"blockReason"))
+        feedback = event.get("promptFeedback")
+        if isinstance(feedback, dict) and feedback.get("blockReason"):
+            return True
+        candidates = event.get("candidates")
+        return isinstance(candidates, list) and any(
+            isinstance(candidate, dict)
+            and candidate.get("finishReason") in _TERMINAL_FINISH_REASONS
+            for candidate in candidates
+        )
 
     def error_body(self, message: str, *, status_code: int = 400) -> dict:
         return {

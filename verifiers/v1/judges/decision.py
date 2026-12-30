@@ -2,17 +2,18 @@
 
 import json
 from collections.abc import Callable, Sequence
+from contextlib import nullcontext
 from typing import Any, TypeVar, cast
 
 from pydantic import Field
 
-from verifiers.v1.clients.base import build_async_openai
 from verifiers.v1.configs.harness import ID
 from verifiers.v1.configs.judge import JudgeConfig
 from verifiers.v1.judge import (
     Judge,
     JudgeResponse,
     JudgeView,
+    build_async_openai,
     judge_question,
     judge_response,
 )
@@ -85,17 +86,19 @@ class DecisionJudge(Judge[float, DecisionJudgeConfig]):
         if isinstance(questions, str):
             raise TypeError("evaluate_batch expects a sequence of question prompts")
         scores = []
-        for start in range(0, len(questions), _MAX_QUESTIONS):
-            batch = {
-                f"criterion_{i}": prompt
-                for i, prompt in enumerate(
-                    questions[start : start + _MAX_QUESTIONS], start
+        count = len(questions)
+        async with self._share_client() if count > _MAX_QUESTIONS else nullcontext():
+            for start in range(0, count, _MAX_QUESTIONS):
+                batch = {
+                    f"criterion_{i}": prompt
+                    for i, prompt in enumerate(
+                        questions[start : start + _MAX_QUESTIONS], start
+                    )
+                }
+                result = await self._evaluate_questions(
+                    batch, fields, images, trace, trace_state, list
                 )
-            }
-            result = await self._evaluate_questions(
-                batch, fields, images, trace, trace_state, list
-            )
-            scores.extend(cast(list[float], result.parsed))
+                scores.extend(cast(list[float], result.parsed))
         return scores
 
     async def _evaluate_questions(
@@ -122,7 +125,7 @@ class DecisionJudge(Judge[float, DecisionJudgeConfig]):
         }
         if images:
             request["images"] = images
-        async with build_async_openai(self.config) as client:
+        async with self._completion_client(build_async_openai) as client:
             raw = await client.post(
                 self.config.base_url, cast_to=dict[str, Any], body=request
             )

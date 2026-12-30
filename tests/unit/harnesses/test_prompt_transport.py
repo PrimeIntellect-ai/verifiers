@@ -13,6 +13,8 @@ from verifiers.v1.clients import EvalClientConfig, ModelContext
 from verifiers.v1.harnesses import (
     AntigravityHarness,
     AntigravityHarnessConfig,
+    ArchipelagoHarness,
+    ArchipelagoHarnessConfig,
     BashHarness,
     BashHarnessConfig,
     BrowserUseHarness,
@@ -56,6 +58,7 @@ HARNESSES = {
     "browser_use": (BrowserUseHarness, BrowserUseHarnessConfig),
     "mini_swe_agent": (MiniSWEAgentHarness, MiniSWEAgentHarnessConfig),
     "stirrup": (StirrupHarness, StirrupHarnessConfig),
+    "archipelago": (ArchipelagoHarness, ArchipelagoHarnessConfig),
     "pi": (PiHarness, PiHarnessConfig),
     "prime_agent": (PrimeAgentHarness, PrimeAgentHarnessConfig),
     "claude_code": (ClaudeCodeHarness, ClaudeCodeHarnessConfig),

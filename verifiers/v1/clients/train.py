@@ -12,16 +12,16 @@ import numpy as np
 from openai import OpenAIError
 from openai.types import CompletionUsage
 from renderers import (
-    OverlongPromptError,
     RenderedTokens,
     Renderer,
     RendererConfig,
     render_order,
 )
-from renderers.base import ToolCallParseStatus, is_multimodal
+from renderers.base import MediaPlaceholder, ToolCallParseStatus, is_multimodal
 
 from verifiers.v1.clients.base import build_async_openai
 from verifiers.v1.clients.client import SESSION_ID_HEADER, Client
+from verifiers.v1.clients.generate import OverlongPromptError, generate
 from verifiers.v1.configs.client import TrainClientConfig
 from verifiers.v1.configs.sampling import SamplingConfig
 from verifiers.v1.dialects import FINISH_REASONS, ChatDialect, Dialect
@@ -39,7 +39,7 @@ from verifiers.v1.types import (
     Usage,
     WeightVersionSpan,
 )
-from verifiers.v1.utils.aio import run_shielded
+from verifiers.v1.utils.aio import loop_lock, loop_resource, run_shielded
 from verifiers.v1.utils.logging import get_logger, isolated
 
 logger = get_logger(__name__)
@@ -116,11 +116,13 @@ def serialize_completion(response: Response, model: str) -> dict:
 def response_from_generate(
     result: dict,
     model: str,
+    attribution: RenderedTokens,
     bridged_turn: PendingTurn | None = None,
     mm_token_type_id_map: dict[int, int] | None = None,
 ) -> Response:
-    """Parse a `renderers.client.generate` result dict into a typed `Response`,
-    mirroring `dialects.chat.response_from_wire` (plus the token encoding)."""
+    """Parse a `generate` result dict into a typed `Response`,
+    mirroring `dialects.chat.response_from_wire` (plus the token encoding).
+    `attribution` is the rendered or bridged prompt that was sent."""
     finish: FinishReason = (
         result["finish_reason"]
         if result.get("finish_reason") in FINISH_REASONS
@@ -146,10 +148,7 @@ def response_from_generate(
     completion_logprobs = result.get("completion_logprobs")
     # Per-message token spans (the renderer's attribution) let the trace graph store each
     # message's tokens once; carried transiently on TurnTokens and consumed by turn.commit().
-    attribution = result.get("prompt_attribution")
-    if attribution is None:
-        message_spans = None
-    elif bridged_turn is not None:
+    if bridged_turn is not None:
         message_spans = bridged_turn.prompt_message_spans(attribution)
     else:
         message_spans = attribution.message_token_spans()
@@ -188,9 +187,7 @@ def response_from_generate(
                 dtype=np.float32,
             ),
             message_spans=message_spans,
-            is_content=np.asarray(attribution.is_content, dtype=np.bool_)
-            if attribution is not None and attribution.is_content is not None
-            else None,
+            is_content=np.asarray(attribution.is_content, dtype=np.bool_),
             mm_placeholders=mm_placeholders,
             mm_token_type_id_map=mm_token_type_id_map,
             routed_experts=result.get("routed_experts"),
@@ -248,19 +245,12 @@ class RendererSlot:
     )
 
     async def run(self, fn: Callable[[], T]) -> T:
-        loop = asyncio.get_running_loop()
-        lock = self._locks.get(loop)
-        if lock is None:
-            for stale in [k for k in list(self._locks) if k.is_closed()]:
-                self._locks.pop(stale, None)
-            lock = self._locks.setdefault(loop, asyncio.Lock())
-
         def locked() -> T:
             with self._thread_lock:
                 return fn()
 
-        async with lock:
-            # Wait for the worker thread before releasing `lock`: cancelling `to_thread`
+        async with loop_resource(self._locks, asyncio.Lock):
+            # Wait for the worker thread before releasing the lock. Cancelling `to_thread`
             # does not stop the running thread, which is still mutating the tokenizer.
             return await run_shielded(asyncio.to_thread(locked))
 
@@ -301,20 +291,11 @@ class ElasticRendererPool:
         self.renderers = self._renderers.setdefault(self.key, [])
 
     def _pick(self) -> RendererSlot | None:
-        available = [slot for slot in self.renderers if slot.load < self.multiplex]
-        return min(available, key=lambda slot: slot.load) if available else None
+        slot = min(self.renderers, key=lambda slot: slot.load, default=None)
+        return slot if slot is not None and slot.load < self.multiplex else None
 
     def _lock(self) -> asyncio.Lock:
-        loop = asyncio.get_running_loop()
-        locks = self._locks.get(loop)
-        if locks is None:
-            for stale in [k for k in list(self._locks) if k.is_closed()]:
-                self._locks.pop(stale, None)
-            locks = self._locks.setdefault(loop, {})
-        lock = locks.get(self.key)
-        if lock is None:
-            lock = locks[self.key] = asyncio.Lock()
-        return lock
+        return loop_lock(self._locks, self.key)
 
     async def _grow_locked(self) -> RendererSlot:
         if (slot := self._pick()) is not None:
@@ -453,12 +434,9 @@ class TrainClient(Client):
             request = dialect.parse_request(body)
             prompt = request.messages
             tools = request.tools
-        from renderers.client import generate
-
         wire_tools = [tool_to_wire(t) for t in tools] if tools else None
         wire_messages = [message_to_wire(m) for m in prompt]
         wire_tail = [message_to_wire(m) for m in turn.tail] if turn is not None else []
-        prompt_ids: list[int] | None = None
         prompt_attribution: RenderedTokens | None = None
         model = body["model"]
         # Neutral defaults stop vLLM from applying the model's generation_config
@@ -479,15 +457,11 @@ class TrainClient(Client):
                 renderer.mm_token_type_id_map if is_multimodal(renderer) else None
             )
             has_images = _has_multimodal_content(prompt)
-            process_multimodal = not has_images
-            if has_images and not getattr(
-                renderer, "supports_process_multimodal", False
-            ):
+            if has_images and not is_multimodal(renderer):
                 raise NotImplementedError(
-                    f"{type(renderer).__name__} does not support process_multimodal=False"
+                    f"{type(renderer).__name__} does not support images"
                 )
-            render_kwargs = {} if process_multimodal else {"process_multimodal": False}
-            bridge_kwargs = dict(render_kwargs)
+            bridge_kwargs: dict[str, Any] = {}
             if getattr(renderer, "supports_previous_tool_call_ids", False):
                 # Templates that order tool results by the assistant's calls need the call
                 # IDs, which the sampled tokens do not carry.
@@ -509,41 +483,35 @@ class TrainClient(Client):
                         **bridge_kwargs,
                     )
 
-                bridged = await slot.run(bridge)
-                if bridged is not None:
-                    prompt_ids = bridged.token_ids
-                    prompt_attribution = bridged
+                prompt_attribution = await slot.run(bridge)
+                if prompt_attribution is not None:
                     bridged_turn = turn
                     sampling_params["routed_experts_prompt_start"] = max(
                         turn.path_len - 1, 0
                     )
 
-            # Render here (encode-side, so through the slot) rather than inside `generate`:
-            # handed prebuilt prompt_ids, generate's own renderer touches are decode-side
-            # and stop-id reads, safe on a bare renderer without lock or thread hop.
-            if prompt_ids is None:
-                rendered = await slot.run(
-                    lambda: renderer.render(
-                        wire_messages,
-                        tools=wire_tools,
-                        add_generation_prompt=True,
-                        **render_kwargs,
-                    )
+            def render() -> RenderedTokens:
+                return renderer.render(
+                    wire_messages, tools=wire_tools, add_generation_prompt=True
                 )
-                prompt_ids = rendered.token_ids
-                prompt_attribution = rendered
+
+            media: list[MediaPlaceholder] = []
+            if prompt_attribution is None:
+                prompt_attribution = await slot.run(render)
+                media = prompt_attribution.media
+            elif has_images:
+                # A bridge lists only the images of the tail; the engine needs all of them.
+                media = (await slot.run(render)).media
 
             try:
                 result = await generate(
                     client=self.client,
                     renderer=renderer,
-                    messages=wire_messages,
                     model=model,
-                    prompt_ids=prompt_ids,
-                    prompt_attribution=prompt_attribution,
+                    prompt_ids=prompt_attribution.token_ids,
+                    media=media,
                     tools=wire_tools,
                     sampling_params=sampling_params,
-                    process_multimodal=process_multimodal,
                     cache_salt=cache_salt,
                     extra_headers={SESSION_ID_HEADER: session_id}
                     if session_id
@@ -556,7 +524,7 @@ class TrainClient(Client):
             except OpenAIError as e:
                 raise model_error(e) from e
         response = response_from_generate(
-            result, model, bridged_turn, mm_token_type_id_map
+            result, model, prompt_attribution, bridged_turn, mm_token_type_id_map
         )
         # No provider response to relay (we generated), so serialize one for the program; the
         # interception server hands `Response.raw` back regardless of client.

@@ -18,9 +18,22 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           submodules: true
+      - name: Check GitHub Action pins
+        run: |
+          shopt -s nullglob
+          unpinned=$(yq -N '
+            .. | select(has("uses")) | .uses
+            | select(test("^\\./|@[0-9a-f]{40}$") | not)
+            | filename + ":" + (line | tostring) + ": " + .
+          ' .github/workflows/*.{yml,yaml})
+          if [[ -n "$unpinned" ]]; then
+            echo "::error::Pin external actions to a full commit SHA"
+            echo "$unpinned"
+            exit 1
+          fi
       # Pin to the ruff uv.lock resolves, so CI and `uv run ruff` agree.
       - name: Lint
         uses: astral-sh/ruff-action@278981a28ce3188b1e39527901f38254bf3aac89 # v4.1.0
@@ -36,16 +49,23 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
       - name: Set up Python
-        uses: actions/setup-python@v7
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.13"
       - name: Install uv
         uses: astral-sh/setup-uv@20cfd1bf945f4377ade1205e4dbc17946fc9a30d # v10.0.1
       - name: Install dependencies
         run: uv sync
-      - name: Run ty
+      - name: Check the package root
         run: uv run ty check verifiers
+      - name: Check for new v1 type errors
+        if: github.event_name == 'pull_request'
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          git worktree add --detach "$RUNNER_TEMP/ty-base" "$BASE_SHA"
+          uv run python scripts/check_v1_types.py "$RUNNER_TEMP/ty-base"

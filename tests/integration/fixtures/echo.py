@@ -6,9 +6,27 @@ the model's reply. It's a fixture taskset for the integration suite (in tests/in
 resolved by id `echo` via pytest's `pythonpath`).
 """
 
+from typing import Literal
+
 from pydantic import Field
 
 import verifiers.v1 as vf
+
+FinishTool = Literal[False, True, "finish", "final_answer"]
+
+
+def _finish_instruction(finish_tool: FinishTool, phrase: str) -> str:
+    if finish_tool == "final_answer":
+        return (
+            f"Call your final_answer tool with answer exactly {phrase!r} "
+            "and status='completed'."
+        )
+    if finish_tool:
+        return f"Call your finish tool with reason exactly {phrase!r} and paths=[]."
+    return (
+        "Answer directly without using tools or running code. Your reply "
+        f"must contain this exact phrase: {phrase}"
+    )
 
 
 def _key(text: str) -> str:
@@ -25,7 +43,7 @@ def lenient_match(answer: str, text: str) -> bool:
 class EchoData(vf.TaskData):
     answer: str
     """The phrase the model should echo back."""
-    finish_tool: bool = False
+    finish_tool: FinishTool = False
 
 
 class EchoTask(vf.Task[EchoData]):
@@ -46,8 +64,8 @@ class EchoTask(vf.Task[EchoData]):
 
 
 class EchoConfig(vf.TasksetConfig):
-    finish_tool: bool = False
-    """Request the answer through finish for harnesses that require it."""
+    finish_tool: FinishTool = False
+    """Request the answer through finish/final_answer for harnesses that require it."""
     phrases: list[str] = Field(
         default_factory=lambda: ["hello world", "ping", "verifiers"]
     )
@@ -63,12 +81,7 @@ class EchoTaskset(vf.Taskset[EchoTask, EchoConfig]):
             EchoTask(
                 EchoData(
                     idx=i,
-                    prompt=(
-                        f"Call your finish tool with reason exactly {phrase!r} and paths=[]."
-                        if self.config.finish_tool
-                        else "Answer directly without using tools or running code. Your reply "
-                        f"must contain this exact phrase: {phrase}"
-                    ),
+                    prompt=_finish_instruction(self.config.finish_tool, phrase),
                     answer=phrase,
                     finish_tool=self.config.finish_tool,
                 ),

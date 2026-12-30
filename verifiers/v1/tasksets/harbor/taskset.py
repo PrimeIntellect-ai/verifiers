@@ -19,6 +19,8 @@ or tests build definition, then fall back to the agent environment. Unsupported 
 import asyncio
 import hashlib
 import io
+import json
+import re
 import shutil
 import subprocess
 import sys
@@ -29,7 +31,14 @@ from collections.abc import Iterator
 from functools import lru_cache
 from pathlib import Path, PurePosixPath
 
-from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    TypeAdapter,
+    ValidationError,
+    model_validator,
+)
 
 from verifiers.v1.configs.runtime import NetworkPolicyConfig
 from verifiers.v1.configs.scoring import ScoringConfig
@@ -49,7 +58,7 @@ from verifiers.v1.utils.artifacts import (
     collect,
 )
 from verifiers.v1.utils.decorators import reward
-from verifiers.v1.utils.env import resolve_env
+from verifiers.v1.utils.env import env_references, resolve_env
 from verifiers.v1.utils.logging import get_logger
 
 logger = get_logger(__name__)
@@ -90,15 +99,22 @@ class HarborConfig(TasksetConfig):
     """Optional Harbor `--registry-path` selector. Local unless `repo` is also set."""
     registry_url: str | None = None
     """Optional Harbor `--registry-url` selector for a raw registry.json URL."""
+    path: Path | None = None
+    """A local folder of Harbor tasks, read in place of downloading `dataset`: every
+    folder under it that holds a `task.toml` is a task."""
     tasks: list[str] | None = None
     """Optional subset of task names to load (None = all)."""
+    allow_host_env: list[str] = Field(default_factory=list)
+    """Host variable names that task environment and verifier templates may read.
+    Even templates with defaults require explicit permission."""
     ignore_timeouts: bool = True
-    """Drop each task's declared agent and verifier timeouts so rollouts use only the
-    configured `--env.<agent>.timeout.*` and `--env.timeout.*` limits (none by default). Task
+    """Drop each task's declared agent timeout so rollouts use only the configured
+    `--env.<agent>.timeout.*` and `--env.timeout.*` limits (none by default). Task agent
     timeouts are authored against Harbor's runtime and confound model capability with inference
-    speed; set False to apply them anyway."""
+    speed; set False to apply them anyway. Verifier timeouts (`[verifier].timeout_sec`) are
+    always preserved unless overridden by `--env.<agent>.timeout.scoring`."""
     timeout_multiplier: float = Field(1.0, gt=0)
-    """Scale each task's agent and verifier timeouts. Only applies with
+    """Scale each task's declared verifier timeout, and its agent timeout when
     `ignore_timeouts=False`."""
     resource_multiplier: float = Field(1.0, gt=0)
     """Scale each task's CPU, memory, and disk requests. GPU requests are unchanged."""
@@ -117,6 +133,23 @@ class HarborConfig(TasksetConfig):
     separate one. Trades the isolation for a sandbox per task; useful when provisioning
     is the bottleneck. Note what it gives up: the grader becomes reachable by the agent
     that just ran."""
+
+    @model_validator(mode="after")
+    def _one_source(self) -> "HarborConfig":
+        if self.path is None:
+            return self
+        # Compared by value: a run's saved config names every field, defaults too.
+        others = []
+        if self.dataset != type(self).model_fields["dataset"].default:
+            others.append("dataset")
+        selectors = ("repo", "registry_path", "registry_url")
+        others += [name for name in selectors if getattr(self, name) is not None]
+        if others:
+            raise ValueError(
+                "path names where the tasks come from, so it can't be combined with "
+                f"{', '.join(others)}"
+            )
+        return self
 
 
 class Author(BaseModel):
@@ -185,8 +218,7 @@ class HarborData(TaskData):
     None keeps the solver image and stages the task package's tests."""
     verifier_env: dict[str, str] = Field(default_factory=dict)
     """Raw [verifier.env] entries (literals or `${VAR}`/`${VAR:-default}` templates).
-    Resolved against the host environment at scoring time, like `harbor run` — so a
-    verifier that needs judge API keys or configuration actually receives them."""
+    Approved host variables are resolved only at scoring time."""
     artifacts: list[HarborArtifact] = Field(default_factory=list)
     collect: list[CollectHook] = Field(default_factory=list)
     """`[[verifier.collect]]` blocks: commands that snapshot runtime state into files
@@ -199,6 +231,7 @@ class HarborData(TaskData):
 class HarborTask(Task[HarborData, State, HarborTaskConfig]):
     """Stage and run Harbor's verifier inside the task's live runtime."""
 
+    config: HarborTaskConfig
     verifier_staged: bool = False
 
     def __init__(self, data: HarborData, config: HarborTaskConfig | None = None):
@@ -477,6 +510,11 @@ class HarborTask(Task[HarborData, State, HarborTaskConfig]):
                 f"{(result.stderr or result.stdout).strip()[-500:]}"
             )
 
+    def passed(self, trace: Trace) -> bool:
+        # Harbor verifiers write 1 for a solved task; a partial score passes only at full credit.
+        reward = trace.rewards.get(self.config.reward_key)
+        return reward is not None and reward.score >= 1.0
+
     @reward(weight=1.0)
     async def solved(self, runtime: Runtime, trace: Trace) -> float | dict[str, float]:
         if self.data.verifier is not None:
@@ -696,11 +734,11 @@ def cache_dir(config: HarborConfig) -> Path:
     if config.registry_url is not None:
         selector_parts.extend(("registry_url", config.registry_url))
 
-    name = config.dataset.replace("/", "_").replace("@", "_")
-    if len(selector_parts) > 1:
-        digest = hashlib.sha256("\0".join(selector_parts).encode()).hexdigest()[:12]
-        name = f"{name}_{digest}"
-    return CACHE / name
+    # The readable prefix alone cannot distinguish e.g. org/data_set from
+    # org/data@set. Never trust an older directory without a selector digest.
+    prefix = re.sub(r"[^A-Za-z0-9_-]", "_", config.dataset)[:64]
+    digest = hashlib.sha256(json.dumps(selector_parts).encode()).hexdigest()
+    return CACHE / "verifiers-v2" / f"{prefix}-{digest}"
 
 
 def download_command(config: HarborConfig, output_dir: Path) -> list[str]:
@@ -732,9 +770,9 @@ def dataset_dir(config: HarborConfig) -> Path:
     if out.is_dir():
         return out
 
-    CACHE.mkdir(parents=True, exist_ok=True)
+    out.parent.mkdir(parents=True, exist_ok=True)
     # Publish only a complete CLI export to the cache.
-    with tempfile.TemporaryDirectory(dir=CACHE) as temp:
+    with tempfile.TemporaryDirectory(dir=out.parent) as temp:
         export_dir = Path(temp) / "export"
         command = download_command(config, export_dir)
         try:
@@ -761,6 +799,14 @@ def dataset_dir(config: HarborConfig) -> Path:
     return out
 
 
+def local_dir(path: Path) -> Path:
+    """The local folder `path` names, read where it is."""
+    root = path.expanduser().resolve()
+    if not root.is_dir():
+        raise ValueError(f"path {str(path)!r} is not a folder")
+    return root
+
+
 def resolve_image(
     task_dir: Path,
     image: str | None,
@@ -780,9 +826,9 @@ def resolve_image(
         return image
     compose = task_dir / "environment" / "docker-compose.yaml"
     if not verifier and compose.is_file():
-        import yaml
+        from verifiers.v1.utils.compose import load_compose
 
-        main = yaml.safe_load(compose.read_text())["services"].get("main", {})
+        main = load_compose(compose.read_bytes())["services"].get("main", {})
         if (
             main.get("image")
             or "build" in main
@@ -834,6 +880,18 @@ def parse_task(task_dir: Path, idx: int, harbor_config: HarborConfig) -> HarborD
         )
     artifacts, hooks, verifier = parse_verifier_extras(task_dir, parsed, harbor_config)
     environment = parsed.environment
+    # Check task declarations before scoring merges them with evaluator settings.
+    requested = env_references(environment.env) | env_references(parsed.verifier.env)
+    if verifier is not None:
+        requested.update(env_references(verifier.env))
+    unapproved = requested.difference(harbor_config.allow_host_env)
+    if unapproved:
+        raise ValueError(
+            f"{task_dir.name}: Harbor task requests unapproved host environment "
+            f"variables {sorted(unapproved)!r}. Review the task before allowing "
+            "names with --env.taskset.allow-host-env (vf-run) or "
+            "--taskset.allow-host-env (vf-validate and vf-debug)."
+        )
     image = resolve_image(
         task_dir,
         environment.docker_image,
@@ -868,19 +926,20 @@ def parse_task(task_dir: Path, idx: int, harbor_config: HarborConfig) -> HarborD
         if task
         else []
     )
-    if harbor_config.ignore_timeouts:
-        agent_timeout = scoring_timeout = None
-    else:
-        agent_timeout = (
+    agent_timeout = (
+        None
+        if harbor_config.ignore_timeouts
+        else (
             parsed.agent.timeout_sec
             if "timeout_sec" in parsed.agent.model_fields_set
             else None
         )
-        scoring_timeout = (
-            parsed.verifier.timeout_sec
-            if "timeout_sec" in parsed.verifier.model_fields_set
-            else None
-        )
+    )
+    scoring_timeout = (
+        parsed.verifier.timeout_sec
+        if "timeout_sec" in parsed.verifier.model_fields_set
+        else None
+    )
     return HarborData(
         idx=idx,
         scoring=ScoringConfig(
@@ -973,9 +1032,9 @@ def parse_verifier_extras(
         compose = task_dir / "environment" / "docker-compose.yaml"
         declared: set[str] = set()
         if compose.is_file():
-            import yaml
+            from verifiers.v1.utils.compose import load_compose
 
-            declared = set(yaml.safe_load(compose.read_text())["services"])
+            declared = set(load_compose(compose.read_bytes())["services"])
         if missing := services - declared:
             raise ValueError(
                 f"{task_dir.name}: artifacts or collect hooks target services "
@@ -1064,7 +1123,8 @@ def make_tar(directory: Path) -> bytes:
 
 class HarborTaskset(Taskset[HarborTask, HarborConfig]):
     def load(self) -> Iterator[HarborTask]:
-        root = dataset_dir(self.config)
+        path = self.config.path
+        root = local_dir(path) if path is not None else dataset_dir(self.config)
         task_dirs = [
             toml_path.parent
             for toml_path in sorted(root.rglob("task.toml"))

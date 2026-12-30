@@ -39,37 +39,31 @@ def test_tool_servers_on_prime_runtimes_beside_a_prime_workspace_get_vms():
         toolset("local", runtime=DockerConfig()),  # a published port
     ]
     vms = private_network.tool_vms
-    assert vms(toolsets, PrimeConfig(), composed=False, borrowed=False) == {
-        "atlas": ATLAS
-    }
-    # Without a Prime workspace of the rollout's own, servers keep their published port.
-    for workspace, composed, borrowed in [
-        (DockerConfig(), False, False),
-        (PrimeConfig(), True, False),
-        (PrimeConfig(), False, True),
+    assert vms(toolsets, PrimeConfig(), borrowed=False) == {"atlas": ATLAS}
+    # Without an owned Prime workspace, servers keep their published port.
+    for workspace, borrowed in [
+        (DockerConfig(), False),
+        (PrimeConfig(), True),
     ]:
-        assert vms(toolsets, workspace, composed=composed, borrowed=borrowed) == {}
+        assert vms(toolsets, workspace, borrowed=borrowed) == {}
     with pytest.raises(ValueError, match="cannot be named 'main'"):
         vms(
             [toolset("main", runtime=ATLAS)],
             PrimeConfig(),
-            composed=False,
             borrowed=False,
         )
 
 
 def test_the_deployment_joins_tool_vms_over_a_private_network():
     assert isinstance(
-        _deployment_strategy(None, PrimeBackend, None, {"atlas": ATLAS}),
+        _deployment_strategy(PrimeBackend, None, {"atlas": ATLAS}),
         _PrivateNetworkDeployment,
     )
     assert isinstance(
-        _deployment_strategy(None, PrimeBackend, None, {}), _ColocatedDeployment
+        _deployment_strategy(PrimeBackend, None, {}), _ColocatedDeployment
     )
     spec = vf.ComposeSpec("task")
-    assert isinstance(
-        _deployment_strategy(None, DockerBackend, spec), _ContainerDeployment
-    )
+    assert isinstance(_deployment_strategy(DockerBackend, spec), _ContainerDeployment)
 
 
 def test_the_private_network_needs_a_prime_workspace():
@@ -254,3 +248,118 @@ def test_an_explicit_service_needs_a_task_service_spec(monkeypatch, service):
 def test_a_restricted_runtime_without_a_private_network_is_refused(monkeypatch):
     with pytest.raises(ToolsetError, match="joins the rollout's private network"):
         served_url(monkeypatch, toolset("forth", runtime=FORTH))
+
+
+async def test_shared_prime_tool_server_uses_private_lan_and_joins_prime_consumers(
+    monkeypatch,
+):
+    events = []
+
+    class Client(FakeLanClient):
+        async def _join_lan(self, network_id, sandbox_id, tags):
+            events.append(("join", network_id, sandbox_id, tags))
+
+    @asynccontextmanager
+    async def leased_client():
+        yield Client(events)
+
+    async def start(backend):
+        backend.info.id = "tool-sb"
+        events.append(("boot", backend.lan))
+
+    async def stop(backend):
+        events.append(("stop", backend.info.id))
+
+    async def serve_in_runtime(server, runtime, **options):
+        assert options["listen_all"]
+        assert options["state_file"] is None
+        return 4321
+
+    monkeypatch.setattr(private_network, "leased_client", leased_client)
+    monkeypatch.setattr(prime, "ensure_prime_auth", lambda: None)
+    monkeypatch.setattr(PrimeBackend, "start", start)
+    monkeypatch.setattr(PrimeBackend, "stop", stop)
+    monkeypatch.setattr(launch, "serve_in_runtime", serve_in_runtime)
+
+    class SharedTool(vf.Toolset[vf.SharedToolsetConfig, vf.State]):
+        pass
+
+    shared_tool = SharedTool(vf.SharedToolsetConfig(runtime=ATLAS))
+    shared_tool.TOOL_PREFIX = "atlas"
+    with pytest.raises(ToolsetError, match="requires a Prime harness runtime"):
+        async with launch.serve_shared([shared_tool], harness_is_local=True):
+            pass
+
+    restricted_tool = SharedTool(vf.SharedToolsetConfig(runtime=FORTH))
+    restricted_tool.TOOL_PREFIX = "forth"
+    with pytest.raises(ToolsetError, match="per-rollout network policy"):
+        async with launch.serve_shared([restricted_tool], harness_is_local=False):
+            pass
+
+    consumer = PrimeBackend(PrimeConfig(), name="ws")
+    consumer.info.id = "ws-sb"
+    async with launch.serve_shared([shared_tool], harness_is_local=False) as servers:
+        assert servers["atlas"].url == "http://tool-sb.sandbox.internal:4321/mcp"
+        assert servers["atlas"].network_id == "net1"
+        async with launch.serve_tools([], consumer.bind(), shared=servers) as urls:
+            assert urls == {"atlas": "http://tool-sb.sandbox.internal:4321/mcp"}
+
+    assert events == [
+        ("network", [("tag:consumer", "tag:tool")]),
+        ("boot", ("net1", ["tool"])),
+        ("join", "net1", "ws-sb", ["consumer"]),
+        ("stop", "tool-sb"),
+        "network deleted",
+    ]
+
+
+async def test_tunneled_mcp_server_gets_bearer_auth_only_when_tunneled(monkeypatch):
+    starts = []
+
+    async def serve_in_runtime(server, runtime, **options):
+        starts.append(options["mcp_secret"])
+        return 4321
+
+    @asynccontextmanager
+    async def expose(self, port):
+        yield "https://tunnel.example"
+
+    monkeypatch.setattr(launch, "serve_in_runtime", serve_in_runtime)
+    monkeypatch.setattr(launch.PrimeTunnel, "__init__", lambda self, config=None: None)
+    monkeypatch.setattr(launch.PrimeTunnel, "expose", expose)
+
+    class LocalTool(vf.Toolset[vf.SharedToolsetConfig, vf.State]):
+        pass
+
+    server = LocalTool(vf.SharedToolsetConfig())
+    server.TOOL_PREFIX = "echo"
+
+    # Local consumer: no tunnel and no bearer credential.
+    async with launch.serve(server, harness_is_local=True) as local_url:
+        assert starts[-1] == ""
+        assert vf.HarnessConfig().resolve_mcp_headers({"echo": local_url}) == {}
+
+    # Remote consumer without proxy_mcp: tunneled and protected with a bearer token.
+    async with launch.serve_shared([server], harness_is_local=False) as shared:
+        secret = starts[-1]
+        assert secret
+        assert shared["echo"].mcp_secret == secret
+        remote_harness = SimpleNamespace(is_local=False, host_url=lambda url: url)
+        async with launch.serve_tools([], remote_harness, shared=shared) as urls:
+            assert urls["echo"] == "https://tunnel.example/mcp"
+            assert secret not in urls["echo"]
+            assert vf.HarnessConfig().resolve_mcp_headers(urls) == {
+                "echo": {"Authorization": f"Bearer {secret}"}
+            }
+
+
+def test_mcp_bearer_authorization_helper():
+    from verifiers.v1.mcp.server import _authorized
+
+    assert _authorized([(b"Authorization", b"Bearer s3cr3t")], "s3cr3t")
+    assert not _authorized([], "s3cr3t")
+    assert not _authorized([(b"Authorization", b"Bearer wrong")], "s3cr3t")
+    assert not _authorized(
+        [(b"Authorization", b"Bearer s3cr3t"), (b"authorization", b"Bearer s3cr3t")],
+        "s3cr3t",
+    )

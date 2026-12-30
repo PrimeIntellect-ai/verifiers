@@ -128,6 +128,23 @@ def test_apply_overrides_keeps_other_reasoning_fields():
 
 
 @pytest.mark.parametrize(
+    ("body", "limit"),
+    [
+        ({"max_completion_tokens": 16384}, {"max_completion_tokens": 8192}),
+        ({"max_tokens": 16384}, {"max_tokens": 8192}),
+        ({"max_tokens": 16384, "max_completion_tokens": 16384}, {"max_tokens": 8192}),
+        ({}, {"max_tokens": 8192}),
+    ],
+    ids=["max_completion_tokens", "max_tokens", "both", "neither"],
+)
+def test_chat_apply_overrides_keeps_the_harness_max_tokens_field(body, limit):
+    sent = ChatDialect().apply_overrides(body, "m", SamplingConfig(max_tokens=8192))
+    keys = ("max_tokens", "max_completion_tokens")
+    assert {key: sent[key] for key in keys if key in sent} == limit
+    assert ChatDialect().parse_sampling(sent).max_tokens == 8192
+
+
+@pytest.mark.parametrize(
     ("model", "expects_reasoning"),
     [
         ("gpt-6-luna", True),
@@ -249,26 +266,41 @@ def sse(chunk: dict) -> bytes:
 
 
 @pytest.mark.parametrize(
-    "failure",
-    [
-        {
-            "error": {"code": "server_error", "message": "provider disconnected"},
-            "choices": [{"index": 0, "delta": {}, "finish_reason": "error"}],
-        },
-        {"error": {"message": "provider disconnected", "code": 500}},
-    ],
-    ids=["finish_reason", "error_only"],
+    "code,status", [("server_error", 502), (500, 500), ("400", 400), (429, 429)]
 )
-def test_chat_stream_failure_fails_the_turn(failure):
-    """A provider stream that fails mid-way fails the turn as a retryable provider error
-    with the provider's message, rather than assembling the partial reply before it."""
+@pytest.mark.parametrize("nested", [False, True])
+def test_chat_stream_failure_fails_the_turn(code, status, nested):
+    """A mid-stream failure keeps the provider's message and retry status."""
+    failure = {"error": {"message": "provider disconnected", "code": code}}
+    if nested:
+        failure = {"choices": [{"finish_reason": "error", **failure}]}
     parser = ChatDialect().stream_parser()
     parser.feed(
         sse({"choices": [{"index": 0, "delta": {"content": "partial"}}], "id": "c"})
     )
     with pytest.raises(ProviderError, match="provider disconnected") as raised:
         parser.feed(sse(failure))
-    assert raised.value.status_code == 502
+    assert raised.value.status_code == status
+
+
+@pytest.mark.parametrize("nested", [False, True])
+def test_responses_stream_error_without_terminal_response(nested):
+    error = {"message": "slow down", "code": "rate_limit_exceeded"}
+    event = {"type": "error", **({"error": error} if nested else error)}
+    with pytest.raises(ProviderError, match="slow down") as raised:
+        ResponsesDialect().stream_parser().feed(sse(event))
+    assert raised.value.status_code == 429
+
+
+@pytest.mark.parametrize(
+    "status,reason", [("completed", "stop"), ("incomplete", "length")]
+)
+def test_responses_ignores_error_after_terminal_event(status, reason):
+    parser = ResponsesDialect().stream_parser()
+    response = {"status": status, "output": []}
+    parser.feed(sse({"type": f"response.{status}", "response": response}))
+    parser.feed(sse({"type": "error", "message": "late relay failure"}))
+    assert parser.finish().finish_reason == reason
 
 
 def test_gemini_interactions_request_response_and_stream():

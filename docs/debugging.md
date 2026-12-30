@@ -27,6 +27,8 @@ Validation writes `results.jsonl`, `summary.json`, `logs/validate.log`, and `con
 uv run vf-validate @ <run-dir>/configs/resolved/validate.json --resume
 ```
 
+Resume matches each task with its saved validation mode, task and scoring configuration, runtime and deployment. If a selected task has results from another policy or a version before policy tracking, start a fresh run with a different `--run.dir`. Changes to plugin source, prompt file contents or external services also need a fresh run. You can adjust timeouts and `--max-concurrent` on resume. Set a positive concurrency limit or use `null` in JSON for unlimited checks.
+
 For interactive troubleshooting, `vf-debug` runs `Task.setup` and then executes a one-off shell `--command` or uploaded `--script-path check.sh` inside the runtime before tearing it down. Because neither `vf-validate` nor `vf-debug` wraps the task in an `Env`, both take top-level `--taskset.*` and `--runtime.*` flags, alongside [`--select.*`](tasksets.md#selecting-tasks) to filter tasks. Note that both commands execute real task setup (which may spin up paid sandboxes), and `vf-validate`'s noop check will call any configured judges.
 
 ## Re-score without rerunning the agent

@@ -21,9 +21,8 @@ def resolve_runtime_config(
 ) -> RuntimeConfig:
     """Resolve a task's runtime config from `base`: inject the task's `image` (an
     image needs a container — refuse subprocess), apply its network policy, `workdir`,
-    and requested `resources` where the runtime supports them. Precedence: cli/toml >
-    task > default except that restrictions compose; an unsupported resource warns once
-    (deduped via `warned`)."""
+    and requested `resources` where the runtime supports them. A task image overrides the
+    runtime image. Workdir and resource requests only replace default values."""
     config = base
     updates: dict = {}
     if task.data.image is not None:
@@ -68,11 +67,8 @@ def resolve_runtime_config(
                     resource,
                     config.type,
                 )
-        elif (
-            getattr(config, resource) == spec.default
-        ):  # still the default → task may set it
+        elif getattr(config, resource) == spec.default:
             updates[resource] = value
-        # else: cli/toml changed it from the default → it wins over the task
     config = config.model_copy(update=updates) if updates else config
     validate_artifact_mounts(config, (a.source for a in task.data.artifacts))
     return config

@@ -36,7 +36,8 @@ def main() -> None:
         method="POST",
     )
     try:
-        with urllib.request.urlopen(request, timeout=120) as response:
+        # Stay under the hook's 120 s timeout: `agy` runs the tool when a hook times out.
+        with urllib.request.urlopen(request, timeout=100) as response:
             decision = json.loads(response.read().decode())
     except Exception as error:  # noqa: BLE001 - an unreachable gate lets nothing run
         deny(f"tool gate unavailable: {error}")
