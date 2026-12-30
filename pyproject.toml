@@ -98,6 +98,7 @@ constraint-dependencies = [
     "brotlicffi>=1.2.1.0",
     "gradio>=6.33.1",  # Earlier releases pull in orjson through OpenEnv.
     "pillow>=13.0.0",
+    "pyarrow>=26.0.1",
     "transformers>=5.22.2",
 ]
 preview = true
