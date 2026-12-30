@@ -9,6 +9,14 @@ from typing import Any, TypeVar, get_origin, get_type_hints, overload
 F = TypeVar("F", bound=Callable[..., Any])
 
 
+def hook_name(fn: Callable[..., Any]) -> str:
+    """Hooks are identified by name for overrides and trace records."""
+    name = getattr(fn, "__name__", None)
+    if not isinstance(name, str):
+        raise TypeError("A hook must be a named function or method")
+    return name
+
+
 def discover_decorated(obj: object, attr: str) -> list[Callable[..., Any]]:
     """Bound methods on `obj` tagged with `attr`, sorted by priority then name. Scans the
     class MRO for tagged functions (not `inspect.getmembers(obj)`, which evaluates every

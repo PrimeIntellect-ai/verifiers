@@ -5,7 +5,7 @@ import contextlib
 import logging
 import time
 import uuid
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from contextlib import AsyncExitStack
 from dataclasses import dataclass
 from typing import Any, Literal, cast
@@ -65,7 +65,7 @@ from verifiers.v1.trace import (
 from verifiers.v1.types import Messages, Request, Response, SystemMessage, UserMessage
 from verifiers.v1.utils.aio import run_shielded
 from verifiers.v1.utils.artifacts import collect
-from verifiers.v1.utils.decorators import discover_decorated, invoke
+from verifiers.v1.utils.decorators import hook_name, invoke
 from verifiers.v1.utils.format import format_time
 from verifiers.v1.utils.logging import clip, get_logger
 
@@ -167,6 +167,20 @@ def kept(checkpoints: list[Checkpoint], keep: Literal["last"] | int) -> set[str]
     return held
 
 
+def _merge_hooks(
+    attr: str,
+    task_hooks: Sequence[Callable[..., Any]],
+    env_hooks: Sequence[Callable[..., Any]],
+) -> list[Callable[..., Any]]:
+    """Merge task and env hooks by name (env overrides on clash), sorted by descending
+    priority then name."""
+    merged = {hook_name(fn): fn for fn in task_hooks}
+    merged |= {hook_name(fn): fn for fn in env_hooks}
+    fns = list(merged.values())
+    fns.sort(key=lambda fn: (-getattr(fn, f"{attr}_priority", 0), hook_name(fn)))
+    return fns
+
+
 class Rollout:
     """Manages one rollout's lifecycle (open, step, close)."""
 
@@ -184,6 +198,8 @@ class Rollout:
         shared_tools: dict[str, SharedToolServer] | None = None,
         interception: Interception | None = None,
         runtime: Runtime | None = None,
+        interceptors: Sequence[Callable[..., Any]] = (),
+        stops: Sequence[Callable[..., Any]] = (),
         on_trace: Callable[[Trace], None] | None = None,
         collect_artifacts: bool = False,
         on_score: Callable[[Trace, Runtime], Awaitable[None]] | None = None,
@@ -291,15 +307,20 @@ class Rollout:
         self._inherited_checkpoints = len(self.trace.checkpoints)
         self.trace._replay_view = harness.replay_view
         self.trace._task = task
-        interceptors = [
-            (hook_boundary(fn, allow_trace=False), fn)
-            for fn in discover_decorated(task, "intercept")
+        merged_interceptors = _merge_hooks(
+            "intercept", task.hooks("intercept"), interceptors
+        )
+        merged_stops = _merge_hooks("stop", task.hooks("stop"), stops)
+        resolved_interceptors = [
+            (hook_boundary(fn, allow_trace=False), fn) for fn in merged_interceptors
         ]
-        stops = [(hook_boundary(fn, allow_trace=True), fn) for fn in task.hooks("stop")]
+        resolved_stops = [
+            (hook_boundary(fn, allow_trace=True), fn) for fn in merged_stops
+        ]
         # Each `skip_scoring` stop, mapped to its fixed reward (None for `True`).
         self._skip_scoring_stops = {
-            fn.__name__: None if skip is True else float(skip)
-            for _, fn in stops
+            hook_name(fn): None if skip is True else float(skip)
+            for _, fn in resolved_stops
             if (skip := getattr(fn, "stop_skip_scoring", False)) is not False
         }
         self._session = RolloutSession(
@@ -310,16 +331,20 @@ class Rollout:
                 if isinstance(runtime_config, NetworkPolicyConfig)
                 else NetworkPolicyConfig()
             ),
-            trace_stops=[fn for boundary, fn in stops if boundary is Trace],
+            trace_stops=[fn for boundary, fn in resolved_stops if boundary is Trace],
             limits=limits,
             request_interceptors=[
-                fn for boundary, fn in interceptors if boundary is Request
+                fn for boundary, fn in resolved_interceptors if boundary is Request
             ],
             response_interceptors=[
-                fn for boundary, fn in interceptors if boundary is Response
+                fn for boundary, fn in resolved_interceptors if boundary is Response
             ],
-            request_stops=[fn for boundary, fn in stops if boundary is Request],
-            response_stops=[fn for boundary, fn in stops if boundary is Response],
+            request_stops=[
+                fn for boundary, fn in resolved_stops if boundary is Request
+            ],
+            response_stops=[
+                fn for boundary, fn in resolved_stops if boundary is Response
+            ],
             gates_tools=harness.SUPPORTS_TOOL_INTERCEPTION,
             codex_version=harness.config.version
             if isinstance(harness, CodexHarness)
