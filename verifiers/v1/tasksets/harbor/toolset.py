@@ -17,6 +17,7 @@ from pydantic_config import BaseConfig
 
 from verifiers.v1.mcp import Toolset
 from verifiers.v1.mcp.launch import serve_in_runtime
+from verifiers.v1.mcp.server import MCPURL
 from verifiers.v1.runtimes import Runtime
 
 
@@ -73,9 +74,9 @@ class HarborMCPAdapter(Toolset[HarborMCPConfig]):
                         }
                     )
             # Harbor commands and task-local URLs belong to the task environment.
-            port = await serve_in_runtime(self, runtime, exposed=False)
+            port, secret = await serve_in_runtime(self, runtime, exposed=False)
             host = "localhost" if runtime.network_restricted else "127.0.0.1"
-            yield f"http://{host}:{port}/mcp"
+            yield MCPURL(f"http://{host}:{port}/mcp", secret)
         finally:
             self.config = original
 

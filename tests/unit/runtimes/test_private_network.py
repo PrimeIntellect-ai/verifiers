@@ -1,17 +1,21 @@
 import asyncio
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 
 import verifiers.v1 as vf
 from verifiers.v1.errors import ToolsetError
 from verifiers.v1.mcp import launch
+from verifiers.v1.mcp.server import MCPURL
+from verifiers.v1.rollout import _relayed_url
 from verifiers.v1.runtimes import (
     DockerBackend,
     DockerConfig,
     PrimeBackend,
     PrimeConfig,
+    SubprocessBackend,
     private_network,
 )
 from verifiers.v1.runtimes.backends import prime
@@ -200,13 +204,16 @@ def test_the_workspace_stops_before_tool_evidence_and_is_released_regardless():
 def served_url(monkeypatch, server, **kwargs):
     async def serve_in_runtime(server, runtime, **options):
         assert options["listen_all"]
-        return 1234
+        return 1234, "private-token"
 
     monkeypatch.setattr(launch, "serve_in_runtime", serve_in_runtime)
 
     async def url():
-        async with launch._serve(server, **kwargs) as served:
-            return served.url
+        async with launch.serve(server, **kwargs) as served:
+            assert vf.HarnessConfig().resolve_mcp_headers({"tool": served}) == {
+                "tool": {"Authorization": "Bearer private-token"}
+            }
+            return served
 
     return asyncio.run(url())
 
@@ -273,7 +280,7 @@ async def test_shared_prime_tool_server_uses_private_lan_and_joins_prime_consume
     async def serve_in_runtime(server, runtime, **options):
         assert options["listen_all"]
         assert options["state_file"] is None
-        return 4321
+        return 4321, "shared-token"
 
     monkeypatch.setattr(private_network, "leased_client", leased_client)
     monkeypatch.setattr(prime, "ensure_prime_auth", lambda: None)
@@ -303,6 +310,9 @@ async def test_shared_prime_tool_server_uses_private_lan_and_joins_prime_consume
         assert servers["atlas"].network_id == "net1"
         async with launch.serve_tools([], consumer.bind(), shared=servers) as urls:
             assert urls == {"atlas": "http://tool-sb.sandbox.internal:4321/mcp"}
+            assert vf.HarnessConfig().resolve_mcp_headers(urls) == {
+                "atlas": {"Authorization": "Bearer shared-token"}
+            }
 
     assert events == [
         ("network", [("tag:consumer", "tag:tool")]),
@@ -313,18 +323,56 @@ async def test_shared_prime_tool_server_uses_private_lan_and_joins_prime_consume
     ]
 
 
-async def test_tunneled_mcp_server_gets_bearer_auth_only_when_tunneled(monkeypatch):
-    starts = []
+@pytest.mark.parametrize("proxied", [False, True])
+async def test_published_mcp_port_requires_its_own_bearer(monkeypatch, proxied):
+    backend = DockerBackend(DockerConfig())
+    backend._service_url = "http://127.0.0.1:4321"
+    start = AsyncMock()
+    monkeypatch.setattr(backend, "run_background", start)
+    monkeypatch.setattr(
+        backend, "run", AsyncMock(return_value=SimpleNamespace(exit_code=0))
+    )
+    monkeypatch.setattr(launch, "_install_in_sandbox", AsyncMock(return_value="python"))
 
-    async def serve_in_runtime(server, runtime, **options):
-        starts.append(options["mcp_secret"])
-        return 4321
+    @asynccontextmanager
+    async def provision(config):
+        yield backend
 
+    @asynccontextmanager
+    async def proxy(url):
+        assert url == "http://127.0.0.1:4321/mcp"
+        yield "https://proxy.example/mcp/route"
+
+    monkeypatch.setattr(launch, "provision_backend", provision)
+    server = toolset("echo", runtime=backend.config)
+    async with launch.serve(
+        server, harness_is_local=not proxied, proxy_mcp=proxy
+    ) as url:
+        env = start.await_args.args[2]
+        assert env["MCP_HOST"] == "0.0.0.0"
+        secret = env["TOOL_SERVICE_MCP_SECRET"]
+        assert secret and secret not in url
+        assert url == (
+            "https://proxy.example/mcp/route"
+            if proxied
+            else "http://127.0.0.1:4321/mcp"
+        )
+        assert vf.HarnessConfig().resolve_mcp_headers({"echo": url}) == {
+            "echo": {"Authorization": f"Bearer {secret}"}
+        }
+
+
+async def test_loopback_and_tunneled_mcp_servers_get_distinct_bearers(monkeypatch):
     @asynccontextmanager
     async def expose(self, port):
         yield "https://tunnel.example"
 
-    monkeypatch.setattr(launch, "serve_in_runtime", serve_in_runtime)
+    start = AsyncMock()
+    monkeypatch.setattr(SubprocessBackend, "run_background", start)
+    monkeypatch.setattr(
+        SubprocessBackend, "run", AsyncMock(return_value=SimpleNamespace(exit_code=0))
+    )
+    monkeypatch.setattr(launch, "_read_back_port", AsyncMock(return_value=4321))
     monkeypatch.setattr(launch.PrimeTunnel, "__init__", lambda self, config=None: None)
     monkeypatch.setattr(launch.PrimeTunnel, "expose", expose)
 
@@ -334,15 +382,19 @@ async def test_tunneled_mcp_server_gets_bearer_auth_only_when_tunneled(monkeypat
     server = LocalTool(vf.SharedToolsetConfig())
     server.TOOL_PREFIX = "echo"
 
-    # Local consumer: no tunnel and no bearer credential.
     async with launch.serve(server, harness_is_local=True) as local_url:
-        assert starts[-1] == ""
-        assert vf.HarnessConfig().resolve_mcp_headers({"echo": local_url}) == {}
+        env = start.await_args.args[2]
+        assert env["MCP_HOST"] == "127.0.0.1"
+        local_secret = env["TOOL_SERVICE_MCP_SECRET"]
+        assert local_secret and local_secret not in local_url
+        assert vf.HarnessConfig().resolve_mcp_headers({"echo": local_url}) == {
+            "echo": {"Authorization": f"Bearer {local_secret}"}
+        }
 
     # Remote consumer without proxy_mcp: tunneled and protected with a bearer token.
     async with launch.serve_shared([server], harness_is_local=False) as shared:
-        secret = starts[-1]
-        assert secret
+        secret = start.await_args.args[2]["TOOL_SERVICE_MCP_SECRET"]
+        assert secret and secret != local_secret
         assert shared["echo"].mcp_secret == secret
         remote_harness = SimpleNamespace(is_local=False, host_url=lambda url: url)
         async with launch.serve_tools([], remote_harness, shared=shared) as urls:
@@ -351,6 +403,44 @@ async def test_tunneled_mcp_server_gets_bearer_auth_only_when_tunneled(monkeypat
             assert vf.HarnessConfig().resolve_mcp_headers(urls) == {
                 "echo": {"Authorization": f"Bearer {secret}"}
             }
+
+
+async def test_restored_tool_vm_keeps_its_bearer_through_the_relay(monkeypatch):
+    monkeypatch.setattr(launch, "write_route", AsyncMock())
+    runtime = SimpleNamespace(is_local=False, host_url=lambda url: url)
+    original = MCPURL("http://first:1234/mcp", "first-token")
+    async with launch.serve(
+        toolset("forth", runtime=FORTH),
+        hosts={"forth": "next"},
+        placements={"forth": runtime},
+        restored={"forth": original},
+    ) as url:
+        assert url == "http://next:1234/mcp"
+        relayed = _relayed_url(url, "http://localhost:4321")
+        assert relayed == "http://localhost:4321/mcp"
+        assert vf.HarnessConfig().resolve_mcp_headers({"forth": relayed}) == {
+            "forth": {"Authorization": "Bearer first-token"}
+        }
+
+
+async def test_external_mcp_endpoint_keeps_configured_authorization(monkeypatch):
+    monkeypatch.setenv("EXTERNAL_AUTH", "Basic external")
+    config = vf.HarnessConfig(
+        mcp_header_env={"remote": {"Authorization": "EXTERNAL_AUTH"}}
+    )
+    remote = vf.Toolset(vf.ToolsetConfig(url="https://tools.example/mcp"))
+    remote.TOOL_PREFIX = "remote"
+    runtime = SimpleNamespace(host_url=lambda url: url)
+    async with launch.serve_tools([remote], runtime) as urls:
+        assert config.resolve_mcp_headers(urls) == {
+            "remote": {"Authorization": "Basic external"}
+        }
+
+
+def test_mcp_server_requires_a_credential_before_binding(monkeypatch):
+    monkeypatch.delenv("TOOL_SERVICE_MCP_SECRET", raising=False)
+    with pytest.raises(ValueError, match="TOOL_SERVICE_MCP_SECRET"):
+        vf.Toolset(vf.ToolsetConfig())._serve()
 
 
 def test_mcp_bearer_authorization_helper():

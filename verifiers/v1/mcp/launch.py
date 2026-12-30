@@ -26,6 +26,7 @@ from verifiers.v1.configs.runtime import NetworkPolicyConfig
 from verifiers.v1.errors import ToolsetError
 from verifiers.v1.interception.relay import write_route
 from verifiers.v1.interception.tunnel import PrimeTunnel
+from verifiers.v1.interception.tunnel.base import HEALTH_PATH
 from verifiers.v1.mcp.server import (
     MCPURL,
     STATE_ROUTE_PARAM,
@@ -94,16 +95,15 @@ def _cached_worker(fn: Callable[[_K], _V]) -> Callable[[_K], Awaitable[_V]]:
     return get
 
 
-# Any HTTP response, including MCP's 406 to a bare GET, proves the server is listening.
+# Check readiness without sending the MCP credential to the probe process.
 _PROBE = """
-import sys, time, urllib.error, urllib.request
+import sys, time, urllib.request
 deadline = time.monotonic() + float(sys.argv[2])
 interval = 0.1
 while True:
     try:
-        urllib.request.urlopen(sys.argv[1], timeout=2); sys.exit(0)
-    except urllib.error.HTTPError:
-        sys.exit(0)
+        with urllib.request.urlopen(sys.argv[1], timeout=2):
+            sys.exit(0)
     except Exception:
         pass
     remaining = deadline - time.monotonic()
@@ -559,10 +559,9 @@ async def serve_in_runtime(
     listen_all: bool = False,
     state_url: str | None = None,
     state_secret: str = "",
-    mcp_secret: str = "",
     state_file: str | None = None,
-) -> int:
-    """Start a server and return its bound port.
+) -> tuple[int, str]:
+    """Start a server and return its bound port and bearer credential.
 
     Exposed servers use the runtime's forwarded port when one is configured. Otherwise,
     the OS chooses a port and reports it through a file. With a state channel, the server
@@ -570,6 +569,9 @@ async def serve_in_runtime(
     `state_file`, the server reads the channel from that file in its runtime, which a
     restore from a memory snapshot rewrites.
     """
+    fixed = runtime.published_port if exposed else None
+    # A credential belongs to the server process, independent of how clients reach it.
+    mcp_secret = secrets.token_urlsafe(32)
     # A shared server has a private service secret but no fixed state URL. Set
     # both controls explicitly so a subprocess cannot inherit stale host values.
     env = {
@@ -577,6 +579,7 @@ async def serve_in_runtime(
         "VF_STATE_URL": state_url or "",
         "VF_STATE_SECRET": state_secret,
         "TOOL_SERVICE_MCP_SECRET": mcp_secret,
+        "MCP_HOST": "0.0.0.0" if listen_all or fixed is not None else "127.0.0.1",
     }
     if state_file is not None:
         await write_route(
@@ -587,9 +590,6 @@ async def serve_in_runtime(
         # Keep provider temp files in the runtime workdir so cleanup removes them.
         assert runtime.info.id is not None
         env["TMPDIR"] = runtime.info.id
-    if listen_all or (exposed and runtime.published_port is not None):
-        env["MCP_HOST"] = "0.0.0.0"
-    fixed = runtime.published_port if exposed else None
     port_file = None
     if fixed is not None:
         env["MCP_PORT"] = str(fixed)
@@ -636,7 +636,7 @@ async def serve_in_runtime(
             python,
             "-c",
             _PROBE,
-            f"http://127.0.0.1:{port}/mcp",
+            f"http://127.0.0.1:{port}{HEALTH_PATH}",
             str(max(deadline - loop.time(), 1)),
         ],
         {},
@@ -646,7 +646,7 @@ async def serve_in_runtime(
             f"tool server {server.server_name!r} not serving in runtime after "
             f"{timeout}s (raise its timeout.startup): {await log_tail(runtime, log)}"
         )
-    return port
+    return port, mcp_secret
 
 
 @contextlib.asynccontextmanager
@@ -669,7 +669,7 @@ async def reachable_url(
 class _ServedServer:
     url: str
     runtime: Runtime
-    mcp_secret: str = field(default="", repr=False)
+    mcp_secret: str = field(repr=False)
 
 
 @contextlib.asynccontextmanager
@@ -730,7 +730,7 @@ async def _serve(
         state_url = (
             runtime.host_url(f"{state_base.rstrip('/')}/state") if state_base else None
         )
-        if own_vm is not None and server.server_name in (restored or {}):
+        if own_vm is not None and restored and server.server_name in restored:
             # The VM continues a memory snapshot and still runs the server, on its
             # first port: move it to this rollout's state channel.
             await write_route(
@@ -739,54 +739,43 @@ async def _serve(
                 state_url or "",
                 {STATE_TOKEN: state_secret},
             )
-            first = urlsplit(restored[server.server_name])
+            original = restored[server.server_name]
+            first = urlsplit(original)
             url = first._replace(netloc=f"{host}:{first.port}").geturl()
-            yield _ServedServer(url, runtime)
+            yield _ServedServer(url, runtime, getattr(original, "mcp_secret", ""))
             return
         consumer_is_local = (
             harness_runtime.is_local
             if harness_runtime is not None
             else harness_is_local
         )
-        # Direct host tunnels have no proxy capability in the path, so protect them
-        # with a per-server bearer credential.
-        tunneled = (
-            host is None
-            and runtime.is_local
-            and not consumer_is_local
-            and proxy_mcp is None
-        )
-        mcp_secret = secrets.token_urlsafe(32) if tunneled else ""
-        port = await serve_in_runtime(
+        port, mcp_secret = await serve_in_runtime(
             server,
             runtime,
             exposed=host is None,
             listen_all=host is not None,
             state_url=state_url,
             state_secret=state_secret,
-            mcp_secret=mcp_secret,
             state_file=state_route_path(server)
             if own_vm is not None and harness_runtime is not None
             else None,
         )
         if host is not None:
-            yield _ServedServer(f"http://{host}:{port}/mcp", runtime)
-            return
-
-        if proxy_mcp is not None and runtime.is_local and not consumer_is_local:
+            url = f"http://{host}:{port}/mcp"
+        elif proxy_mcp is not None and runtime.is_local and not consumer_is_local:
             backend_url = runtime.local_service_url(port)
             # Revoke and drain the proxy before releasing the runtime.
             url = await stack.enter_async_context(
                 proxy_mcp(f"{backend_url.rstrip('/')}/mcp")
             )
-            yield _ServedServer(url, runtime)
-            return
-        base = await stack.enter_async_context(
-            reachable_url(runtime, port, consumer_is_local=consumer_is_local)
-        )
-        if harness_runtime is not None:
-            base = harness_runtime.host_url(base)
-        yield _ServedServer(f"{base.rstrip('/')}/mcp", runtime, mcp_secret)
+        else:
+            base = await stack.enter_async_context(
+                reachable_url(runtime, port, consumer_is_local=consumer_is_local)
+            )
+            if harness_runtime is not None:
+                base = harness_runtime.host_url(base)
+            url = f"{base.rstrip('/')}/mcp"
+        yield _ServedServer(url, runtime, mcp_secret)
 
 
 @contextlib.asynccontextmanager

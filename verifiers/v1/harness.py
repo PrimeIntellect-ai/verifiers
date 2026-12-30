@@ -373,7 +373,8 @@ copy_failed=$(
         a resumed exchange its prompt is the accreted conversation, and it may
         differ from `trace.task.data`, the run's recorded view); model calls must
         reach the interception server at `endpoint` (bearer token `secret`);
-        `mcp_urls` are the task's tool servers to wire in. Each harness owns the
+        wire in `mcp_urls` with the per-server headers returned by
+        `self.config.resolve_mcp_headers(mcp_urls)`. Each harness owns the
         env its program needs (the compact harness sets OPENAI_*).
 
         The interception is the contract, not the process: a harness may run its

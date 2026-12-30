@@ -31,7 +31,14 @@ from collections.abc import Iterator
 from functools import lru_cache
 from pathlib import Path, PurePosixPath
 
-from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    TypeAdapter,
+    ValidationError,
+    model_validator,
+)
 
 from verifiers.v1.configs.runtime import NetworkPolicyConfig
 from verifiers.v1.configs.scoring import ScoringConfig
@@ -51,7 +58,7 @@ from verifiers.v1.utils.artifacts import (
     collect,
 )
 from verifiers.v1.utils.decorators import reward
-from verifiers.v1.utils.env import resolve_env
+from verifiers.v1.utils.env import env_references, resolve_env
 from verifiers.v1.utils.logging import get_logger
 
 logger = get_logger(__name__)
@@ -92,8 +99,14 @@ class HarborConfig(TasksetConfig):
     """Optional Harbor `--registry-path` selector. Local unless `repo` is also set."""
     registry_url: str | None = None
     """Optional Harbor `--registry-url` selector for a raw registry.json URL."""
+    path: Path | None = None
+    """A local folder of Harbor tasks, read in place of downloading `dataset`: every
+    folder under it that holds a `task.toml` is a task."""
     tasks: list[str] | None = None
     """Optional subset of task names to load (None = all)."""
+    allow_host_env: list[str] = Field(default_factory=list)
+    """Host variable names that task environment and verifier templates may read.
+    Even templates with defaults require explicit permission."""
     ignore_timeouts: bool = True
     """Drop each task's declared agent timeout so rollouts use only the configured
     `--env.<agent>.timeout.*` and `--env.timeout.*` limits (none by default). Task agent
@@ -120,6 +133,23 @@ class HarborConfig(TasksetConfig):
     separate one. Trades the isolation for a sandbox per task; useful when provisioning
     is the bottleneck. Note what it gives up: the grader becomes reachable by the agent
     that just ran."""
+
+    @model_validator(mode="after")
+    def _one_source(self) -> "HarborConfig":
+        if self.path is None:
+            return self
+        # Compared by value: a run's saved config names every field, defaults too.
+        others = []
+        if self.dataset != type(self).model_fields["dataset"].default:
+            others.append("dataset")
+        selectors = ("repo", "registry_path", "registry_url")
+        others += [name for name in selectors if getattr(self, name) is not None]
+        if others:
+            raise ValueError(
+                "path names where the tasks come from, so it can't be combined with "
+                f"{', '.join(others)}"
+            )
+        return self
 
 
 class Author(BaseModel):
@@ -188,8 +218,7 @@ class HarborData(TaskData):
     None keeps the solver image and stages the task package's tests."""
     verifier_env: dict[str, str] = Field(default_factory=dict)
     """Raw [verifier.env] entries (literals or `${VAR}`/`${VAR:-default}` templates).
-    Resolved against the host environment at scoring time, like `harbor run` — so a
-    verifier that needs judge API keys or configuration actually receives them."""
+    Approved host variables are resolved only at scoring time."""
     artifacts: list[HarborArtifact] = Field(default_factory=list)
     collect: list[CollectHook] = Field(default_factory=list)
     """`[[verifier.collect]]` blocks: commands that snapshot runtime state into files
@@ -770,6 +799,14 @@ def dataset_dir(config: HarborConfig) -> Path:
     return out
 
 
+def local_dir(path: Path) -> Path:
+    """The local folder `path` names, read where it is."""
+    root = path.expanduser().resolve()
+    if not root.is_dir():
+        raise ValueError(f"path {str(path)!r} is not a folder")
+    return root
+
+
 def resolve_image(
     task_dir: Path,
     image: str | None,
@@ -843,6 +880,18 @@ def parse_task(task_dir: Path, idx: int, harbor_config: HarborConfig) -> HarborD
         )
     artifacts, hooks, verifier = parse_verifier_extras(task_dir, parsed, harbor_config)
     environment = parsed.environment
+    # Check task declarations before scoring merges them with evaluator settings.
+    requested = env_references(environment.env) | env_references(parsed.verifier.env)
+    if verifier is not None:
+        requested.update(env_references(verifier.env))
+    unapproved = requested.difference(harbor_config.allow_host_env)
+    if unapproved:
+        raise ValueError(
+            f"{task_dir.name}: Harbor task requests unapproved host environment "
+            f"variables {sorted(unapproved)!r}. Review the task before allowing "
+            "names with --env.taskset.allow-host-env (vf-run) or "
+            "--taskset.allow-host-env (vf-validate and vf-debug)."
+        )
     image = resolve_image(
         task_dir,
         environment.docker_image,
@@ -1074,7 +1123,8 @@ def make_tar(directory: Path) -> bytes:
 
 class HarborTaskset(Taskset[HarborTask, HarborConfig]):
     def load(self) -> Iterator[HarborTask]:
-        root = dataset_dir(self.config)
+        path = self.config.path
+        root = local_dir(path) if path is not None else dataset_dir(self.config)
         task_dirs = [
             toml_path.parent
             for toml_path in sorted(root.rglob("task.toml"))
