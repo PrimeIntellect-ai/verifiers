@@ -1038,8 +1038,9 @@ def _commit_turn(turn: PendingTurn, response: Response) -> int:
                 if expanded
                 else None,
                 mask=np.zeros(len(node_tokens), dtype=np.bool_),
-                is_content=is_content[start:end].copy()
-                if has_is_content
+                # Tokens before the span belong to a reused reply that was cut short.
+                is_content=is_content[start:end] & (np.arange(start, end) >= span[0])
+                if has_is_content and span
                 else np.zeros(0, dtype=np.bool_),
             )
         )

@@ -735,6 +735,47 @@ def test_expanded_prompt_is_attributed_while_bridge_uses_logical_tokens():
     assert list(tool_node.is_content) == [False, True]
 
 
+def test_close_of_a_cut_reply_is_not_the_next_message_content():
+    """A reply cut before its stop token is reused as sampled, so the re-rendered rest of it
+    (token 4) lands on the next message's node, where it must not count as that message's body."""
+    trace = vf.Trace(
+        agent=vf.AgentInfo(config=vf.AgentConfig()),
+        task=vf.TraceTask(type="Task", data=vf.TaskData(idx=0, prompt="x")),
+    )
+    user = vf.UserMessage(content="u1")
+    cut = vf.AssistantMessage(content="a1")
+
+    def commit(prompt, message, tokens):
+        response = _response(message).model_copy(update={"tokens": tokens})
+        return graph.prepare_turn(trace, prompt).commit(response)
+
+    commit(
+        [user],
+        cut,
+        TurnTokens(
+            prompt_ids=[1, 2],
+            completion_ids=[3],
+            message_spans=[(0, 1)],
+            is_content=[True, False],
+        ),
+    )
+    leaf = commit(
+        [user, cut, vf.UserMessage(content="u2")],
+        vf.AssistantMessage(content="a2"),
+        TurnTokens(
+            prompt_ids=[1, 2, 3, 4, 5, 6],
+            completion_ids=[7],
+            message_spans=[(0, 1), (1, 4), (4, 6)],
+            is_content=[True, False, True, True, False, True],
+        ),
+    )
+
+    assert trace.num_branches == 1
+    follow_up = trace.nodes[trace.nodes[leaf].parent]
+    assert follow_up.token_ids.tolist() == [4, 5, 6]
+    assert follow_up.is_content.tolist() == [False, False, True]
+
+
 def test_prompt_supplied_assistant_messages_are_not_sampled_turns():
     task = vf.TaskData(idx=0, prompt="few-shot")
     trace = vf.Trace(
