@@ -206,21 +206,24 @@ taskset.include(idx=["0:100"]).exclude(names=["broken"]).shuffle(seed=0).take(5)
 
 `include` keeps and `exclude` drops tasks matching any of `idx` (integers or non-negative Python slice strings like `"0:100"`, `"100:"`, or `"::2"`), `ids`, `keys`, or `names`; a task matches when any provided list names it. Any filter entry that matches nothing logs a warning once the stream has been consumed.
 
-The run, debug, and validate entrypoints all accept a `select` config and apply it via `taskset.select(config.select)`, which chains the views in a fixed order: `include`, `exclude`, `shuffle`, `skip`, `limit`:
+The run, debug, and validate entrypoints all accept a `select` config and apply it via `taskset.select(config.select)`, which chains the views in a fixed order: `include`, `exclude`, `rqmc_from` (or `shuffle`), `skip`, `limit`:
 
 ```bash
 uv run vf-validate gsm8k --select.include.idx 0:100                 # the first 100 tasks
 uv run vf-validate gsm8k -s -n 50                                   # 50 random tasks (--select.shuffle --select.limit 50)
 uv run vf-validate gsm8k -s --select.skip 50 -n 50                  # the next 50 tasks from the same shuffled order
+uv run vf-run gsm8k --select.rqmc-from outputs/baseline/traces.jsonl -n 50  # 50 difficulty-balanced tasks
 ```
 
 ```toml
 [select]
 include = { idx = ["0:500"] }
 exclude = { names = ["broken-task"] }
-shuffle = true
+rqmc_from = "outputs/baseline/traces.jsonl"
 limit = 100
 ```
+
+When `rqmc_from` is set, tasks are ranked by their prior per-task mean reward (from a `traces.jsonl` file, a trace directory of `.jsonl`/`.jsonl.zst` streams, or a JSON `{task_key: score}` file) and traversed in 1D Owen-scrambled dyadic order under `select.seed`, keeping every prefix balanced across task difficulty without reweighting. `rqmc_from` takes precedence over `shuffle`, and falls back to a deterministic shuffle with a warning if no tasks match.
 
 To keep long selections out of the config, point `files` at newline-delimited text files, one entry per line. Their lines extend the matching inline lists, and blank lines are skipped:
 

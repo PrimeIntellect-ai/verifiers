@@ -26,7 +26,8 @@ import itertools
 import random
 from abc import ABC, abstractmethod
 from bisect import bisect_right
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator, Mapping
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, Generic, Self
 
 from typing_extensions import TypeVar
@@ -36,6 +37,7 @@ from verifiers.v1.configs.taskset import TasksetConfig
 from verifiers.v1.task import Task, TaskT
 from verifiers.v1.utils.generic import concrete_type
 from verifiers.v1.utils.logging import get_logger
+from verifiers.v1.utils.rqmc import load_rqmc_scores, order_tasks_rqmc
 
 if TYPE_CHECKING:
     from verifiers.v1.mcp import Toolset
@@ -155,6 +157,30 @@ class Taskset(ABC, Generic[TaskT, TasksetConfigT]):
         view._ordered = False
         return view
 
+    def rqmc(self, scores: Mapping[str, float] | Path, seed: int = 0) -> Self:
+        """An Owen-scrambled 1D RQMC stratified view over prior task `scores` under
+        `seed` (materializes on iteration); raises on an unbounded view — bound it first
+        with `take` or closed `include` idx ranges. `scores` may be a mapping from task
+        key/hash to numeric score, or a path to a `traces.jsonl` file, trace directory,
+        or JSON score map. Falls back to deterministic `shuffle(seed)` with a warning if
+        no tasks match."""
+        if not self.bounded:
+            raise ValueError(
+                f"{type(self).__name__} is infinite - cannot order with rqmc; bound it "
+                "first with closed include idx ranges (e.g. --select.include.idx 0:1000), "
+                "or with take(n) before rqmc() in Python"
+            )
+        resolved = (
+            load_rqmc_scores(scores) if isinstance(scores, Path) else dict(scores)
+        )
+
+        def ordered(tasks: Iterator[TaskT]) -> Iterator[TaskT]:
+            return iter(order_tasks_rqmc(list(tasks), resolved, seed=seed))
+
+        view = self._view(ordered)
+        view._ordered = False
+        return view
+
     def skip(self, num_tasks: int) -> Self:
         """A view without the first `num_tasks` tasks."""
         return self._view(lambda tasks: itertools.islice(tasks, num_tasks, None))
@@ -167,13 +193,15 @@ class Taskset(ABC, Generic[TaskT, TasksetConfigT]):
 
     def select(self, config: SelectConfig) -> Self:
         """The views `config` describes, chained in its fixed order: `include`,
-        `exclude`, `shuffle`, `skip`, `take`."""
+        `exclude`, `rqmc` (or `shuffle`), `skip`, `take`."""
         view = self
         if not config.include.empty:
             view = view.include(**config.include.model_dump())
         if not config.exclude.empty:
             view = view.exclude(**config.exclude.model_dump())
-        if config.shuffle:
+        if config.rqmc_from is not None:
+            view = view.rqmc(config.rqmc_from, config.seed)
+        elif config.shuffle:
             view = view.shuffle(config.seed)
         if config.skip:
             view = view.skip(config.skip)
