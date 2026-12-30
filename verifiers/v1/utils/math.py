@@ -1436,6 +1436,9 @@ def _simplify_exact_sums(node: _Expr, deadline: float) -> _Expr:
         for term in term_order:
             cnt = term_counts[term]
             if cnt == 0:
+                tval = _eval_expr(term, {}, deadline)
+                if not (math.isfinite(tval.real) and math.isfinite(tval.imag)):
+                    raise _MathParseError("undefined cancelled term")
                 continue
             sgn = 1 if cnt > 0 else -1
             mag = abs(cnt)
@@ -1688,24 +1691,17 @@ def _exprs_equivalent(a_norm: str, b_norm: str, deadline: float) -> bool:
         try:
             simp_a = _simplify_exact_sums(ast_a, deadline)
             simp_b = _simplify_exact_sums(ast_b, deadline)
-            diff_simp = _simplify_exact_sums(("-", simp_a, simp_b), deadline)
-            if not _has_inexact_float_literal(diff_simp):
-                diff_val = _eval_expr(diff_simp, {}, deadline)
-                if not (cmath.isnan(diff_val) or cmath.isinf(diff_val)):
-                    if _has_inexact_float_literal(simp_a) or _has_inexact_float_literal(
-                        simp_b
-                    ):
-                        scale = _eval_additive_term_scale(diff_simp, deadline)
-                        if not (math.isnan(scale) or math.isinf(scale)):
-                            return abs(diff_val) <= max(
-                                _MATH_ABS_TOL, _MATH_REL_TOL * scale
-                            )
-                    else:
-                        val_a = _eval_expr(simp_a, {}, deadline)
-                        val_b = _eval_expr(simp_b, {}, deadline)
-                        return _complex_close(val_a, val_b)
             if _has_inexact_float_literal(simp_a) or _has_inexact_float_literal(simp_b):
-                return False
+                diff_simp = _simplify_exact_sums(("-", simp_a, simp_b), deadline)
+                if _has_inexact_float_literal(diff_simp):
+                    return False
+                diff_val = _eval_expr(diff_simp, {}, deadline)
+                if cmath.isnan(diff_val) or cmath.isinf(diff_val):
+                    return False
+                scale = _eval_additive_term_scale(diff_simp, deadline)
+                if math.isnan(scale) or math.isinf(scale):
+                    return False
+                return abs(diff_val) <= max(_MATH_ABS_TOL, _MATH_REL_TOL * scale)
             val_a = _eval_expr(simp_a, {}, deadline)
             val_b = _eval_expr(simp_b, {}, deadline)
         except (
