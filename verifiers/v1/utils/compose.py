@@ -166,6 +166,8 @@ def resolve_compose(doc: dict, env: Mapping[str, str]) -> dict:
         if isinstance(networks := service.get("networks"), list):
             service["networks"] = {network: {} for network in networks}
         if "volumes" in service:
+            if not isinstance(service["volumes"], list):
+                raise TypeError(f"volumes for Compose service {name!r} must be a list")
             service["volumes"] = [_volume(v) for v in service["volumes"]]
         if (health := service.get("healthcheck")) and isinstance(
             test := health.get("test"), str
