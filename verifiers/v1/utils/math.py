@@ -1456,15 +1456,21 @@ def _simplify_exact_sums(node: _Expr, deadline: float) -> _Expr:
 
 
 def _has_inexact_float_literal(node: _Expr) -> bool:
-    """True when an AST still contains a large integer literal (> 2^53) that float() rounds."""
+    """True when an AST contains an integer literal that loses precision when converted to float."""
     stack: list[_Expr] = [node]
     while stack:
         cur = stack.pop()
         tag = cur[0]
         if tag == "num":
             raw = cur[2]
-            if raw.isdigit() and len(raw) >= 16 and int(raw) > (1 << 53):
-                return True
+            if raw.isdigit() and len(raw) >= 16:
+                value = int(raw)
+                try:
+                    inexact = int(float(value)) != value
+                except OverflowError:
+                    inexact = True
+                if inexact:
+                    return True
         elif tag in ("neg", "fact", "dfact"):
             stack.append(cur[1])
         elif tag == "func":
@@ -1473,6 +1479,27 @@ def _has_inexact_float_literal(node: _Expr) -> bool:
             stack.append(cur[1])
             stack.append(cur[2])
     return False
+
+
+def _eval_additive_term_scale(node: _Expr, deadline: float) -> float:
+    """Return the maximum magnitude among top-level additive terms in `node`."""
+    terms: list[_Expr] = []
+    stack: list[_Expr] = [node]
+    while stack:
+        cur = stack.pop()
+        if cur[0] in ("+", "-"):
+            stack.append(cur[1])
+            stack.append(cur[2])
+        elif cur[0] == "neg":
+            stack.append(cur[1])
+        else:
+            terms.append(cur)
+    scale = 0.0
+    for term in terms:
+        val = _eval_expr(term, {}, deadline)
+        mag = abs(val)
+        scale = max(scale, mag)
+    return scale
 
 
 def _probe_exact_ratio(
@@ -1484,13 +1511,20 @@ def _probe_exact_ratio(
     *,
     require_positive: bool,
     require_unit: bool = False,
+    allow_rel_tol: bool = False,
 ) -> bool | None:
     """Exact `Fraction` ratio/equality check for rational symbolic expressions.
 
     Returns `True`/`False` when exact evaluation covers at least 4 probes without
     falling back to floats, or `None` when either AST uses non-rational operations
     (trig, logs, radicals, etc.) or overflows exact bit limits.
+
+    When `allow_rel_tol=True` (for decimal literals like `0.3333333333x` vs `x/3`),
+    exact `Fraction` values are compared with pure relative tolerance (`1e-6`) and
+    zero absolute tolerance so tiny values (`1e-20*x` vs `-1e-20*x` or `0`) and large
+    cancellations (`(x + 1e20) - 1e20` vs `0`) are never blurred together.
     """
+    rel_tol = Fraction(1, 1_000_000)
     ratio: Fraction | None = None
     matched = 0
     zero_matched = 0
@@ -1510,7 +1544,11 @@ def _probe_exact_ratio(
             return None
         if require_unit:
             if eg != ep:
-                return False
+                if not allow_rel_tol:
+                    return False
+                scale = max(abs(eg), abs(ep))
+                if scale == 0 or abs(eg - ep) > rel_tol * scale:
+                    return False
             matched += 1
             continue
         if ep == 0:
@@ -1627,6 +1665,22 @@ def _exprs_equivalent(a_norm: str, b_norm: str, deadline: float) -> bool:
         try:
             simp_a = _simplify_exact_sums(ast_a, deadline)
             simp_b = _simplify_exact_sums(ast_b, deadline)
+            diff_simp = _simplify_exact_sums(("-", simp_a, simp_b), deadline)
+            if not _has_inexact_float_literal(diff_simp):
+                diff_val = _eval_expr(diff_simp, {}, deadline)
+                if not (cmath.isnan(diff_val) or cmath.isinf(diff_val)):
+                    if _has_inexact_float_literal(simp_a) or _has_inexact_float_literal(
+                        simp_b
+                    ):
+                        scale = _eval_additive_term_scale(diff_simp, deadline)
+                        if not (math.isnan(scale) or math.isinf(scale)):
+                            return abs(diff_val) <= max(
+                                _MATH_ABS_TOL, _MATH_REL_TOL * scale
+                            )
+                    else:
+                        val_a = _eval_expr(simp_a, {}, deadline)
+                        val_b = _eval_expr(simp_b, {}, deadline)
+                        return _complex_close(val_a, val_b)
             if _has_inexact_float_literal(simp_a) or _has_inexact_float_literal(simp_b):
                 return False
             val_a = _eval_expr(simp_a, {}, deadline)
@@ -1641,11 +1695,11 @@ def _exprs_equivalent(a_norm: str, b_norm: str, deadline: float) -> bool:
             return False
         return _complex_close(val_a, val_b)
 
-    # Try exact rational probing first when no decimal literals are present (immune to
-    # catastrophic float cancellation such as `(x + 1e16) - 1e16` vs `x`). When decimal
-    # literals are present (e.g. `0.3333333333x` vs `x/3`), fall through to float probing
-    # unless exact probing confirms equality.
+    # Try exact rational probing first (immune to float cancellation such as `(x + 1e20) - 1e20`
+    # and tiny-value absolute-tolerance collisions like `1e-20*x` vs `-1e-20*x`). When decimal
+    # literals are present (e.g. `0.3333333333x` vs `x/3`), apply exact relative tolerance.
     if not has_imag:
+        has_dec = _ast_has_decimal_literal(ast_a) or _ast_has_decimal_literal(ast_b)
         exact_res = _probe_exact_ratio(
             ast_a,
             ast_b,
@@ -1654,13 +1708,10 @@ def _exprs_equivalent(a_norm: str, b_norm: str, deadline: float) -> bool:
             deadline,
             require_positive=False,
             require_unit=True,
+            allow_rel_tol=has_dec,
         )
-        if exact_res is True:
-            return True
-        if exact_res is False and not (
-            _ast_has_decimal_literal(ast_a) or _ast_has_decimal_literal(ast_b)
-        ):
-            return False
+        if exact_res is not None:
+            return exact_res
 
     # Probe across multiple scales and around AST constants, skipping domain errors
     # (and real-expression probes where both sides leave the real domain AND disagree,
@@ -2128,9 +2179,16 @@ def _equations_equivalent(g_diff: str, p_diff: str, deadline: float) -> bool:
         )
         if exact_res is not None:
             return exact_res
-    ratio: complex | None = None
-    matched = 0
-    zero_matched = 0
+    all_ratio: complex | None = None
+    all_matched = 0
+    all_zero_matched = 0
+    all_failed = False
+
+    real_ratio: complex | None = None
+    real_matched = 0
+    real_zero_matched = 0
+    real_failed = False
+
     for env in _probe_envs(all_vars, literal_nums):
         try:
             vg = _eval_expr(ast_g, env, deadline)
@@ -2145,32 +2203,80 @@ def _equations_equivalent(g_diff: str, p_diff: str, deadline: float) -> bool:
             RecursionError,
         ):
             continue
+        is_both_real = abs(vg.imag) <= _MATH_ABS_TOL and abs(vp.imag) <= _MATH_ABS_TOL
+        is_both_complex = abs(vg.imag) > _MATH_ABS_TOL and abs(vp.imag) > _MATH_ABS_TOL
         if abs_vp <= _MATH_ABS_TOL:
             if abs_vg > _MATH_ABS_TOL:
-                return False
-            zero_matched += 1
+                if has_imag or not is_both_complex:
+                    return False
+                all_failed = True
+                if is_both_real:
+                    real_failed = True
+                continue
+            all_zero_matched += 1
+            if is_both_real:
+                real_zero_matched += 1
             continue
         if abs_vg <= _MATH_ABS_TOL:
-            return False
+            if has_imag or not is_both_complex:
+                return False
+            all_failed = True
+            if is_both_real:
+                real_failed = True
+            continue
         try:
             cur = vg / vp
             abs_cur = abs(cur)
         except (OverflowError, ZeroDivisionError):
             continue
         if cur == 0 or not (math.isfinite(cur.real) and math.isfinite(cur.imag)):
-            return False
-        if ratio is None:
-            ratio = cur
-        else:
-            try:
-                if abs(cur - ratio) > _MATH_REL_TOL * max(abs_cur, abs(ratio)):
-                    return False
-            except OverflowError:
+            if has_imag or not is_both_complex:
                 return False
-        matched += 1
-    if matched >= 4:
+            all_failed = True
+            if is_both_real:
+                real_failed = True
+            continue
+        if not all_failed:
+            if all_ratio is None:
+                all_ratio = cur
+            else:
+                try:
+                    if abs(cur - all_ratio) > _MATH_REL_TOL * max(
+                        abs_cur, abs(all_ratio)
+                    ):
+                        if has_imag or not is_both_complex:
+                            return False
+                        all_failed = True
+                except OverflowError:
+                    return False
+            if not all_failed:
+                all_matched += 1
+        if is_both_real and not real_failed:
+            if real_ratio is None:
+                real_ratio = cur
+            else:
+                try:
+                    if abs(cur - real_ratio) > _MATH_REL_TOL * max(
+                        abs_cur, abs(real_ratio)
+                    ):
+                        return False
+                except OverflowError:
+                    return False
+            real_matched += 1
+
+    # On expressions without literal `i` that evaluate cleanly on a real domain, prefer
+    # agreement across real probes so branch-cut flips where both sides become complex
+    # (e.g. `\sqrt{x^3} - y = 0` vs `2x^{3/2} - 2y = 0` at `x < 0`) do not reject matches.
+    if not has_imag and not real_failed:
+        if real_matched >= 4:
+            return True
+        if real_ratio is None and real_zero_matched >= 4:
+            return True
+    if all_failed:
+        return False
+    if all_matched >= 4:
         return True
-    return ratio is None and zero_matched >= 4
+    return all_ratio is None and all_zero_matched >= 4
 
 
 def _expand_pm_variants(s: str) -> list[str] | None:
