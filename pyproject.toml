@@ -93,7 +93,7 @@ openenv = [
     "openenv>=0.4.1",
 ]
 [tool.uv]
-constraint-dependencies = ["brotli>=1.2.1", "brotlicffi>=1.2.1.0", "transformers>=5.22.2"]
+constraint-dependencies = ["brotli>=1.2.1", "brotlicffi>=1.2.1.0", "pyarrow>=26.0.1", "transformers>=5.22.2"]
 # gradio (via the openenv extra) caps pillow<13, which has unfixed advisories.
 override-dependencies = ["pillow>=13.0.0"]
 preview = true
