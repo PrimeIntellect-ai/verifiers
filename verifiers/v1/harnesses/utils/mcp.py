@@ -58,18 +58,10 @@ class MCPConnection:
     """
 
     def __init__(self, spec: dict[str, Any]):
-        # Bundled programs without MCP should not import the retry machinery.
-        from tenacity import AsyncRetrying, stop_after_attempt, wait_exponential_jitter
-
         self.spec = spec
         self.task: asyncio.Task[None] | None = None
         self.ready: asyncio.Future[Client] | None = None
         self.cancel_scope: CancelScope | None = None
-        self.run = AsyncRetrying(
-            stop=stop_after_attempt(MCP_CALL_ATTEMPTS),
-            wait=wait_exponential_jitter(initial=0.5, max=30),
-            reraise=True,
-        ).wraps(self._run)
 
     async def serve(
         self, ready: asyncio.Future["Client"], cancel_scope: CancelScope
@@ -92,20 +84,47 @@ class MCPConnection:
             with suppress(asyncio.CancelledError):
                 await stack.aclose()
 
-    async def _run(self, operation: Callable[["Client"], Awaitable[T]]) -> T:
-        try:
-            if self.task is None or self.task.done():
-                self.ready = asyncio.get_running_loop().create_future()
-                self.cancel_scope = CancelScope()
-                self.task = asyncio.create_task(
-                    self.serve(self.ready, self.cancel_scope)
+    async def run(
+        self, operation: Callable[["Client"], Awaitable[T]], *, retry_safe: bool = False
+    ) -> T:
+        """Retry setup. A lost reply does not imply the operation had no effect."""
+        from tenacity import (
+            AsyncRetrying,
+            retry_if_exception,
+            stop_after_attempt,
+            wait_exponential_jitter,
+        )
+
+        dispatched = False
+
+        async def attempt() -> T:
+            nonlocal dispatched
+            try:
+                if self.task is None or self.task.done():
+                    self.ready = asyncio.get_running_loop().create_future()
+                    self.cancel_scope = CancelScope()
+                    self.task = asyncio.create_task(
+                        self.serve(self.ready, self.cancel_scope)
+                    )
+                assert self.ready is not None
+                client = await self.ready
+                dispatched = True
+                return await operation(client)
+            except BaseException as error:
+                await self.aclose(abort=isinstance(error, asyncio.CancelledError))
+                raise
+
+        retry = AsyncRetrying(
+            stop=stop_after_attempt(MCP_CALL_ATTEMPTS),
+            wait=wait_exponential_jitter(initial=0.5, max=30),
+            retry=retry_if_exception(
+                lambda exc: (
+                    isinstance(exc, Exception) and (retry_safe or not dispatched)
                 )
-            assert self.ready is not None
-            client = await self.ready
-            return await operation(client)
-        except BaseException as error:
-            await self.aclose(abort=isinstance(error, asyncio.CancelledError))
-            raise
+            ),
+            reraise=True,
+        )
+        return await retry(attempt)
 
     async def aclose(self, *, abort: bool = False) -> None:
         if self.task is None:
@@ -144,7 +163,7 @@ async def connect_mcp(
     for name, spec in config.get("mcpServers", {}).items():
         server = servers[name] = MCPConnection(spec)
         stack.push_async_callback(server.aclose)
-        result = await server.run(lambda client: client.list_tools())
+        result = await server.run(lambda client: client.list_tools(), retry_safe=True)
         for tool in result.tools:
             full = f"{name}_{tool.name}" if name else tool.name
             if full in reserved or full in dispatch:
@@ -191,10 +210,20 @@ async def call_mcp(
     name: str,
     arguments: dict[str, Any],
 ) -> str | list[dict[str, Any]]:
-    """Reuse the rollout's client, reconnecting before retrying a failed call."""
+    """Dispatch a tool at most once, even if the reply is lost."""
     server_name, raw = dispatch[name]
 
-    result = await servers[server_name].run(
-        lambda client: client.call_tool(raw, arguments)
-    )
-    return mcp_content_to_chat_content(result.content)
+    connection = servers[server_name]
+
+    async def invoke(client: "Client") -> str | list[dict[str, Any]]:
+        try:
+            result = await client.call_tool(raw, arguments)
+        except Exception as error:  # noqa: BLE001 - return the uncertainty to the model
+            await connection.aclose()
+            return (
+                f"error: MCP tool {name!r} failed after dispatch ({type(error).__name__}). "
+                "It may already have run. Check the result before trying again."
+            )
+        return mcp_content_to_chat_content(result.content)
+
+    return await connection.run(invoke)
