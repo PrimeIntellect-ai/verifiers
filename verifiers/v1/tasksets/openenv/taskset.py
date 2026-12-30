@@ -413,7 +413,9 @@ class _DockerProcess:
             ) from exc
 
         bind_port = self.port or _find_free_port()
-        deadline = time.monotonic() + self.context_timeout_s
+        # Allow a cold image pull from registry.hf.space to finish without starving
+        # the post-start health check, while still bounding stalled `docker run` calls.
+        launch_timeout_s = max(self.context_timeout_s, 300.0)
         slug = re.sub(r"[^a-zA-Z0-9_.-]+", "-", self.image).strip("-")[:40] or "env"
         name = f"openenv-{slug}-{os.getpid()}-{bind_port}"
         cmd = [
@@ -440,7 +442,7 @@ class _DockerProcess:
             )
             stdout, stderr = await asyncio.wait_for(
                 proc.communicate(),
-                timeout=max(0.0, deadline - time.monotonic()),
+                timeout=launch_timeout_s,
             )
         except TimeoutError as exc:
             if proc is not None and proc.returncode is None:
@@ -449,7 +451,7 @@ class _DockerProcess:
                     await run_shielded(asyncio.wait_for(proc.wait(), timeout=5.0))
             await run_shielded(self.stop())
             raise TimeoutError(
-                f"Timed out starting Docker container {name!r} after {self.context_timeout_s:.1f}s"
+                f"Timed out starting Docker container {name!r} after {launch_timeout_s:.1f}s"
             ) from exc
         except BaseException:
             if proc is not None and proc.returncode is None:
@@ -468,7 +470,7 @@ class _DockerProcess:
         self._container_id = cid or name
         base_url = f"http://127.0.0.1:{bind_port}"
         try:
-            await _wait_for_health(base_url, max(0.0, deadline - time.monotonic()))
+            await _wait_for_health(base_url, self.context_timeout_s)
         except BaseException:
             await run_shielded(self.stop())
             raise
