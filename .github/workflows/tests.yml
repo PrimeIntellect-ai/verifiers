@@ -184,25 +184,6 @@ jobs:
       - name: Install dependencies
         run: uv sync
 
-      - name: Resolve wiki-search corpus revision
-        if: matrix.behavior == 'Examples'
-        id: wiki-corpus
-        env:
-          HF_TOKEN: ${{ secrets.HF_TOKEN }}
-        run: |
-          uv run python - <<'PY' >> "$GITHUB_OUTPUT"
-          from huggingface_hub import dataset_info
-          from wiki_search.servers.wiki import DATASET
-          print(f"revision={dataset_info(DATASET).sha}")
-          PY
-
-      - name: Cache wiki-search index and embedding model
-        if: matrix.behavior == 'Examples'
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/.cache/wiki_search
-          key: wiki-search-${{ runner.os }}-${{ steps.wiki-corpus.outputs.revision }}-${{ hashFiles('uv.lock', 'environments/wiki_search/wiki_search/servers/wiki.py') }}
-
       - name: Run integration tests
         env:
           PRIME_API_KEY: ${{ secrets.PRIME_API_KEY }}

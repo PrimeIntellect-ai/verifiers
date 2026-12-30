@@ -6,10 +6,6 @@ requires-python = ">=3.11"
 dependencies = [
     "verifiers",
     "datasets",
-    "fastembed>=0.10.0",
-    "filelock",
-    "huggingface-hub",
-    "numpy",
 ]
 
 [build-system]

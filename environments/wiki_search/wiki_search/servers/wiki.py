@@ -1,56 +1,33 @@
-import hashlib
-import json
-import os
-from pathlib import Path
-from tempfile import TemporaryDirectory
+import re
+import sqlite3
 
 import verifiers.v1 as vf
 
 DATASET = "willcb/rare-wiki-pages"
-MODEL = "sentence-transformers/all-MiniLM-L6-v2"
-MODEL_REVISION = "d13954661f83248295ba75c1ed411eef3b7b936e"
+_WORD_RE = re.compile(r"\w+")
 
 
 class WikiSearchToolset(vf.Toolset[vf.SharedToolsetConfig]):
-    """Read-only wiki tools sharing a corpus and MiniLM title index per server."""
+    """Read-only wiki tools sharing a corpus and SQLite FTS5 index per server."""
 
     TOOL_PREFIX = "wiki"  # the model sees `wiki_search_pages` / `wiki_view_sections` / `wiki_read_section`
 
     async def setup(self) -> None:
-        import fastembed
-        import numpy as np
         from datasets import load_dataset
-        from filelock import FileLock
-        from huggingface_hub import snapshot_download
 
         rows = load_dataset(DATASET, split="train")
         self.pages = {
             r["id"]: {"title": r["title"], "content": r["content"]} for r in rows
         }
-
-        cache = Path(
-            os.environ.get("WIKI_SEARCH_CACHE", Path.home() / ".cache" / "wiki_search")
+        self._db = sqlite3.connect(":memory:")
+        self._db.execute(
+            "CREATE VIRTUAL TABLE pages_fts USING fts5("
+            "page_id UNINDEXED, title, content, tokenize='porter unicode61')"
         )
-        cache.mkdir(parents=True, exist_ok=True)
-        model_dir = snapshot_download(
-            "Qdrant/all-MiniLM-L6-v2-onnx", revision=MODEL_REVISION, cache_dir=cache
+        self._db.executemany(
+            "INSERT INTO pages_fts (page_id, title, content) VALUES (?, ?, ?)",
+            ((pid, p["title"], p["content"]) for pid, p in self.pages.items()),
         )
-        self.embedder = fastembed.TextEmbedding(MODEL, specific_model_path=model_dir)
-        self.page_ids = list(self.pages)
-        titles = [self.pages[pid]["title"] for pid in self.page_ids]
-        inputs = [MODEL, MODEL_REVISION, fastembed.__version__, titles]
-        key = hashlib.sha256(json.dumps(inputs).encode()).hexdigest()
-        index = cache / f"titles-{key}.npy"
-        # Only one worker builds the index. Publish atomically in case it is interrupted.
-        with FileLock(index.with_suffix(".lock")):
-            if index.exists():
-                self.embeddings = np.load(index)
-            else:
-                self.embeddings = np.stack(list(self.embedder.embed(titles)))
-                with TemporaryDirectory(dir=cache) as tmp:
-                    path = Path(tmp) / index.name
-                    np.save(path, self.embeddings)
-                    path.replace(index)
 
     @staticmethod
     def _norm(text: str) -> str:
@@ -59,13 +36,19 @@ class WikiSearchToolset(vf.Toolset[vf.SharedToolsetConfig]):
 
     @vf.tool
     def search_pages(self, query: str) -> list[dict]:
-        """Search the wiki for the 10 most relevant pages (by title). Returns
+        """Search the wiki for the 10 most relevant pages. Returns
         `[{page_id, title}, ...]` — pass a page_id to view_sections."""
-        # MiniLM returns unit vectors. Exact cosine search is cheap for ~2,600 titles.
-        (vector,) = self.embedder.query_embed(query)
-        scores = self.embeddings @ vector
-        matches = [self.page_ids[i] for i in (-scores).argsort()[:10]]
-        return [{"page_id": pid, "title": self.pages[pid]["title"]} for pid in matches]
+        tokens = _WORD_RE.findall(query)
+        if not tokens:
+            return []
+        fts_query = " OR ".join(f'"{t}"' for t in tokens)
+        rows = self._db.execute(
+            "SELECT page_id, title FROM pages_fts "
+            "WHERE pages_fts MATCH ? "
+            "ORDER BY bm25(pages_fts, 0.0, 5.0, 1.0) LIMIT 10",
+            (fts_query,),
+        ).fetchall()
+        return [{"page_id": pid, "title": title} for pid, title in rows]
 
     @vf.tool
     def view_sections(self, page_id: str) -> list[dict]:

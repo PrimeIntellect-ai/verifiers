@@ -28,7 +28,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import ClassVar
 
-import aiohttp
+import httpx
 import pytest
 from pydantic import TypeAdapter, ValidationError
 
@@ -292,12 +292,10 @@ async def test_local_service_url(runtime, monkeypatch) -> None:
         url = view.local_service_url(port)
 
         async def serving() -> bool:
-            with contextlib.suppress(aiohttp.ClientError):
-                async with (
-                    aiohttp.ClientSession() as session,
-                    session.get(url) as response,
-                ):
-                    return await response.text() == "exposed"
+            with contextlib.suppress(httpx.HTTPError):
+                async with httpx.AsyncClient() as client:
+                    response = await client.get(url)
+                    return response.text == "exposed"
             return False
 
         await wait_for(serving)

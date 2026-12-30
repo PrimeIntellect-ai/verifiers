@@ -28,9 +28,7 @@ classifiers = [
 ]
 
 dependencies = [
-    "anthropic>=1.0.0",
     "numpy>=2.1.0",
-    "math-verify>=0.8.0",
     "openai>=2.54.0,<3.0.0",
     "prime-tunnel>=0.1.19",
     "prime-sandboxes>=0.5.20",
@@ -40,9 +38,7 @@ dependencies = [
     "httpx2>=2.12.0",
     "h11>=0.16.0",
     "uvicorn>=0.52.0",
-    "aiohttp>=3.14.1",
     "prime-pydantic-config[toml]>=0.4.3",
-    "loguru>=0.7.0",
     "tomli-w>=1.0.0",
     "renderers[multimodal]>=0.4.2.dev38",
     "typing_extensions>=4.12.2",
@@ -89,14 +85,8 @@ harbor = [
     # Harbor currently publishes Python 3.12+ packages; keep core verifiers installable on 3.11.
     "harbor==0.24.0 ; python_full_version >= '3.12'",
 ]
-openenv = [
-    "openenv>=0.4.1",
-]
 [tool.uv]
 constraint-dependencies = [
-    "brotli>=1.2.1",
-    "brotlicffi>=1.2.1.0",
-    "gradio>=6.33.1",  # Earlier releases pull in orjson through OpenEnv.
     "pillow>=13.0.0",
     "pyarrow>=26.0.1",
     "transformers>=5.22.2",
@@ -132,9 +122,6 @@ bash-interception = { path = "environments/bash_interception", editable = true }
 web-search-interception = { path = "environments/web_search_interception", editable = true }
 
 [tool.uv.exclude-newer-package]
-# Admit the reviewed CVE-2026-111497 fixes without exempting future uploads.
-brotli = "2026-10-23T00:00:00Z"
-brotlicffi = "2026-10-23T00:00:00Z"
 # CA bundle: security fixes (e.g. 2026.10.19 for the eMudhra compromise) must not wait out the cooldown
 certifi = false
 # Bounded cutoffs for the explicitly requested tool upgrades.

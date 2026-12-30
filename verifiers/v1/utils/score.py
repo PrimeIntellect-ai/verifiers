@@ -6,9 +6,6 @@ from decimal import Decimal, InvalidOperation
 from itertools import chain
 from typing import TYPE_CHECKING
 
-from math_verify import parse, verify
-from math_verify.errors import TimeoutException as MathVerifyTimeout
-
 from verifiers.v1.errors import SandboxError
 
 if TYPE_CHECKING:
@@ -111,6 +108,18 @@ def parse_judge_choice(
 def verify_boxed_math_answer(
     response: str | None, answer: str, *, timeout_seconds: int = 5
 ) -> float:
+    try:
+        from math_verify import parse, verify  # ty: ignore[import-not-found]
+        from math_verify.errors import (  # ty: ignore[import-not-found]
+            TimeoutException as MathVerifyTimeout,
+        )
+    except ImportError as exc:
+        raise ImportError(
+            "verify_boxed_math_answer requires `math-verify`. "
+            "Install it in your environment (e.g. `uv add math-verify`) or run it "
+            "inside the rollout runtime with `runtime.run_uv_script`."
+        ) from exc
+
     prediction_text = _answer_text(response)
     if prediction_text is None:
         return 0.0

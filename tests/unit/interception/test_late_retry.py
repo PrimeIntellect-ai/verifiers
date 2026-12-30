@@ -5,11 +5,15 @@ agent, the agent's SDK retries the same request (`x-stainless-retry-count`). The
 must get the committed reply back, however late it comes: a second inference would commit
 a second turn under the same parent, and the lost reply would end its own branch."""
 
+import asyncio
+import contextlib
+import json
+import socket
 from typing import Self
 
-import aiohttp
+import httpx
 import pytest
-from aiohttp import web
+import uvicorn
 
 import verifiers.v1 as vf
 import verifiers.v1.interception.server as server_module
@@ -24,13 +28,22 @@ class ScriptedModel:
     def __init__(self) -> None:
         self.requests: dict[int, int] = {}
         self.url = ""
-        self.runner: web.AppRunner | None = None
+        self._server: uvicorn.Server | None = None
+        self._task: asyncio.Task[None] | None = None
 
-    async def answer(self, request: web.Request) -> web.Response:
-        body = await request.json()
+    async def app(self, scope, receive, send) -> None:
+        if scope["type"] != "http":
+            return
+        chunks = []
+        while True:
+            msg = await receive()
+            chunks.append(msg.get("body", b""))
+            if not msg.get("more_body", False):
+                break
+        body = json.loads(b"".join(chunks))
         turn = sum(1 for m in body["messages"] if m["role"] == "assistant") + 1
         self.requests[turn] = self.requests.get(turn, 0) + 1
-        return web.json_response(
+        payload = json.dumps(
             {
                 "id": f"chatcmpl-{turn}-{self.requests[turn]}",
                 "object": "chat.completion",
@@ -49,21 +62,53 @@ class ScriptedModel:
                     "total_tokens": 2,
                 },
             }
+        ).encode()
+        await send(
+            {
+                "type": "http.response.start",
+                "status": 200,
+                "headers": [
+                    (b"content-type", b"application/json"),
+                    (b"content-length", str(len(payload)).encode()),
+                ],
+            }
         )
+        await send({"type": "http.response.body", "body": payload})
 
     async def __aenter__(self) -> Self:
-        app = web.Application()
-        app.router.add_post("/{tail:.*}", self.answer)
-        self.runner = web.AppRunner(app)
-        await self.runner.setup()
-        site = web.TCPSite(self.runner, "127.0.0.1", 0)
-        await site.start()
-        self.url = f"http://127.0.0.1:{site._server.sockets[0].getsockname()[1]}/v1"
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP)
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+
+        class _NoSignalServer(uvicorn.Server):
+            @contextlib.contextmanager
+            def capture_signals(self):
+                yield
+
+        server = _NoSignalServer(
+            uvicorn.Config(
+                self.app,
+                host="127.0.0.1",
+                port=port,
+                access_log=False,
+                log_level="critical",
+                lifespan="off",
+                interface="asgi3",
+                http="h11",
+            )
+        )
+        self._server = server
+        self._task = asyncio.create_task(server.serve(sockets=[sock]))
+        while not server.started and not self._task.done():
+            await asyncio.sleep(0.005)
+        self.url = f"http://127.0.0.1:{port}/v1"
         return self
 
     async def __aexit__(self, *exc) -> None:
-        assert self.runner is not None
-        await self.runner.cleanup()
+        assert self._server is not None and self._task is not None
+        self._server.should_exit = True
+        await self._task
 
 
 def _messages(turns: int) -> list[dict]:
@@ -106,12 +151,10 @@ async def _rollout(retry_turn_2: bool, *, continue_after: bool):
             if retry:
                 headers["x-stainless-retry-count"] = str(retry)
             body = {"model": "scripted", "messages": _messages(turns)}
-            async with (
-                aiohttp.ClientSession() as http,
-                http.post(url, json=body, headers=headers) as response,
-            ):
-                assert response.status == 200, await response.text()
-                return (await response.json())["choices"][0]["message"]["content"]
+            async with httpx.AsyncClient() as http:
+                response = await http.post(url, json=body, headers=headers)
+                assert response.status_code == 200, response.text
+                return response.json()["choices"][0]["message"]["content"]
 
         assert await send(0) == "a1"
         await send(1)  # the agent never receives this reply

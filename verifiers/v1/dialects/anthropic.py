@@ -11,9 +11,9 @@ import re
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from itertools import accumulate
+from typing import Any
 
-from anthropic.types import Message as AnthropicMessage
-from anthropic.types import Usage as AnthropicUsage
+from pydantic import BaseModel, ConfigDict, Field
 
 from verifiers.v1.configs.runtime import NetworkPolicyConfig
 from verifiers.v1.configs.sampling import SamplingConfig
@@ -311,6 +311,33 @@ def parse_messages(body: dict) -> Messages:
     return prompt
 
 
+class AnthropicUsage(BaseModel):
+    """Permissive parse-only view of an Anthropic `Usage` payload."""
+
+    model_config = ConfigDict(extra="allow")
+
+    input_tokens: int = 0
+    output_tokens: int = 0
+    cache_creation_input_tokens: int | None = None
+    cache_read_input_tokens: int | None = None
+    output_tokens_details: dict[str, Any] | None = None
+    service_tier: str | None = None
+    cost: float | None = None
+
+
+class AnthropicMessage(BaseModel):
+    """Permissive parse-only view of an Anthropic `Message` payload."""
+
+    model_config = ConfigDict(extra="allow")
+
+    id: str = ""
+    model: str = ""
+    content: list[dict[str, Any]] = Field(default_factory=list)
+    stop_reason: str | None = None
+    stop_sequence: str | None = None
+    usage: AnthropicUsage = Field(default_factory=AnthropicUsage)
+
+
 def response_from_wire(message: AnthropicMessage) -> Response:
     """An Anthropic `Message` -> a vf `Response` (its content blocks folded into one assistant
     message: text -> content, thinking -> reasoning, tool_use -> tool calls)."""
@@ -319,26 +346,26 @@ def response_from_wire(message: AnthropicMessage) -> Response:
     reasoning: list[str] = []
     calls: list[ToolCall] = []
     for block in message.content:
-        if block.type not in ("text", "tool_use"):
-            # SDK-inserted defaults are absent when the native response is replayed.
-            state.append(block.model_dump(exclude_unset=True))
-        if block.type == "text":
-            content.append(block.text)
-        elif block.type == "thinking":
-            reasoning.append(block.thinking)
-        elif block.type == "tool_use":
+        block_type = block.get("type")
+        if block_type not in ("text", "tool_use"):
+            state.append(dict(block))
+        if block_type == "text":
+            content.append(block.get("text", ""))
+        elif block_type == "thinking":
+            reasoning.append(block.get("thinking", ""))
+        elif block_type == "tool_use":
             calls.append(
                 ToolCall(
-                    id=block.id,
-                    name=block.name,
-                    namespace=block.toolset_name,
-                    arguments=json.dumps(block.input or {}),
+                    id=block.get("id", ""),
+                    name=block.get("name", ""),
+                    namespace=block.get("toolset_name"),
+                    arguments=json.dumps(block.get("input") or {}),
                 )
             )
-    state.sort(key=lambda block: THINKING_ORDER.get(block["type"], 2))
+    state.sort(key=lambda block: THINKING_ORDER.get(block.get("type", ""), 2))
     finish = STOP_REASONS.get(message.stop_reason or "")
     provider_usage = message.usage
-    output_details = provider_usage.model_dump().get("output_tokens_details")
+    output_details = provider_usage.output_tokens_details
     # Anthropic reports three disjoint input buckets. Cache writes are uncached work;
     # cache reads are the reusable subset exposed separately by vf.Usage.
     usage = Usage(
@@ -349,9 +376,9 @@ def response_from_wire(message: AnthropicMessage) -> Response:
         # This is a re-tokenized raw-thinking estimate inside output_tokens, not the
         # token count of the visible thinking summary.
         reasoning_tokens=output_details.get("thinking_tokens")
-        if output_details
+        if isinstance(output_details, dict)
         else None,
-        cost=getattr(provider_usage, "cost", None),
+        cost=provider_usage.cost,
     )
     return Response(
         id=message.id,
@@ -439,18 +466,6 @@ class AnthropicStreamParser(StreamParser):
         return response
 
 
-class ModdedUsage(AnthropicUsage):
-    """The SDK closes `service_tier` to a fixed Literal, but Anthropic-compatible gateways
-    report their own tiers (e.g. Prime's `provisioned`). Widen to a plain string — we don't
-    consume it — so parsing stays lenient about the label instead of dropping it."""
-
-    service_tier: str | None = None  # type: ignore[assignment]
-
-
-class ModdedAnthropicMessage(AnthropicMessage):
-    usage: ModdedUsage  # type: ignore[assignment]
-
-
 class AnthropicDialect(Dialect[AnthropicMessage]):
     name = "anthropic_messages"
     sampling_fields = frozenset(
@@ -469,7 +484,7 @@ class AnthropicDialect(Dialect[AnthropicMessage]):
     routes = ("/v1/messages", "/v1/v1/messages")
     aux_routes = ("/v1/messages/count_tokens", "/v1/v1/messages/count_tokens")
     upstream_path = "/v1/messages"
-    response_type = ModdedAnthropicMessage
+    response_type = AnthropicMessage
 
     def mediate_external_capabilities(
         self, body: RawRequest, policy: NetworkPolicyConfig

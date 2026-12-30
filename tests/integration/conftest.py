@@ -9,6 +9,7 @@ runner. The placement fixtures below are indirect-only: they translate a paramet
 value, and using one without `indirect=True` fails loudly.
 """
 
+import contextlib
 import os
 from pathlib import Path
 
@@ -214,12 +215,94 @@ async def live_ctx():
     )
 
 
+@contextlib.asynccontextmanager
+async def serve_asgi(app):
+    """Run an ASGI callable on an ephemeral loopback port via uvicorn."""
+    import asyncio
+    import socket
+
+    import uvicorn
+
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP)
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    sock.bind(("127.0.0.1", 0))
+    port = sock.getsockname()[1]
+
+    class _NoSignalServer(uvicorn.Server):
+        @contextlib.contextmanager
+        def capture_signals(self):
+            yield
+
+    server = _NoSignalServer(
+        uvicorn.Config(
+            app,
+            host="127.0.0.1",
+            port=port,
+            access_log=False,
+            log_level="critical",
+            lifespan="off",
+            interface="asgi3",
+            http="h11",
+        )
+    )
+    task = asyncio.create_task(server.serve(sockets=[sock]))
+    while not server.started and not task.done():
+        await asyncio.sleep(0.005)
+    try:
+        yield port
+    finally:
+        server.should_exit = True
+        await task
+
+
+async def read_asgi_json(receive) -> dict:
+    import json
+
+    chunks = []
+    while True:
+        msg = await receive()
+        chunks.append(msg.get("body", b""))
+        if not msg.get("more_body", False):
+            break
+    return json.loads(b"".join(chunks))
+
+
+async def send_asgi_json(send, payload: dict) -> None:
+    import json
+
+    body = json.dumps(payload, separators=(",", ":")).encode()
+    await send(
+        {
+            "type": "http.response.start",
+            "status": 200,
+            "headers": [
+                (b"content-type", b"application/json"),
+                (b"content-length", str(len(body)).encode()),
+            ],
+        }
+    )
+    await send({"type": "http.response.body", "body": body})
+
+
+async def send_asgi_sse(send, events: list[bytes]) -> None:
+    await send(
+        {
+            "type": "http.response.start",
+            "status": 200,
+            "headers": [(b"content-type", b"text/event-stream")],
+        }
+    )
+    for event in events:
+        await send({"type": "http.response.body", "body": event, "more_body": True})
+    await send({"type": "http.response.body", "body": b"", "more_body": False})
+
+
 @pytest.fixture
 async def scripted_model():
     """A deterministic upstream model: every call gets a plain "OK" in the caller's own
     dialect (chat completions, Responses, or Anthropic messages), streamed through that
     dialect's own encoder when asked. Yields a client config pointing at it."""
-    from aiohttp import web
+    from types import SimpleNamespace
 
     from verifiers.v1.dialects.anthropic import AnthropicDialect
     from verifiers.v1.dialects.chat import ChatDialect
@@ -328,34 +411,25 @@ async def scripted_model():
         ),
     ]
 
-    async def answer(request: web.Request) -> web.StreamResponse:
-        body = await request.json()
+    async def app(scope, receive, send) -> None:
+        if scope["type"] != "http":
+            return
+        path = scope["path"]
+        body = await read_asgi_json(receive)
         dialect, build = next(
             (dialect, build)
             for suffix, dialect, build in routes
-            if request.path.endswith(suffix)
+            if path.endswith(suffix)
         )
-        raw = build(str(dialect.request_model(request, body) or "scripted"))
-        if not dialect.streaming(body, request.path):
-            return web.json_response(raw)
-        response = web.StreamResponse(headers={"Content-Type": "text/event-stream"})
-        await response.prepare(request)
-        for event in dialect.stream_events(raw):
-            await response.write(event)
-        await response.write_eof()
-        return response
+        req = SimpleNamespace(path=path)
+        raw = build(str(dialect.request_model(req, body) or "scripted"))
+        if not dialect.streaming(body, path):
+            await send_asgi_json(send, raw)
+            return
+        await send_asgi_sse(send, dialect.stream_events(raw))
 
-    app = web.Application()
-    app.router.add_post("/{tail:.*}", answer)
-    runner = web.AppRunner(app)
-    await runner.setup()
-    site = web.TCPSite(runner, "127.0.0.1", 0)
-    await site.start()
-    port = site._server.sockets[0].getsockname()[1]
-    try:
+    async with serve_asgi(app) as port:
         yield {"base_url": f"http://127.0.0.1:{port}/v1"}
-    finally:
-        await runner.cleanup()
 
 
 # The scripted engine's tokenizer and MoE shape; routing row `i` holds `i % 251`.
@@ -370,18 +444,18 @@ async def scripted_engine():
     sampled token never is), in the compact JSON vLLM sends. Yields a train client config
     pointing at it."""
     import base64
-    import json
 
     import numpy as np
-    from aiohttp import web
     from transformers import AutoTokenizer
 
     reply = AutoTokenizer.from_pretrained(ENGINE_MODEL).encode(
         "DETERMINISTIC_BLOCK", add_special_tokens=False
     )
 
-    async def generate(request: web.Request) -> web.Response:
-        body = await request.json()
+    async def app(scope, receive, send) -> None:
+        if scope["type"] != "http":
+            return
+        body = await read_asgi_json(receive)
         prompt = body["token_ids"]
         completion = [*reply, body["sampling_params"]["stop_token_ids"][0]]
         rows = len(prompt) + len(completion) - 1
@@ -410,23 +484,11 @@ async def scripted_engine():
             "total_tokens": len(prompt) + len(completion),
         }
         payload = {"request_id": "gen-scripted", "choices": [choice], "usage": usage}
-        return web.Response(
-            body=json.dumps(payload, separators=(",", ":")),
-            content_type="application/json",
-        )
+        await send_asgi_json(send, payload)
 
-    app = web.Application()
-    app.router.add_post("/inference/v1/generate", generate)
-    runner = web.AppRunner(app)
-    await runner.setup()
-    site = web.TCPSite(runner, "127.0.0.1", 0)
-    await site.start()
-    port = site._server.sockets[0].getsockname()[1]
-    try:
+    async with serve_asgi(app) as port:
         yield {
             "type": "train",
             "base_url": f"http://127.0.0.1:{port}/v1",
             "renderer_model_name": ENGINE_MODEL,
         }
-    finally:
-        await runner.cleanup()

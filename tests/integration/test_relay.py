@@ -8,6 +8,7 @@ that died on it.
 The model is scripted and holds its second reply while the test breaks something."""
 
 import asyncio
+import contextlib
 import json
 import os
 import signal
@@ -15,7 +16,7 @@ from typing import Self
 from urllib.parse import urlsplit
 
 import pytest
-from aiohttp import web
+from conftest import read_asgi_json, send_asgi_json, send_asgi_sse, serve_asgi
 
 import verifiers.v1 as vf
 from verifiers.v1.dialects.chat import ChatDialect
@@ -59,10 +60,12 @@ class HeldModel:
         self.held = asyncio.Event()
         self.release = asyncio.Event()
         self.url = ""
-        self.runner: web.AppRunner | None = None
+        self._stack = contextlib.AsyncExitStack()
 
-    async def answer(self, request: web.Request) -> web.StreamResponse:
-        body = await request.json()
+    async def app(self, scope, receive, send) -> None:
+        if scope["type"] != "http":
+            return
+        body = await read_asgi_json(receive)
         turn = sum(1 for m in body["messages"] if m["role"] == "assistant")
         self.requests[turn] = self.requests.get(turn, 0) + 1
         if turn == 1:
@@ -87,28 +90,18 @@ class HeldModel:
         }
         dialect = ChatDialect()
         if not dialect.streaming(body):
-            return web.json_response(raw)
-        response = web.StreamResponse(headers={"Content-Type": "text/event-stream"})
-        await response.prepare(request)
-        for event in dialect.stream_events(raw):
-            await response.write(event)
-        await response.write_eof()
-        return response
+            await send_asgi_json(send, raw)
+            return
+        await send_asgi_sse(send, dialect.stream_events(raw))
 
     async def __aenter__(self) -> Self:
-        app = web.Application()
-        app.router.add_post("/{tail:.*}", self.answer)
-        self.runner = web.AppRunner(app)
-        await self.runner.setup()
-        site = web.TCPSite(self.runner, "127.0.0.1", 0)
-        await site.start()
-        self.url = f"http://127.0.0.1:{site._server.sockets[0].getsockname()[1]}/v1"
+        port = await self._stack.enter_async_context(serve_asgi(self.app))
+        self.url = f"http://127.0.0.1:{port}/v1"
         return self
 
     async def __aexit__(self, *exc) -> None:
         self.release.set()
-        assert self.runner is not None
-        await self.runner.cleanup()
+        await self._stack.aclose()
 
 
 async def drop_tunnel(url: str) -> None:

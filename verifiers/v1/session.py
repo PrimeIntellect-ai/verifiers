@@ -428,7 +428,7 @@ class RolloutSession:
     what scored and persisted), so a handler still in flight must not commit turns, record
     calls, or write state onto it — the in-memory trace must stay what the run produced."""
     tasks: set["asyncio.Task"] = field(default_factory=set)
-    """Handler tasks currently serving this session. aiohttp does not cancel a handler when
+    """Handler tasks currently serving this session. uvicorn does not cancel a handler when
     its client disconnects, so a request whose program died at teardown would keep driving
     the exchange (upstream call, simulator turn) — unregistering cancels these instead."""
     tool_decisions: dict[ToolResultKey, ToolMessage | None] = field(

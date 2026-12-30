@@ -1,19 +1,76 @@
 """Run OpenEnv environments with UV by default, or Docker when requested.
 
 The engine plays the user: the env's `run()` opens the model's interaction and
-steps the OpenEnv client host-side — each assistant action advances the
-environment, the next observation comes back as the user turn, and a `done` result
-ends the exchange. OpenEnv's per-step rewards are summed onto the seat's trace
-(`openenv_reward`)."""
+steps the OpenEnv server over its HTTP/WebSocket protocol — each assistant
+action advances the environment, the next observation comes back as the user
+turn, and a `done` result ends the exchange. OpenEnv's per-step rewards are
+summed onto the seat's trace (`openenv_reward`)."""
 
+from __future__ import annotations
+
+import asyncio
+import base64
+import hashlib
 import json
+import os
+import re
+import shutil
+import socket
+import ssl
+import struct
+import subprocess
+import tempfile
+import time
 from collections.abc import Iterator
+from contextlib import suppress
+from dataclasses import dataclass
 from typing import Any, Self
+from urllib.parse import urlsplit
 
 import httpx
 from pydantic import Field, model_validator
 
 import verifiers.v1 as vf
+
+_GIT_URL_PREFIX = "git+"
+_WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+_CALL_TOOL_ACTION_SCHEMA: dict[str, Any] = {
+    "additionalProperties": False,
+    "description": (
+        "Call a specific tool via MCP.\n\n"
+        "This action triggers MCP's tools/call operation with the\n"
+        "specified tool name and arguments."
+    ),
+    "properties": {
+        "metadata": {
+            "additionalProperties": True,
+            "description": "Additional metadata for the action",
+            "title": "Metadata",
+            "type": "object",
+        },
+        "type": {
+            "const": "call_tool",
+            "default": "call_tool",
+            "description": "Action type discriminator",
+            "title": "Type",
+            "type": "string",
+        },
+        "tool_name": {
+            "description": "Name of the tool to call",
+            "title": "Tool Name",
+            "type": "string",
+        },
+        "arguments": {
+            "additionalProperties": True,
+            "description": "Arguments to pass to the tool",
+            "title": "Arguments",
+            "type": "object",
+        },
+    },
+    "required": ["tool_name"],
+    "title": "CallToolAction",
+    "type": "object",
+}
 
 
 class OpenEnvData(vf.TaskData):
@@ -30,10 +87,11 @@ class OpenEnvConfig(vf.TasksetConfig):
     base_url: str | None = None
     """Connect to an existing OpenEnv server instead of starting `env`."""
     use_docker: bool = False
-    """Use OpenEnv's Docker provider instead of the default UV provider. The engine
-    runs host-side (in the eval process), so this needs Docker on the host."""
+    """Use Docker instead of the default UV runner. The engine runs host-side
+    (in the eval process), so this needs Docker on the host."""
     provider_kwargs: dict[str, Any] = Field(default_factory=dict)
-    """Extra arguments for OpenEnv's provider (`GenericEnvClient.from_env`)."""
+    """Extra arguments for the local OpenEnv server launcher (`app`, `port`,
+    `env_vars`, `workers`, `project_path`, `tag`, `context_timeout_s`)."""
     resets: list[dict[str, Any]] = Field(default_factory=lambda: [{}])
     """One finite task per set of arguments passed to OpenEnv's `reset`."""
 
@@ -68,31 +126,543 @@ def parse_action(message: str, action_schema: dict[str, Any]) -> dict[str, Any]:
     return {required[0]: action}
 
 
+@dataclass(slots=True)
+class _StepResult:
+    observation: dict[str, Any]
+    reward: float | None
+    done: bool
+
+
+def _find_free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("", 0))
+        sock.listen(1)
+        return int(sock.getsockname()[1])
+
+
+def _http_base_url(url: str) -> str:
+    base = url.rstrip("/")
+    if base.startswith("ws://"):
+        return "http://" + base[5:]
+    if base.startswith("wss://"):
+        return "https://" + base[6:]
+    if not base.startswith(("http://", "https://")):
+        return "http://" + base
+    return base
+
+
+def _ws_url(base_url: str) -> str:
+    base = base_url.rstrip("/")
+    if base.startswith("http://"):
+        ws = "ws://" + base[7:]
+    elif base.startswith("https://"):
+        ws = "wss://" + base[8:]
+    elif base.startswith(("ws://", "wss://")):
+        ws = base
+    else:
+        ws = "ws://" + base
+    return f"{ws}/ws"
+
+
+async def _wait_for_health(
+    base_url: str,
+    timeout_s: float,
+    *,
+    process: asyncio.subprocess.Process | None = None,
+) -> None:
+    deadline = time.monotonic() + timeout_s
+    health_url = f"{base_url}/health"
+    async with httpx.AsyncClient() as http:
+        while time.monotonic() < deadline:
+            if process is not None and process.returncode is not None:
+                raise RuntimeError(
+                    f"OpenEnv server exited prematurely with code {process.returncode}"
+                )
+            remaining = deadline - time.monotonic()
+            try:
+                response = await http.get(health_url, timeout=min(remaining, 2.0))
+                if response.status_code == 200:
+                    return
+            except httpx.HTTPError:
+                pass
+            await asyncio.sleep(0.5)
+    raise TimeoutError(
+        f"OpenEnv server at {base_url} did not become ready within {timeout_s:.1f}s"
+    )
+
+
+class _UVProcess:
+    def __init__(
+        self,
+        *,
+        project_path: str,
+        app: str = "server.app:app",
+        host: str = "0.0.0.0",
+        reload: bool = False,
+        env_vars: dict[str, str] | None = None,
+        context_timeout_s: float = 60.0,
+        port: int | None = None,
+        workers: int = 1,
+    ) -> None:
+        self.project_path = (
+            project_path
+            if project_path.startswith(_GIT_URL_PREFIX)
+            else os.path.abspath(project_path)
+        )
+        self.app = app
+        self.host = host
+        self.reload = reload
+        self.env_vars = env_vars
+        self.context_timeout_s = context_timeout_s
+        self.port = port
+        self.workers = workers
+        self._process: asyncio.subprocess.Process | None = None
+        self._clone_dir: str | None = None
+
+    async def start(self) -> str:
+        if shutil.which("uv") is None:
+            raise RuntimeError(
+                "`uv` executable not found. Install uv from https://docs.astral.sh "
+                "and ensure it is on PATH."
+            )
+        bind_port = self.port or _find_free_port()
+        deadline = time.monotonic() + self.context_timeout_s
+        project_path = self.project_path
+        if project_path.startswith(_GIT_URL_PREFIX):
+            repo_url = project_path[len(_GIT_URL_PREFIX) :]
+            clone_dir = tempfile.mkdtemp(prefix="openenv-uv-clone-")
+            self._clone_dir = clone_dir
+            try:
+                await asyncio.to_thread(
+                    subprocess.run,
+                    ["git", "clone", "--depth", "1", repo_url, clone_dir],
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                    timeout=self.context_timeout_s,
+                )
+            except FileNotFoundError as exc:
+                await self.stop()
+                raise RuntimeError(
+                    f"`git` executable not found; required to clone {project_path!r}."
+                ) from exc
+            except subprocess.CalledProcessError as exc:
+                await self.stop()
+                raise RuntimeError(
+                    f"Failed to clone {repo_url!r}: {exc.stderr}"
+                ) from exc
+            except subprocess.TimeoutExpired as exc:
+                await self.stop()
+                raise RuntimeError(
+                    f"Timed out cloning {repo_url!r} after {self.context_timeout_s:.1f}s"
+                ) from exc
+            project_path = clone_dir
+
+        command = [
+            "uv",
+            "run",
+            "--isolated",
+            "--project",
+            project_path,
+            "--",
+            "uvicorn",
+            self.app,
+            "--host",
+            self.host,
+            "--port",
+            str(bind_port),
+            "--workers",
+            str(self.workers),
+        ]
+        if self.reload:
+            command.append("--reload")
+
+        env = os.environ.copy()
+        if self.env_vars:
+            env.update(self.env_vars)
+
+        try:
+            self._process = await asyncio.create_subprocess_exec(*command, env=env)
+        except OSError as exc:
+            await self.stop()
+            raise RuntimeError(f"Failed to launch `uv run`: {exc}") from exc
+
+        client_host = "127.0.0.1" if self.host in {"0.0.0.0", "::"} else self.host
+        base_url = f"http://{client_host}:{bind_port}"
+        try:
+            await _wait_for_health(
+                base_url,
+                max(0.0, deadline - time.monotonic()),
+                process=self._process,
+            )
+        except Exception:
+            await self.stop()
+            raise
+        return base_url
+
+    async def stop(self) -> None:
+        if self._process is not None:
+            proc, self._process = self._process, None
+            if proc.returncode is None:
+                proc.terminate()
+                try:
+                    await asyncio.wait_for(proc.wait(), timeout=10.0)
+                except TimeoutError:
+                    proc.kill()
+                    with suppress(TimeoutError):
+                        await asyncio.wait_for(proc.wait(), timeout=5.0)
+        if self._clone_dir is not None:
+            clone_dir, self._clone_dir = self._clone_dir, None
+            shutil.rmtree(clone_dir, ignore_errors=True)
+
+
+class _DockerProcess:
+    def __init__(
+        self,
+        *,
+        image: str,
+        port: int | None = None,
+        env_vars: dict[str, str] | None = None,
+        context_timeout_s: float = 60.0,
+    ) -> None:
+        self.image = image
+        self.port = port
+        self.env_vars = env_vars
+        self.context_timeout_s = context_timeout_s
+        self._container_id: str | None = None
+
+    async def start(self) -> str:
+        try:
+            await asyncio.to_thread(
+                subprocess.run,
+                ["docker", "version"],
+                check=True,
+                capture_output=True,
+                timeout=5,
+            )
+        except (
+            subprocess.CalledProcessError,
+            FileNotFoundError,
+            subprocess.TimeoutExpired,
+        ) as exc:
+            raise RuntimeError(
+                "Docker is not available. Please install Docker Desktop or Docker Engine."
+            ) from exc
+
+        bind_port = self.port or _find_free_port()
+        slug = re.sub(r"[^a-zA-Z0-9_.-]+", "-", self.image).strip("-")[:40] or "env"
+        name = f"openenv-{slug}-{os.getpid()}-{bind_port}"
+        cmd = ["docker", "run", "-d", "--name", name, "-p", f"{bind_port}:8000"]
+        if self.env_vars:
+            for key, value in self.env_vars.items():
+                cmd.extend(["-e", f"{key}={value}"])
+        cmd.append(self.image)
+
+        try:
+            result = await asyncio.to_thread(
+                subprocess.run, cmd, capture_output=True, text=True, check=True
+            )
+        except subprocess.CalledProcessError as exc:
+            raise RuntimeError(
+                f"Failed to start Docker container ({exc.returncode}): {exc.stderr}"
+            ) from exc
+        self._container_id = str(result.stdout).strip()
+        base_url = f"http://127.0.0.1:{bind_port}"
+        try:
+            await _wait_for_health(base_url, self.context_timeout_s)
+        except Exception:
+            await self.stop()
+            raise
+        return base_url
+
+    async def stop(self) -> None:
+        if self._container_id is None:
+            return
+        cid, self._container_id = self._container_id, None
+        for args in (["docker", "stop", cid], ["docker", "rm", cid]):
+            with suppress(subprocess.SubprocessError, OSError):
+                await asyncio.to_thread(
+                    subprocess.run, args, capture_output=True, timeout=10, check=False
+                )
+
+
+class _WebSocket:
+    """Minimal RFC 6455 async WebSocket client built on stdlib asyncio."""
+
+    def __init__(
+        self,
+        reader: asyncio.StreamReader,
+        writer: asyncio.StreamWriter,
+        *,
+        max_msg_size: int = 100 * 1024 * 1024,
+    ) -> None:
+        self._reader = reader
+        self._writer = writer
+        self._max_msg_size = max_msg_size
+        self.closed = False
+
+    @classmethod
+    async def connect(
+        cls,
+        url: str,
+        *,
+        connect_timeout_s: float = 30.0,
+        max_msg_size: int = 100 * 1024 * 1024,
+    ) -> Self:
+        parsed = urlsplit(url)
+        use_ssl = parsed.scheme == "wss"
+        host = parsed.hostname
+        if not host:
+            raise ValueError(f"invalid WebSocket URL: {url!r}")
+        port = parsed.port or (443 if use_ssl else 80)
+        path = parsed.path or "/"
+        if parsed.query:
+            path = f"{path}?{parsed.query}"
+        ssl_ctx = ssl.create_default_context() if use_ssl else None
+        reader, writer = await asyncio.wait_for(
+            asyncio.open_connection(
+                host,
+                port,
+                ssl=ssl_ctx,
+                limit=max(65536, min(max_msg_size, 1024 * 1024)),
+            ),
+            timeout=connect_timeout_s,
+        )
+        try:
+            key = base64.b64encode(os.urandom(16)).decode("ascii")
+            host_header = (
+                f"{host}:{port}"
+                if (use_ssl and port != 443) or (not use_ssl and port != 80)
+                else host
+            )
+            request = (
+                f"GET {path} HTTP/1.1\r\n"
+                f"Host: {host_header}\r\n"
+                "Upgrade: websocket\r\n"
+                "Connection: Upgrade\r\n"
+                f"Sec-WebSocket-Key: {key}\r\n"
+                "Sec-WebSocket-Version: 13\r\n\r\n"
+            ).encode("ascii")
+            writer.write(request)
+            await writer.drain()
+
+            raw_head = await asyncio.wait_for(
+                reader.readuntil(b"\r\n\r\n"), timeout=connect_timeout_s
+            )
+            lines = raw_head.decode("latin-1").split("\r\n")
+            status_parts = lines[0].split(" ", 2)
+            if len(status_parts) < 2 or status_parts[1] != "101":
+                raise ConnectionError(f"WebSocket handshake failed: {lines[0]}")
+            headers: dict[str, str] = {}
+            for line in lines[1:]:
+                if ":" in line:
+                    k, v = line.split(":", 1)
+                    headers[k.strip().lower()] = v.strip()
+            expected = base64.b64encode(
+                hashlib.sha1((key + _WS_GUID).encode("ascii")).digest()
+            ).decode("ascii")
+            if headers.get("sec-websocket-accept") != expected:
+                raise ConnectionError("WebSocket handshake rejected: bad accept key")
+        except Exception:
+            writer.close()
+            with suppress(Exception):
+                await writer.wait_closed()
+            raise
+        return cls(reader, writer, max_msg_size=max_msg_size)
+
+    async def _send_frame(self, opcode: int, payload: bytes) -> None:
+        length = len(payload)
+        header = bytearray([0x80 | opcode])
+        if length < 126:
+            header.append(0x80 | length)
+        elif length < 65536:
+            header.append(0x80 | 126)
+            header.extend(struct.pack("!H", length))
+        else:
+            header.append(0x80 | 127)
+            header.extend(struct.pack("!Q", length))
+        mask = os.urandom(4)
+        header.extend(mask)
+        masked = bytes(b ^ mask[i & 3] for i, b in enumerate(payload))
+        self._writer.write(bytes(header) + masked)
+        await self._writer.drain()
+
+    async def send_json(self, data: dict[str, Any]) -> None:
+        await self._send_frame(0x1, json.dumps(data).encode("utf-8"))
+
+    async def receive_str(self) -> str:
+        fragments: list[bytes] = []
+        total = 0
+        while True:
+            head = await self._reader.readexactly(2)
+            fin = bool(head[0] & 0x80)
+            opcode = head[0] & 0x0F
+            masked = bool(head[1] & 0x80)
+            length = head[1] & 0x7F
+            if length == 126:
+                (length,) = struct.unpack("!H", await self._reader.readexactly(2))
+            elif length == 127:
+                (length,) = struct.unpack("!Q", await self._reader.readexactly(8))
+            if total + length > self._max_msg_size:
+                raise RuntimeError(
+                    f"WebSocket message exceeded max size ({self._max_msg_size} bytes)"
+                )
+            mask = await self._reader.readexactly(4) if masked else b""
+            payload = await self._reader.readexactly(length) if length else b""
+            if masked:
+                payload = bytes(b ^ mask[i & 3] for i, b in enumerate(payload))
+            if opcode == 0x9:  # ping -> pong
+                await self._send_frame(0xA, payload)
+                continue
+            if opcode == 0xA:  # pong
+                continue
+            if opcode == 0x8:  # close
+                self.closed = True
+                raise ConnectionError("WebSocket closed by server")
+            if opcode in (0x0, 0x1, 0x2):
+                fragments.append(payload)
+                total += len(payload)
+                if fin:
+                    return b"".join(fragments).decode("utf-8")
+
+    async def close(self) -> None:
+        if not self.closed:
+            self.closed = True
+            with suppress(Exception):
+                await self._send_frame(0x8, b"")
+        self._writer.close()
+        with suppress(Exception):
+            await self._writer.wait_closed()
+
+
+class _OpenEnvClient:
+    """Thin WebSocket + HTTP client for OpenEnv's `/schema` and `/ws` protocol."""
+
+    def __init__(
+        self,
+        base_url: str,
+        *,
+        runner: _UVProcess | _DockerProcess | None = None,
+        connect_timeout_s: float = 30.0,
+        message_timeout_s: float = 60.0,
+    ) -> None:
+        self.base_url = _http_base_url(base_url)
+        self._ws_url = _ws_url(base_url)
+        self._runner = runner
+        self._connect_timeout_s = connect_timeout_s
+        self._message_timeout_s = message_timeout_s
+        self._ws: _WebSocket | None = None
+
+    @classmethod
+    async def from_env(
+        cls, repo_id: str, *, use_docker: bool = False, **provider_kwargs: Any
+    ) -> _OpenEnvClient:
+        kwargs = dict(provider_kwargs)
+        port = kwargs.pop("port", None)
+        env_vars = kwargs.pop("env_vars", None)
+        workers = kwargs.pop("workers", 1)
+        context_timeout_s = kwargs.pop("context_timeout_s", 60.0)
+        if use_docker:
+            tag = kwargs.pop("tag", "latest")
+            image = f"registry.hf.space/{repo_id.replace('/', '-')}:{tag}"
+            runner: _UVProcess | _DockerProcess = _DockerProcess(
+                image=image,
+                port=port,
+                env_vars=env_vars,
+                context_timeout_s=context_timeout_s,
+            )
+        else:
+            project_path = (
+                kwargs.pop("project_path", None)
+                or f"git+https://huggingface.co/spaces/{repo_id}"
+            )
+            runner = _UVProcess(
+                project_path=project_path,
+                app=kwargs.pop("app", "server.app:app"),
+                host=kwargs.pop("host", "0.0.0.0"),
+                reload=kwargs.pop("reload", False),
+                env_vars=env_vars,
+                context_timeout_s=context_timeout_s,
+                port=port,
+                workers=workers,
+            )
+        base_url = await runner.start()
+        return cls(base_url, runner=runner)
+
+    async def __aenter__(self) -> Self:
+        try:
+            self._ws = await _WebSocket.connect(
+                self._ws_url,
+                connect_timeout_s=self._connect_timeout_s,
+            )
+        except Exception as exc:
+            await self.aclose()
+            raise ConnectionError(
+                f"Failed to connect to {self._ws_url}: {exc}"
+            ) from exc
+        return self
+
+    async def __aexit__(self, *_: object) -> None:
+        await self.aclose()
+
+    async def aclose(self) -> None:
+        try:
+            if self._ws is not None and not self._ws.closed:
+                with suppress(Exception):
+                    await self._ws.send_json({"type": "close"})
+                with suppress(Exception):
+                    await self._ws.close()
+            self._ws = None
+        finally:
+            if self._runner is not None:
+                runner, self._runner = self._runner, None
+                await runner.stop()
+
+    async def _rpc(self, payload: dict[str, Any]) -> _StepResult:
+        assert self._ws is not None
+        await self._ws.send_json(payload)
+        raw = await asyncio.wait_for(
+            self._ws.receive_str(), timeout=self._message_timeout_s
+        )
+        response = json.loads(raw)
+        if response.get("type") == "error":
+            err = response.get("data", {})
+            raise RuntimeError(
+                f"Server error: {err.get('message', 'Unknown error')} "
+                f"(code: {err.get('code', 'UNKNOWN')})"
+            )
+        data = response.get("data", {})
+        return _StepResult(
+            observation=data.get("observation", {}),
+            reward=data.get("reward"),
+            done=bool(data.get("done", False)),
+        )
+
+    async def reset(self, **kwargs: Any) -> _StepResult:
+        return await self._rpc({"type": "reset", "data": kwargs})
+
+    async def step(self, action: dict[str, Any]) -> _StepResult:
+        return await self._rpc({"type": "step", "data": action})
+
+
 class OpenEnvEnvConfig(vf.EnvConfig):
     player: vf.AgentConfig = vf.AgentConfig()
 
 
 class OpenEnvEnv(vf.Env[OpenEnvEnvConfig]):
     async def run(self, task, agents):
-        from openenv import GenericEnvClient
-        from openenv.core import CallToolAction
-
         data = task.data
         if data.base_url:
-            client = GenericEnvClient(base_url=data.base_url)
+            client = _OpenEnvClient(data.base_url)
         else:
             assert data.env is not None
-            client = await GenericEnvClient.from_env(
+            client = await _OpenEnvClient.from_env(
                 data.env, use_docker=data.use_docker, **data.provider_kwargs
             )
         total = 0.0
         async with client:
-            # OpenEnv exposes schemas over HTTP but not through GenericEnvClient.
-            base_url = client._base_url.replace("ws://", "http://", 1).replace(
-                "wss://", "https://", 1
-            )
             async with httpx.AsyncClient(timeout=10) as http:
-                response = await http.get(f"{base_url}/schema")
+                response = await http.get(f"{client.base_url}/schema")
                 response.raise_for_status()
             action_schema = response.json()["action"]
             if action_schema.get("title") in {
@@ -102,7 +672,7 @@ class OpenEnvEnv(vf.Env[OpenEnvEnvConfig]):
             }:
                 # Generic MCP Action omits how to call the tools it advertises.
                 result = await client.step({"type": "list_tools"})
-                action_schema = CallToolAction.model_json_schema() | {
+                action_schema = _CALL_TOOL_ACTION_SCHEMA | {
                     "available_tools": result.observation["tools"]
                 }
             result = await client.reset(**data.reset)
