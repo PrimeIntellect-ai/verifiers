@@ -123,12 +123,10 @@ class ScriptedModels:
             for _ in range(n)
         )
 
-    async def app(self, scope, receive, send) -> None:
-        if scope["type"] != "http":
-            return
-        from conftest import read_asgi_json, send_asgi_json, send_asgi_sse
+    async def answer(self, request):
+        from aiohttp import web
 
-        body = await read_asgi_json(receive)
+        body = await request.json()
         model = str(body.get("model"))
         turn = sum(m.get("role") == "assistant" for m in body["messages"]) + 1
         self.calls[(model, turn)] += 1
@@ -160,22 +158,32 @@ class ScriptedModels:
         }
         dialect = ChatDialect()
         if not dialect.streaming(body):
-            await send_asgi_json(send, raw)
-            return
-        await send_asgi_sse(send, dialect.stream_events(raw))
+            return web.json_response(raw)
+        response = web.StreamResponse(headers={"Content-Type": "text/event-stream"})
+        await response.prepare(request)
+        for event in dialect.stream_events(raw):
+            await response.write(event)
+        await response.write_eof()
+        return response
 
 
 @pytest.fixture
 async def models():
-    from conftest import serve_asgi
+    from aiohttp import web
 
     server = ScriptedModels()
-    async with serve_asgi(server.app) as port:
-        server.base_url = f"http://127.0.0.1:{port}/v1"
-        try:
-            yield server
-        finally:
-            server.release()
+    app = web.Application()
+    app.router.add_post("/{tail:.*}", server.answer)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    site = web.TCPSite(runner, "127.0.0.1", 0)
+    await site.start()
+    server.base_url = f"http://127.0.0.1:{site._server.sockets[0].getsockname()[1]}/v1"
+    try:
+        yield server
+    finally:
+        server.release()
+        await runner.cleanup()
 
 
 @dataclass

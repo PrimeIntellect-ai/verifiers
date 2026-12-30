@@ -62,15 +62,13 @@ async def taken(monkeypatch) -> AsyncIterator[list[str]]:
 @pytest.fixture
 async def command_model(request):
     """Replay one tool call per turn, then finish. Retries receive the same reply."""
-    from conftest import read_asgi_json, send_asgi_json, send_asgi_sse, serve_asgi
+    from aiohttp import web
 
     calls = getattr(request, "param", [("bash", {"command": COMMAND})] * TURNS)
     dialect = ChatDialect()
 
-    async def app(scope, receive, send) -> None:
-        if scope["type"] != "http":
-            return
-        body = await read_asgi_json(receive)
+    async def answer(request: web.Request) -> web.StreamResponse:
+        body = await request.json()
         turn = sum(m.get("role") == "assistant" for m in body["messages"]) + 1
         if turn <= len(calls):
             name, arguments = calls[turn - 1]
@@ -100,12 +98,25 @@ async def command_model(request):
             "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
         }
         if not dialect.streaming(body):
-            await send_asgi_json(send, raw)
-            return
-        await send_asgi_sse(send, dialect.stream_events(raw))
+            return web.json_response(raw)
+        response = web.StreamResponse(headers={"Content-Type": "text/event-stream"})
+        await response.prepare(request)
+        for event in dialect.stream_events(raw):
+            await response.write(event)
+        await response.write_eof()
+        return response
 
-    async with serve_asgi(app) as port:
+    app = web.Application()
+    app.router.add_post("/{tail:.*}", answer)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    site = web.TCPSite(runner, "127.0.0.1", 0)
+    await site.start()
+    port = site._server.sockets[0].getsockname()[1]
+    try:
         yield {"base_url": f"http://127.0.0.1:{port}/v1"}
+    finally:
+        await runner.cleanup()
 
 
 async def platform_state(client: AsyncSandboxClient, snapshot_id: str) -> str | None:

@@ -21,29 +21,18 @@ import hashlib
 import io
 import itertools
 import json
-import re
 import secrets
-import socket
 import time
-import zlib
-from collections.abc import (
-    AsyncIterator,
-    Awaitable,
-    Callable,
-    Collection,
-    Generator,
-    Mapping,
-)
+from collections.abc import AsyncIterator, Awaitable, Collection, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from functools import partial
-from typing import Any, NoReturn
+from typing import NoReturn
 
 import httpx
-import uvicorn
+from aiohttp import web
 from pydantic import ValidationError
 from pydantic_core import PydanticSerializationError, from_json, to_json
-from uvicorn.protocols.utils import ClientDisconnected
 
 from verifiers.v1 import graph
 from verifiers.v1.clients import Client, resolve_client
@@ -83,10 +72,11 @@ from verifiers.v1.utils.logging import clip, get_logger, isolated
 logger = get_logger(__name__)
 
 
-# Each session proxies one rollout's own harness requests; large tool results (e.g. a `cat`
-# of a big file) must not trip a small default cap. The upstream provider and the model's
-# context window are the real limits; this is a host-OOM backstop.
-MAX_REQUEST_BODY = 1024**3  # 1 GiB
+# Each session proxies one rollout's own harness requests, so aiohttp's default 1 MiB body
+# cap is an artificial bottleneck — a large tool result (e.g. a `cat` of a big file) trips it
+# and the harness gets a 413. Allow large bodies; the upstream provider and the model's
+# context window are the real limits, this is just a host-OOM backstop.
+MAX_REQUEST_BODY = 1024**3  # 1 GiB (aiohttp's default is 1 MiB)
 KEEPALIVE_INTERVAL_SECONDS = 3
 # A streamed turn commits its SSE stream only after this long: a result within it keeps
 # its HTTP status (so the harness SDK can retry 5xx/429), and a longer one is kept alive
@@ -163,261 +153,48 @@ async def _request_digest(raw: bytes) -> bytes:
     return await asyncio.to_thread(_body_digest, raw)
 
 
-_ASGIReceive = Callable[[], Awaitable[dict[str, Any]]]
-_ASGISend = Callable[[dict[str, Any]], Awaitable[None]]
-_SERVER_HEADER_BYTES = SERVER_HEADER.lower().encode()
-_ROUTE_PARAM_RE = re.compile(r"\{([A-Za-z_][A-Za-z0-9_]*)(?::([^}]+))?\}")
+async def _mark_response(request: web.Request, response: web.StreamResponse) -> None:
+    response.headers[SERVER_HEADER] = "1"
 
 
-class _PayloadTooLarge(Exception):
-    pass
-
-
-class _TruncatedStream(Exception):
-    """Raised after response headers were sent so uvicorn aborts the connection."""
-
-
-class _NoSignalServer(uvicorn.Server):
-    """Run uvicorn inside a caller-owned event loop without touching signal handlers."""
-
-    @contextlib.contextmanager
-    def capture_signals(self) -> Generator[None, None, None]:
-        yield
-
-
-class _SentResponse:
-    """Sentinel returned by handlers that wrote directly to ASGI `send`."""
-
-
-_SENT = _SentResponse()
-
-
-def _compile_route(pattern: str) -> re.Pattern[str]:
-    parts: list[str] = ["^"]
-    pos = 0
-    for match in _ROUTE_PARAM_RE.finditer(pattern):
-        parts.append(re.escape(pattern[pos : match.start()]))
-        name, regex = match.group(1), match.group(2)
-        parts.append(f"(?P<{name}>{regex or '[^/]+'})")
-        pos = match.end()
-    parts.append(re.escape(pattern[pos:]))
-    parts.append("$")
-    return re.compile("".join(parts))
-
-
-class _ASGIRequest:
-    """Minimal HTTP request adapter over ASGI `scope`, `receive`, and `send`."""
-
-    def __init__(
-        self,
-        scope: dict[str, Any],
-        receive: _ASGIReceive,
-        send: _ASGISend,
-        match_info: dict[str, str],
-    ) -> None:
-        self.method: str = scope["method"]
-        self.path: str = scope["path"]
-        self.query_bytes: bytes = scope.get("query_string", b"")
-        self.headers = httpx.Headers(scope.get("headers") or ())
-        self.match_info = match_info
-        self._receive = receive
-        self._send = send
-        self.bytes_received = 0
-        self.idempotent_attempt: _IdempotentAttempt | None = None
-        self._body_done = asyncio.Event()
-        self._disconnected = asyncio.Event()
-        raw_len = self.headers.get("content-length")
-        try:
-            self.content_length: int | None = (
-                int(raw_len) if raw_len is not None else None
-            )
-        except ValueError:
-            self.content_length = None
-
-    @property
-    def disconnected(self) -> bool:
-        return self._disconnected.is_set()
-
-    @property
-    def body_done(self) -> bool:
-        return self._body_done.is_set()
-
-    async def read(self) -> bytes:
-        if self.content_length is not None and self.content_length > MAX_REQUEST_BODY:
-            raise _PayloadTooLarge
-        encoding = self.headers.get("content-encoding", "").strip().lower()
-        decompressor = None
-        if encoding == "gzip":
-            decompressor = zlib.decompressobj(16 + zlib.MAX_WBITS)
-        elif encoding == "deflate":
-            decompressor = zlib.decompressobj()
-        buf = bytearray()
-        while True:
-            msg = await self._receive()
-            if msg["type"] == "http.disconnect":
-                self._disconnected.set()
-                self._body_done.set()
-                raise ConnectionResetError("client disconnected while reading body")
-            chunk = msg.get("body", b"")
-            if chunk:
-                self.bytes_received += len(chunk)
-                if self.bytes_received > MAX_REQUEST_BODY:
-                    raise _PayloadTooLarge
-                if decompressor is not None:
-                    remaining = MAX_REQUEST_BODY - len(buf)
-                    piece = decompressor.decompress(chunk, remaining + 1)
-                    if (
-                        len(buf) + len(piece) > MAX_REQUEST_BODY
-                        or decompressor.unconsumed_tail
-                    ):
-                        raise _PayloadTooLarge
-                    buf.extend(piece)
-                else:
-                    buf.extend(chunk)
-            if not msg.get("more_body", False):
-                self._body_done.set()
-                break
-        if decompressor is not None:
-            remaining = MAX_REQUEST_BODY - len(buf)
-            tail = decompressor.flush(remaining + 1)
-            if len(buf) + len(tail) > MAX_REQUEST_BODY:
-                raise _PayloadTooLarge
-            buf.extend(tail)
-        return bytes(buf)
-
-    async def json(self) -> Any:
-        raw = await self.read()
-        try:
-            return from_json(raw)
-        except ValueError:
-            return json.loads(raw)
-
-    async def iter_body(self) -> AsyncIterator[bytes]:
-        if self.content_length is not None and self.content_length > MAX_REQUEST_BODY:
-            raise _PayloadTooLarge
-        while True:
-            msg = await self._receive()
-            if msg["type"] == "http.disconnect":
-                self._disconnected.set()
-                self._body_done.set()
-                raise ConnectionResetError("client disconnected while streaming body")
-            chunk = msg.get("body", b"")
-            if chunk:
-                self.bytes_received += len(chunk)
-                if self.bytes_received > MAX_REQUEST_BODY:
-                    raise _PayloadTooLarge
-                yield chunk
-            if not msg.get("more_body", False):
-                self._body_done.set()
-                break
-
-    def mark_body_done(self) -> None:
-        self._body_done.set()
-
-    async def wait_disconnect(self) -> None:
-        await self._body_done.wait()
-        while not self._disconnected.is_set():
-            msg = await self._receive()
-            if msg["type"] == "http.disconnect":
-                self._disconnected.set()
-                return
-
-
-class _ASGIResponse:
-    """In-memory HTTP response with an explicit byte body and Content-Type."""
-
-    def __init__(
-        self,
-        body: bytes = b"",
-        *,
-        status: int = 200,
-        content_type: str | None = None,
-        headers: Mapping[str, str] | list[tuple[bytes, bytes]] | None = None,
-    ) -> None:
-        self.body = body
-        self.status = status
-        raw_headers: list[tuple[bytes, bytes]] = []
-        has_ct = False
-        has_cl = False
-        if isinstance(headers, Mapping):
-            for k, v in headers.items():
-                kl = k.lower().encode("latin-1")
-                if kl == b"content-type":
-                    has_ct = True
-                elif kl == b"content-length":
-                    has_cl = True
-                raw_headers.append((kl, v.encode("latin-1")))
-        elif headers is not None:
-            for kb, vb in headers:
-                kl = kb.lower()
-                if kl == b"content-type":
-                    has_ct = True
-                elif kl == b"content-length":
-                    has_cl = True
-                raw_headers.append((kl, vb))
-        if content_type is not None and not has_ct:
-            raw_headers.append((b"content-type", content_type.encode("latin-1")))
-        if not has_cl:
-            raw_headers.append((b"content-length", str(len(body)).encode("ascii")))
-        self.headers = raw_headers
-
-    @property
-    def content_type(self) -> str:
-        for k, v in self.headers:
-            if k == b"content-type":
-                return v.decode("latin-1")
-        return "application/octet-stream"
-
-    async def send(self, send: _ASGISend) -> None:
-        await send(
-            {
-                "type": "http.response.start",
-                "status": self.status,
-                "headers": self.headers,
-            }
-        )
-        await send(
-            {"type": "http.response.body", "body": self.body, "more_body": False}
-        )
-
-
-def _json_response(data: Any, *, status: int = 200) -> _ASGIResponse:
-    return _ASGIResponse(
-        json.dumps(data).encode("utf-8"),
-        status=status,
-        content_type="application/json; charset=utf-8",
-    )
-
-
-def _error_response(dialect: Dialect, message: str, *, status: int) -> _ASGIResponse:
+def _error_response(dialect: Dialect, message: str, *, status: int) -> web.Response:
     """Keep the native error classification consistent with its HTTP status."""
-    return _json_response(
+    return web.json_response(
         dialect.error_body(message, status_code=status), status=status
     )
 
 
-def _completion_response(completion: dict | None) -> _ASGIResponse:
+def _completion_response(completion: dict | None) -> web.Response:
     """Serialize a model's JSON-native response without an intermediate string."""
     try:
         body = to_json(completion, inf_nan_mode="constants")
     except PydanticSerializationError:
-        return _json_response(completion)
-    return _ASGIResponse(body, content_type="application/json; charset=utf-8")
+        return web.json_response(completion)
+    return web.Response(body=body, content_type="application/json", charset="utf-8")
 
 
-def _capture_response(response: _ASGIResponse) -> ReplayResponse:
+def _capture_response(response: web.Response) -> ReplayResponse:
+    body = response.body
+    if body is None:
+        data = b""
+    elif isinstance(body, bytes):
+        data = body
+    elif isinstance(body, bytearray):
+        data = bytes(body)
+    else:
+        raise TypeError("coalesced interception responses must have a byte body")
     return ReplayResponse(
         status=response.status,
-        body=response.body,
-        content_type=response.content_type,
+        body=data,
+        content_type=response.headers["Content-Type"],
     )
 
 
-def _replay_response(response: ReplayResponse) -> _ASGIResponse:
-    return _ASGIResponse(
-        response.body,
+def _replay_response(response: ReplayResponse) -> web.Response:
+    return web.Response(
+        body=response.body,
         status=response.status,
-        content_type=response.content_type,
+        headers={"Content-Type": response.content_type},
     )
 
 
@@ -429,10 +206,13 @@ class _IdempotentAttempt:
     future: asyncio.Future[ReplayResponse | None]
 
 
+_IDEMPOTENT_ATTEMPT = web.RequestKey("idempotent_attempt", _IdempotentAttempt)
+
+
 def _finish_idempotent_attempt(
-    request: _ASGIRequest, response: ReplayResponse | None
+    request: web.Request, response: ReplayResponse | None
 ) -> None:
-    attempt = request.idempotent_attempt
+    attempt = request.get(_IDEMPOTENT_ATTEMPT)
     if attempt is None:
         return
     record = attempt.request
@@ -528,10 +308,10 @@ async def _collect_stream(
 
 
 async def _buffered_stream(
-    request: _ASGIRequest,
+    request: web.Request,
     dialect: Dialect,
-    pending: Awaitable[_ASGIResponse],
-) -> _ASGIResponse | _SentResponse:
+    pending: Awaitable[web.Response],
+) -> web.StreamResponse:
     """Serve a turn to an SSE client once it is committed, keeping the connection alive
     while it is produced. A result within the grace period is served as is; after it the
     stream is committed and sent the dialect's keepalives, so neither a proxy's timeout
@@ -540,52 +320,27 @@ async def _buffered_stream(
     retries to coalesce onto."""
     task = asyncio.ensure_future(pending)
     started = time.monotonic()
-    disconnect_task: asyncio.Task[None] | None = None
     try:
         done, _ = await asyncio.wait({task}, timeout=KEEPALIVE_GRACE_SECONDS)
         if done:
             return task.result()
-        disconnect_task = asyncio.create_task(request.wait_disconnect())
-        stream_headers = [
-            (b"content-type", b"text/event-stream"),
-            (b"cache-control", b"no-cache"),
-            (b"connection", b"keep-alive"),
-            (b"x-accel-buffering", b"no"),
-        ]
-        connected = not request.disconnected
+        stream = web.StreamResponse(
+            headers={
+                "Content-Type": "text/event-stream",
+                "Cache-Control": "no-cache",
+                "Connection": "keep-alive",
+                "X-Accel-Buffering": "no",
+            }
+        )
+        connected = True
         try:
-            if connected:
-                await request._send(
-                    {
-                        "type": "http.response.start",
-                        "status": 200,
-                        "headers": stream_headers,
-                    }
-                )
+            await stream.prepare(request)
             first = True
             while not task.done():
-                if request.disconnected:
-                    connected = False
-                    logger.warning(
-                        "Lost the stream reader after %s",
-                        format_time(time.monotonic() - started),
-                    )
-                    break
-                if connected:
-                    await request._send(
-                        {
-                            "type": "http.response.body",
-                            "body": dialect.stream_keepalive(first),
-                            "more_body": True,
-                        }
-                    )
-                    first = False
-                await asyncio.wait(
-                    {task, disconnect_task},
-                    timeout=KEEPALIVE_INTERVAL_SECONDS,
-                    return_when=asyncio.FIRST_COMPLETED,
-                )
-        except (ConnectionError, ClientDisconnected):
+                await stream.write(dialect.stream_keepalive(first))
+                first = False
+                await asyncio.wait({task}, timeout=KEEPALIVE_INTERVAL_SECONDS)
+        except ConnectionResetError:
             # A reader that goes away mid-turn is the failure a tunnel or proxy drop looks
             # like from here; its retry (if any) coalesces onto this turn.
             connected = False
@@ -597,33 +352,23 @@ async def _buffered_stream(
         replay = _capture_response(response)
         # Release coalesced retries now rather than after the write to this reader.
         _finish_idempotent_attempt(request, replay)
-        if connected and not request.disconnected:
+        if connected:
             try:
-                body = (
+                await stream.write(
                     replay.body
                     if response.status < 400
                     else dialect.stream_error(
                         from_json(replay.body), status_code=response.status
                     )
                 )
-                await request._send(
-                    {
-                        "type": "http.response.body",
-                        "body": body,
-                        "more_body": False,
-                    }
-                )
-            except (ConnectionError, ClientDisconnected):
+                await stream.write_eof()
+            except ConnectionResetError:
                 logger.warning(
                     "Lost the stream reader before the turn was served after %s",
                     format_time(time.monotonic() - started),
                 )
-        return _SENT
+        return stream
     finally:
-        if disconnect_task is not None and not disconnect_task.done():
-            disconnect_task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await disconnect_task
         if not task.done():
             logger.info(
                 "Cancelled the streamed turn after %s",
@@ -632,6 +377,14 @@ async def _buffered_stream(
             task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await task
+
+
+@web.middleware
+async def _isolate_log_scope(request: web.Request, handler) -> web.StreamResponse:
+    """A keep-alive connection serves its requests in one task: each request starts
+    unscoped, and its handler enters its rollout's scope when it adopts the session."""
+    with isolated():
+        return await handler(request)
 
 
 class InterceptionServer(Interception):
@@ -671,8 +424,7 @@ class InterceptionServer(Interception):
         self.host = "127.0.0.1"
         self.port = 0
         self.base_url = ""  # set by `start`
-        self._server: uvicorn.Server | None = None
-        self._serve_task: asyncio.Task[None] | None = None
+        self.runner: web.AppRunner | None = None
 
     @property
     def load(self) -> int:
@@ -800,7 +552,7 @@ class InterceptionServer(Interception):
                     if route.session is session:
                         del self.mcp_routes[capability]
             # The rollout concluded; its trace is sealed. Cancel straggler handlers
-            # (uvicorn keeps them alive past client death) so a slow upstream call
+            # (aiohttp keeps them alive past client death) so a slow upstream call
             # can't commit a late turn onto the concluded trace.
             session.release()
 
@@ -840,97 +592,72 @@ class InterceptionServer(Interception):
                     handler.cancel()
                 await run_shielded(asyncio.gather(*handlers, return_exceptions=True))
 
-    async def handle_mcp(self, request: _ASGIRequest) -> _ASGIResponse | _SentResponse:
+    async def handle_mcp(self, request: web.Request) -> web.StreamResponse:
         route = self.mcp_routes.get(request.match_info["capability"])
         if route is None or route.session.released:
-            return _json_response({"error": "unauthorized"}, status=401)
+            return web.json_response({"error": "unauthorized"}, status=401)
         handler = asyncio.current_task()
         assert handler is not None
         route.session.adopt(handler)
         route.handlers.add(handler)
         pending = asyncio.create_task(self._forward_mcp(request, route))
-        disconnect = asyncio.create_task(request.wait_disconnect())
         try:
             # Model handlers intentionally survive disconnects for coalesced retries.
             # MCP handlers must instead close even an idle SSE stream on disconnect.
-            done, _ = await asyncio.wait(
-                {pending, disconnect}, return_when=asyncio.FIRST_COMPLETED
-            )
-            if pending not in done:
-                raise asyncio.CancelledError
+            while not pending.done():
+                await asyncio.wait({pending}, timeout=0.25)
+                if request.transport is None or request.transport.is_closing():
+                    raise asyncio.CancelledError
             return await pending
         finally:
-            disconnect.cancel()
             pending.cancel()
-            await run_shielded(
-                asyncio.gather(disconnect, pending, return_exceptions=True)
-            )
+            await run_shielded(asyncio.gather(pending, return_exceptions=True))
             route.handlers.discard(handler)
 
     async def _forward_mcp(
-        self, request: _ASGIRequest, route: _MCPRoute
-    ) -> _ASGIResponse | _SentResponse:
-        headers = httpx.Headers(request.headers.multi_items())
+        self, request: web.Request, route: _MCPRoute
+    ) -> web.StreamResponse:
+        headers = httpx.Headers(request.headers.items())
         blocked = _HOP_HEADERS | set(
             map(str.strip, headers.get("connection", "").lower().split(","))
         )
-        # ASGI passes raw request bytes; preserve content-encoding while letting
-        # HTTPX supply backend Host and framing.
-        for name in blocked | {"host", "content-length"}:
+        # aiohttp decodes incoming bodies; HTTPX supplies backend Host and framing.
+        for name in blocked | {"host", "content-length", "content-encoding"}:
             headers.pop(name, None)
-        has_body = (
-            request.method not in {"GET", "HEAD", "DELETE", "OPTIONS"}
-            or request.content_length is not None
-            or "transfer-encoding" in request.headers
-        )
-        if not has_body:
-            request.mark_body_done()
         upstream = httpx.Request(
             request.method,
-            httpx.URL(route.url).copy_with(query=request.query_bytes),
+            httpx.URL(route.url).copy_with(
+                query=request.rel_url.raw_query_string.encode()
+            ),
             headers=headers,
-            content=request.iter_body() if has_body else b"",
+            content=request.content.iter_any() if request.can_read_body else b"",
         )
-        prepared = False
+        stream = web.StreamResponse()
         response = None
         try:
             # send(Request) forwards only this request's headers, without stored cookies.
             response = await route.client.send(upstream, stream=True)
-            resp_blocked = _HOP_HEADERS | set(
+            stream.set_status(response.status_code)
+            blocked = _HOP_HEADERS | set(
                 map(
                     str.strip, response.headers.get("connection", "").lower().split(",")
                 )
             )
-            resp_headers = [
-                (name.lower().encode("latin-1"), value.encode("latin-1"))
-                for name, value in response.headers.multi_items()
-                if name.lower() not in resp_blocked
-            ]
-            await request._send(
-                {
-                    "type": "http.response.start",
-                    "status": response.status_code,
-                    "headers": resp_headers,
-                }
-            )
-            prepared = True
+            for name, value in response.headers.multi_items():
+                if name.lower() not in blocked:
+                    stream.headers.add(name, value)
+            await stream.prepare(request)
             async for chunk in response.aiter_raw():
-                await request._send(
-                    {
-                        "type": "http.response.body",
-                        "body": chunk,
-                        "more_body": True,
-                    }
-                )
-            await request._send(
-                {"type": "http.response.body", "body": b"", "more_body": False}
-            )
-            return _SENT
+                await stream.write(chunk)
+            await stream.write_eof()
+            return stream
         except httpx.TransportError as error:
-            if prepared:
+            if stream.prepared:
                 # A truncated response is a failed call, never a successful partial result.
-                raise _TruncatedStream from error
-            return _json_response(
+                if request.transport is not None:
+                    request.transport.close()
+                return stream
+            return web.json_response(
                 {"error": "MCP backend unavailable"},
                 status=504 if isinstance(error, httpx.TimeoutException) else 502,
             )
@@ -942,7 +669,7 @@ class InterceptionServer(Interception):
         """Bind a route's dialect to the request handler — the route the SDK posts to is what
         selects the wire format (see `dialects.DIALECTS`)."""
 
-        async def handler(request: _ASGIRequest) -> _ASGIResponse | _SentResponse:
+        async def handler(request: web.Request) -> web.StreamResponse:
             session = self.sessions.get(dialect.secret(request.headers))
             try:
                 with session.waits() if session else contextlib.nullcontext():
@@ -952,7 +679,7 @@ class InterceptionServer(Interception):
                 raise
             replay = (
                 _capture_response(response)
-                if isinstance(response, _ASGIResponse)
+                if isinstance(response, web.Response)
                 else None
             )
             _finish_idempotent_attempt(request, replay)
@@ -961,185 +688,49 @@ class InterceptionServer(Interception):
         return handler
 
     def _aux_handler_for(self, dialect: Dialect, route: str):
-        async def handler(request: _ASGIRequest) -> _ASGIResponse:
+        async def handler(request: web.Request) -> web.Response:
             return await self.handle_aux(request, dialect, route)
 
         return handler
 
-    async def handle_health(self, request: _ASGIRequest) -> _ASGIResponse:
-        return _ASGIResponse(
-            b"ok",
-            content_type="text/plain; charset=utf-8",
-            headers={"Connection": "close"},  # see HEALTH_PATH
-        )
-
-    def _build_asgi_app(self):
-        routes: list[
-            tuple[
-                str,
-                re.Pattern[str],
-                Callable[[_ASGIRequest], Awaitable[_ASGIResponse | _SentResponse]],
-            ]
-        ] = [
-            ("GET", _compile_route(HEALTH_PATH), self.handle_health),
-        ]
-        for dialect in DIALECTS:
-            for route in dialect.routes:
-                routes.append(
-                    ("POST", _compile_route(route), self._handler_for(dialect))
-                )
-            for aux in dialect.aux_routes:
-                routes.append(
-                    ("POST", _compile_route(aux), self._aux_handler_for(dialect, aux))
-                )
-        routes.extend(
-            [
-                ("GET", _compile_route("/v1/models"), self.handle_models),
-                # Tool servers use a state-only capability; the model bearer cannot reach these.
-                ("GET", _compile_route("/state"), self.handle_state_get),
-                ("PUT", _compile_route("/state"), self.handle_state_put),
-                ("POST", _compile_route("/tool"), self.handle_tool),
-                # A launched tool server fetches its rollout's task here to run `setup_task` — the task
-                # is never passed via env, only over this channel, keyed by the state bearer.
-                ("GET", _compile_route("/task"), self.handle_task_get),
-                ("*", _compile_route("/mcp/{capability}"), self.handle_mcp),
-            ]
-        )
-
-        async def app(
-            scope: dict[str, Any], receive: _ASGIReceive, send: _ASGISend
-        ) -> None:
-            if scope["type"] != "http":
-                return
-
-            req_headers = httpx.Headers(scope.get("headers") or ())
-            raw_len = req_headers.get("content-length")
-            has_unread_body = "transfer-encoding" in req_headers or (
-                raw_len is not None and raw_len.strip() != "0"
-            )
-            request: _ASGIRequest | None = None
-
-            async def marked_send(message: dict[str, Any]) -> None:
-                if message["type"] == "http.response.start":
-                    headers: list[tuple[bytes, bytes]] = list(
-                        message.get("headers") or ()
-                    )
-                    if not any(k.lower() == _SERVER_HEADER_BYTES for k, _ in headers):
-                        headers.append((_SERVER_HEADER_BYTES, b"1"))
-                    # Close keep-alive connections when answering before the request body
-                    # is fully consumed so leftover body bytes cannot desync the socket.
-                    if (
-                        has_unread_body
-                        and (request is None or not request.body_done)
-                        and not any(k.lower() == b"connection" for k, _ in headers)
-                    ):
-                        headers.append((b"connection", b"close"))
-                    message = {**message, "headers": headers}
-                await send(message)
-
-            method = scope["method"]
-            path = scope["path"]
-            matched_handler = None
-            match_info: dict[str, str] = {}
-            path_matched = False
-            for route_method, pattern, handler in routes:
-                if (m := pattern.match(path)) is None:
-                    continue
-                path_matched = True
-                if route_method == "*" or route_method == method:
-                    matched_handler = handler
-                    match_info = m.groupdict()
-                    break
-
-            if matched_handler is None:
-                response = _ASGIResponse(
-                    b"Method Not Allowed" if path_matched else b"Not Found",
-                    status=405 if path_matched else 404,
-                    content_type="text/plain; charset=utf-8",
-                )
-                await response.send(marked_send)
-                return
-
-            request = _ASGIRequest(scope, receive, marked_send, match_info)
-            with isolated():
-                try:
-                    result = await matched_handler(request)
-                except _PayloadTooLarge:
-                    await _ASGIResponse(
-                        b"Payload Too Large",
-                        status=413,
-                        content_type="text/plain; charset=utf-8",
-                    ).send(marked_send)
-                    return
-                if isinstance(result, _ASGIResponse):
-                    await result.send(marked_send)
-
-        return app
-
-    async def _stop_server(self) -> None:
-        server, self._server = self._server, None
-        task, self._serve_task = self._serve_task, None
-        if server is None or task is None:
-            return
-        server.should_exit = True
-        try:
-            await asyncio.wait_for(asyncio.shield(task), timeout=10.0)
-        except TimeoutError:
-            server.force_exit = True
-            task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await task
+    async def handle_health(self, request: web.Request) -> web.Response:
+        response = web.Response(text="ok")
+        response.force_close()  # see HEALTH_PATH
+        return response
 
     async def start(self) -> None:
-        app = self._build_asgi_app()
+        app = web.Application(
+            client_max_size=MAX_REQUEST_BODY, middlewares=[_isolate_log_scope]
+        )
+        app.on_response_prepare.append(_mark_response)
+        app.router.add_get(HEALTH_PATH, self.handle_health)
+        for dialect in DIALECTS:
+            for route in dialect.routes:
+                app.router.add_post(route, self._handler_for(dialect))
+            for aux in dialect.aux_routes:
+                app.router.add_post(aux, self._aux_handler_for(dialect, aux))
+        app.router.add_get("/v1/models", self.handle_models)
+        # Tool servers use a state-only capability; the model bearer cannot reach these.
+        app.router.add_get("/state", self.handle_state_get)
+        app.router.add_put("/state", self.handle_state_put)
+        app.router.add_post("/tool", self.handle_tool)
+        # A launched tool server fetches its rollout's task here to run `setup_task` — the task
+        # is never passed via env, only over this channel, keyed by the state bearer.
+        app.router.add_get("/task", self.handle_task_get)
+        app.router.add_route("*", "/mcp/{capability}", self.handle_mcp)
+        # MCP paths are bearer capabilities, so do not write them to access logs.
+        self.runner = web.AppRunner(app, access_log=None)
+        await self.runner.setup()
+        self.stack.push_async_callback(self.runner.cleanup)
         # Without a tunnel, local URL translation reaches an ephemeral loopback port.
         # Otherwise the tunnel determines the bind address and publishes it.
         if self.tunnel is None:
             self.host, bind_port = "127.0.0.1", 0
         else:
             self.host, bind_port = self.tunnel.bind_host, self.tunnel.bind_port
-        # Pass IPPROTO_TCP and set TCP_NODELAY explicitly: CPython's asyncio._set_nodelay
-        # checks `sock.proto == IPPROTO_TCP`, which skips default proto=0 pre-bound sockets and
-        # triggers a 40ms Nagle + delayed-ACK stall on uvicorn's split header/body writes.
-        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP)
-        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-        try:
-            sock.bind((self.host, bind_port))
-        except Exception:
-            sock.close()
-            raise
-        self.port = sock.getsockname()[1]  # actual bound port
-        # MCP paths are bearer capabilities, so do not write them to access logs.
-        config = uvicorn.Config(
-            app,
-            host=self.host,
-            port=self.port,
-            access_log=False,
-            log_level="critical",
-            lifespan="off",
-            interface="asgi3",
-            http="h11",
-            timeout_graceful_shutdown=5,
-        )
-        server = _NoSignalServer(config)
-        self._server = server
-        self._serve_task = asyncio.create_task(server.serve(sockets=[sock]))
-        # Register shutdown immediately so cancellation during startup never leaks
-        # the listening socket or serve task.
-        self.stack.push_async_callback(self._stop_server)
-        while not server.started and not self._serve_task.done():
-            await asyncio.sleep(0.005)
-        if not server.started:
-            task = self._serve_task
-            self._server = None
-            self._serve_task = None
-            sock.close()
-            if task is not None:
-                await task
-            raise RuntimeError(
-                f"Failed to start interception server on {self.host}:{self.port}"
-            )
+        site = web.TCPSite(self.runner, self.host, bind_port)
+        await site.start()
+        self.port = site._server.sockets[0].getsockname()[1]  # actual bound port
         logger.info(
             "Started interception server url=http://%s:%d", self.host, self.port
         )
@@ -1175,7 +766,7 @@ class InterceptionServer(Interception):
         session: RolloutSession,
         dialect: Dialect,
         error: RolloutError,
-    ) -> _ASGIResponse:
+    ) -> web.Response:
         """Stash a model-turn-adjacent failure so the rollout re-raises it as the real
         cause, and report it to the harness as an HTTP error."""
         session.error = error
@@ -1215,7 +806,7 @@ class InterceptionServer(Interception):
             )
         return mediated, capabilities
 
-    async def handle_tool(self, request: _ASGIRequest) -> _ASGIResponse:
+    async def handle_tool(self, request: web.Request) -> web.Response:
         """`POST /tool`: the harness's gate asks whether to run a tool call — its
         `{tool_call_id, name, arguments}` in, the verdict of `RolloutSession.decide_tool`
         out. The model bearer keys it: it never alters what the model already received."""
@@ -1223,10 +814,10 @@ class InterceptionServer(Interception):
             request.headers.get("Authorization", "").removeprefix("Bearer ")
         )
         if session is None or session.judge_only:
-            return _json_response({"error": "unauthorized"}, status=401)
+            return web.json_response({"error": "unauthorized"}, status=401)
         session.adopt(asyncio.current_task())
         if session.released:
-            return _json_response({"error": "rollout concluded"}, status=409)
+            return web.json_response({"error": "rollout concluded"}, status=409)
         body = from_json(await request.read())
         with session.waits():
             await session.flowing.wait()
@@ -1244,9 +835,9 @@ class InterceptionServer(Interception):
             except RolloutError as error:
                 session.error = error
                 await session.flowing.wait()
-                return _json_response({"error": str(error)}, status=400)
+                return web.json_response({"error": str(error)}, status=400)
             await session.flowing.wait()
-            return _json_response(verdict)
+            return web.json_response(verdict)
 
     def record_call(
         self,
@@ -1306,8 +897,8 @@ class InterceptionServer(Interception):
         session.trace.notify()
 
     async def handle_request(
-        self, request: _ASGIRequest, dialect: Dialect
-    ) -> _ASGIResponse | _SentResponse:
+        self, request: web.Request, dialect: Dialect
+    ) -> web.StreamResponse:
         session = self.sessions.get(dialect.secret(request.headers))
         if session is None:
             logger.warning("Rejected an unauthorized request")
@@ -1321,7 +912,7 @@ class InterceptionServer(Interception):
             logger.warning(
                 "Lost the request body after %s received=%d/%s bytes",
                 format_time(time.monotonic() - started),
-                request.bytes_received,
+                request.content.total_bytes,
                 request.content_length or "?",
             )
             raise
@@ -1352,7 +943,9 @@ class InterceptionServer(Interception):
         # provider stream is read to the end, and the train client generates the response.
         relay = streaming and not isinstance(ctx.client, TrainClientConfig)
         req_hash = await _request_digest(raw)
-        # Drop our local alias after hashing so the wire body does not survive model inference.
+        # Keep `read()` for aiohttp's size guard, then release its cache and our local
+        # alias after parsing so the wire body does not survive model inference.
+        request._read_bytes = None
         del raw
         try:
             acp, upstream_headers = extract_acp_info(request.headers)
@@ -1444,7 +1037,7 @@ class InterceptionServer(Interception):
 
         async def coalesced(
             inflight: "asyncio.Future[ReplayResponse | None]",
-        ) -> _ASGIResponse:
+        ) -> web.Response:
             logger.debug("Coalesced a retry onto the in-flight turn")
             response = await asyncio.shield(inflight)
             if response is None:
@@ -1454,9 +1047,7 @@ class InterceptionServer(Interception):
             idempotent.completed_at = time.monotonic()
             return _replay_response(response)
 
-        def respond(
-            pending: Awaitable[_ASGIResponse],
-        ) -> Awaitable[_ASGIResponse | _SentResponse]:
+        def respond(pending: Awaitable[web.Response]) -> Awaitable[web.StreamResponse]:
             if streaming:
                 return _buffered_stream(request, dialect, pending)
             return pending
@@ -1467,20 +1058,20 @@ class InterceptionServer(Interception):
             asyncio.get_running_loop().create_future()
         )
         idempotent.inflight = future
-        request.idempotent_attempt = _IdempotentAttempt(
+        request[_IDEMPOTENT_ATTEMPT] = _IdempotentAttempt(
             session=session,
             keys=keys,
             request=idempotent,
             future=future,
         )
 
-        def serve(response: Response, events: bytes | None) -> _ASGIResponse:
+        def serve(response: Response, events: bytes | None) -> web.Response:
             if streaming:
                 # The committed turn as SSE: the provider's own events when relayed
                 # unchanged, else framed from the response (training generates it whole,
                 # and a hook may have rewritten a relayed one).
-                served = _ASGIResponse(
-                    events
+                served = web.Response(
+                    body=events
                     if events is not None
                     else b"".join(dialect.stream_events(response.raw or {})),
                     content_type="text/event-stream",
@@ -1517,7 +1108,7 @@ class InterceptionServer(Interception):
         if session.judge_only:
             body, policy_paths = self.mediate_capabilities(session, dialect, body)
 
-            async def sample_judge() -> _ASGIResponse:
+            async def sample_judge() -> web.Response:
                 call_response: Response | None = None
                 error: BaseException | None = None
                 started = time.time()
@@ -1633,11 +1224,11 @@ class InterceptionServer(Interception):
             on_input, session.on_turn_input = session.on_turn_input, None
             on_input()
 
-        async def sample() -> _ASGIResponse:
+        async def sample() -> web.Response:
             session.error = None
             call_response: Response | None = None
             events: bytes | None = None
-            served: _ASGIResponse | None = None
+            served: web.Response | None = None
             node: int | None = None
             error: Exception | None = None
             started = time.time()
@@ -1767,7 +1358,7 @@ class InterceptionServer(Interception):
             assert served is not None
             return served
 
-        async def answer() -> _ASGIResponse:
+        async def answer() -> web.Response:
             reply = await sample()
             # A memory snapshot under way must not see this reply reach the box, be it
             # the turn's reply or an error.
@@ -1781,8 +1372,8 @@ class InterceptionServer(Interception):
         return await respond(answer())
 
     async def handle_aux(
-        self, request: _ASGIRequest, dialect: Dialect, route: str
-    ) -> _ASGIResponse:
+        self, request: web.Request, dialect: Dialect, route: str
+    ) -> web.Response:
         """A non-model-turn side request (an `aux_route`, e.g. Anthropic's `count_tokens`):
         relayed as native JSON, never recorded on the trace."""
         session = self.sessions.get(dialect.secret(request.headers))
@@ -1813,9 +1404,9 @@ class InterceptionServer(Interception):
         except Exception as e:  # noqa: BLE001 - surface auxiliary relay failures
             logger.warning("Aux call failed - %s: %s", type(e).__name__, clip(str(e)))
             return _error_response(dialect, str(e), status=502)
-        return _json_response(result)
+        return web.json_response(result)
 
-    async def handle_models(self, request: _ASGIRequest) -> _ASGIResponse:
+    async def handle_models(self, request: web.Request) -> web.Response:
         """`GET /v1/models`: relay the upstream model listing so agent loops can read a
         provider context-window extension (e.g. vLLM's `max_model_len`). The path is shared
         by every dialect; only the auth carrier differs, so the bearer is tried per dialect.
@@ -1826,7 +1417,7 @@ class InterceptionServer(Interception):
             if session is not None:
                 break
         else:
-            return _json_response({"error": "unauthorized"}, status=401)
+            return web.json_response({"error": "unauthorized"}, status=401)
         session.adopt(asyncio.current_task())
         logger.debug("Received /v1/models request")
         config = session.ctx.client
@@ -1846,14 +1437,14 @@ class InterceptionServer(Interception):
                 "Models call failed - %s: %s", type(e).__name__, clip(str(e))
             )
             return _error_response(dialect, str(e), status=502)
-        return _ASGIResponse(
-            upstream.content,
+        return web.Response(
+            body=upstream.content,
             status=upstream.status_code,
             content_type="application/json",
         )
 
     def _session_for(
-        self, request: _ASGIRequest, *, allow_service: bool = False
+        self, request: web.Request, *, allow_service: bool = False
     ) -> RolloutSession | None:
         """Resolve a private state bearer, or a trusted shared server plus route id."""
         auth = request.headers.get("Authorization", "")
@@ -1867,42 +1458,43 @@ class InterceptionServer(Interception):
             session.adopt(asyncio.current_task())
         return session
 
-    async def handle_state_get(self, request: _ASGIRequest) -> _ASGIResponse:
+    async def handle_state_get(self, request: web.Request) -> web.Response:
         """Hand a rollout's tool server the current shared `trace.state` (it pulls before each
         `@vf.tool` call, so it sees writes from the other servers)."""
         session = self._session_for(request, allow_service=True)
         if session is None:
-            return _json_response({"error": "unauthorized"}, status=401)
+            return web.json_response({"error": "unauthorized"}, status=401)
         logger.debug("Received GET /state request")
         state = session.trace.state
-        return _ASGIResponse(
-            # TypeAdapter emits UTF-8 bytes directly, avoiding an intermediate JSON str copy.
-            session.state_adapter.dump_json(state),
-            content_type="application/json; charset=utf-8",
+        return web.Response(
+            # TypeAdapter emits UTF-8 bytes directly, avoiding a JSON str copy in aiohttp.
+            body=session.state_adapter.dump_json(state),
+            content_type="application/json",
+            charset="utf-8",
         )
 
-    async def handle_task_get(self, request: _ASGIRequest) -> _ASGIResponse:
+    async def handle_task_get(self, request: web.Request) -> web.Response:
         """Hand a launched tool server the rollout's task (class ref + JSON) so it can run
         `setup_task` for this rollout — keyed by its private state bearer."""
         session = self._session_for(request)
         if session is None:
-            return _json_response({"error": "unauthorized"}, status=401)
+            return web.json_response({"error": "unauthorized"}, status=401)
         logger.debug("Received GET /task request")
         task = session.trace.task.data
-        return _json_response(
+        return web.json_response(
             {
                 "cls": f"{type(task).__module__}:{type(task).__qualname__}",
                 "task": task.model_dump_json(),
             }
         )
 
-    async def handle_state_put(self, request: _ASGIRequest) -> _ASGIResponse:
+    async def handle_state_put(self, request: web.Request) -> web.Response:
         """Replace a rollout's shared `trace.state` with a server's pushed copy (validated into the
         trace's `State` type). Last write wins per call. A task ends the trajectory from state via
         its own `@stop` (run in `RolloutSession.refused` before each model call)."""
         session = self._session_for(request, allow_service=True)
         if session is None:
-            return _json_response({"error": "unauthorized"}, status=401)
+            return web.json_response({"error": "unauthorized"}, status=401)
         logger.debug("Received PUT /state request")
         state_cls = type(session.trace.state)
         raw = await request.read()
@@ -1911,12 +1503,12 @@ class InterceptionServer(Interception):
         except ValidationError as e:
             # Reject malformed, over-nested, or mismatched state before it enters the shared channel.
             logger.warning("Rejected PUT /state - %s", clip(str(e)))
-            return _json_response(
+            return web.json_response(
                 {"error": f"invalid state PUT for {state_cls.__name__}: {e}"},
                 status=400,
             )
         await session.flowing.wait()
         if session.released:  # the trace is sealed — a straggler write must not land
-            return _json_response({"error": "rollout concluded"}, status=409)
+            return web.json_response({"error": "rollout concluded"}, status=409)
         session.trace.state = new_state
-        return _json_response({"ok": True})
+        return web.json_response({"ok": True})
