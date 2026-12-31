@@ -108,6 +108,61 @@ _SAMPLING_CONFIG_KEYS = frozenset(
         "max_output_tokens",
     }
 )
+_THINKING_MODE_KEYS = (
+    "thinkingLevel",
+    "thinking_level",
+    "thinkingBudget",
+    "thinking_budget",
+)
+
+
+def _alias_map(pairs: tuple[tuple[str, str], ...]) -> dict[str, str]:
+    aliases: dict[str, str] = {}
+    for camel, snake in pairs:
+        aliases[camel] = snake
+        aliases[snake] = camel
+    return aliases
+
+
+_GEN_CONFIG_ALIASES = _alias_map(
+    (
+        ("topP", "top_p"),
+        ("topK", "top_k"),
+        ("maxOutputTokens", "max_output_tokens"),
+        ("candidateCount", "candidate_count"),
+        ("stopSequences", "stop_sequences"),
+        ("presencePenalty", "presence_penalty"),
+        ("frequencyPenalty", "frequency_penalty"),
+        ("responseMimeType", "response_mime_type"),
+        ("responseSchema", "response_schema"),
+        ("responseJsonSchema", "response_json_schema"),
+        ("responseLogprobs", "response_logprobs"),
+        ("responseModalities", "response_modalities"),
+        ("mediaResolution", "media_resolution"),
+        ("speechConfig", "speech_config"),
+        ("imageConfig", "image_config"),
+    )
+)
+_THINKING_CONFIG_ALIASES = _alias_map(
+    (
+        ("thinkingLevel", "thinking_level"),
+        ("thinkingBudget", "thinking_budget"),
+        ("includeThoughts", "include_thoughts"),
+    )
+)
+
+
+def _update_aliased(
+    target: dict[str, Any],
+    overlay: Mapping[str, Any],
+    aliases: Mapping[str, str],
+) -> None:
+    for key, value in overlay.items():
+        if alias := aliases.get(key):
+            target.pop(alias, None)
+        target[key] = value
+
+
 # Only `functionDeclarations` executes client-side; every other Tool field (googleSearch,
 # urlContext, codeExecution, googleMaps, fileSearch, mcpServers, computerUse, ...) runs
 # outside runtime egress controls.
@@ -145,6 +200,12 @@ def _get(mapping: Mapping[Any, Any], camel: str, snake: str, default: Any = None
     if camel in mapping:
         return mapping[camel]
     return mapping.get(snake, default)
+
+
+def _pop(mapping: dict[str, Any], camel: str, snake: str) -> Any:
+    camel_value = mapping.pop(camel, None)
+    snake_value = mapping.pop(snake, None)
+    return camel_value if camel_value is not None else snake_value
 
 
 def _strip_models_prefix(model: str) -> str:
@@ -955,59 +1016,53 @@ class GeminiGenerateContentDialect(Dialect[GenerateContentResponse]):
         top_p = s.pop("top_p", None)
         top_k = s.pop("top_k", None)
         stop_sequences = s.pop("stop_sequences", None)
-        sampling_gen_config = s.pop("generationConfig", None) or s.pop(
-            "generation_config", None
-        )
-        sampling_thinking = s.pop("thinkingConfig", None) or s.pop(
-            "thinking_config", None
-        )
-        tool_config = s.pop("toolConfig", None) or s.pop("tool_config", None)
+        sampling_gen_config = _pop(s, "generationConfig", "generation_config")
+        sampling_thinking = _pop(s, "thinkingConfig", "thinking_config")
+        tool_config = _pop(s, "toolConfig", "tool_config")
 
         gen_config = dict(_get(body, "generationConfig", "generation_config") or {})
         thinking = dict(_get(gen_config, "thinkingConfig", "thinking_config") or {})
         if authoritative:
             for key in _SAMPLING_CONFIG_KEYS:
                 gen_config.pop(key, None)
-            for key in (
-                "thinkingLevel",
-                "thinking_level",
-                "thinkingBudget",
-                "thinking_budget",
-            ):
+            for key in _THINKING_MODE_KEYS:
                 thinking.pop(key, None)
 
         def merge_thinking(overlay: dict[str, Any]) -> None:
-            if "thinkingLevel" in overlay or "thinking_level" in overlay:
-                thinking.pop("thinkingBudget", None)
-                thinking.pop("thinking_budget", None)
-            if "thinkingBudget" in overlay or "thinking_budget" in overlay:
-                thinking.pop("thinkingLevel", None)
-                thinking.pop("thinking_level", None)
-            thinking.update(overlay)
+            if any(key in overlay for key in _THINKING_MODE_KEYS):
+                for key in _THINKING_MODE_KEYS:
+                    thinking.pop(key, None)
+            _update_aliased(thinking, overlay, _THINKING_CONFIG_ALIASES)
 
         if isinstance(sampling_gen_config, dict):
             sampling_nested_thinking = _get(
                 sampling_gen_config, "thinkingConfig", "thinking_config"
             )
-            gen_config.update(
+            _update_aliased(
+                gen_config,
                 {
                     k: v
                     for k, v in sampling_gen_config.items()
                     if k not in ("thinkingConfig", "thinking_config")
-                }
+                },
+                _GEN_CONFIG_ALIASES,
             )
             if isinstance(sampling_nested_thinking, dict):
                 merge_thinking(sampling_nested_thinking)
-        gen_config.update(s)
+        _update_aliased(gen_config, s, _GEN_CONFIG_ALIASES)
         if temperature is not None:
             gen_config["temperature"] = temperature
         if top_p is not None:
+            gen_config.pop("top_p", None)
             gen_config["topP"] = top_p
         if top_k is not None:
+            gen_config.pop("top_k", None)
             gen_config["topK"] = top_k
         if stop_sequences is not None:
+            gen_config.pop("stop_sequences", None)
             gen_config["stopSequences"] = stop_sequences
         if max_tokens is not None:
+            gen_config.pop("max_output_tokens", None)
             gen_config["maxOutputTokens"] = max_tokens
 
         if isinstance(sampling_thinking, dict):

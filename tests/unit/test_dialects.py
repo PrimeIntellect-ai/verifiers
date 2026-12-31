@@ -165,6 +165,193 @@ def test_responses_apply_overrides_gpt6_reasoning_models(
         assert "reasoning" not in sent
 
 
+@pytest.mark.parametrize(
+    ("body", "sampling", "authoritative", "expected_gen_config"),
+    [
+        (
+            {
+                "generation_config": {
+                    "max_output_tokens": 100,
+                    "top_p": 0.2,
+                    "top_k": 5,
+                    "stop_sequences": ["END"],
+                    "seed": 7,
+                }
+            },
+            SamplingConfig(
+                max_tokens=500, top_p=0.9, top_k=40, stop_sequences=["STOP"]
+            ),
+            False,
+            {
+                "maxOutputTokens": 500,
+                "topP": 0.9,
+                "topK": 40,
+                "stopSequences": ["STOP"],
+                "seed": 7,
+            },
+        ),
+        (
+            {"generationConfig": {"top_k": 5, "stop_sequences": ["END"]}},
+            SamplingConfig(top_k=40, stop_sequences=["STOP"]),
+            True,
+            {"topK": 40, "stopSequences": ["STOP"]},
+        ),
+        (
+            {"generationConfig": {"top_p": 0.2, "max_output_tokens": 100}},
+            SamplingConfig(),
+            False,
+            {"top_p": 0.2, "max_output_tokens": 100},
+        ),
+        (
+            {
+                "generationConfig": {
+                    "thinking_config": {
+                        "thinking_level": "HIGH",
+                        "include_thoughts": False,
+                    }
+                }
+            },
+            SamplingConfig(
+                reasoning_effort="low", thinkingConfig={"includeThoughts": True}
+            ),
+            False,
+            {
+                "thinkingConfig": {
+                    "thinkingLevel": "LOW",
+                    "includeThoughts": True,
+                }
+            },
+        ),
+        (
+            {"generationConfig": {"thinkingConfig": {"thinking_budget": 1024}}},
+            SamplingConfig(thinkingConfig={"thinkingBudget": 2048}),
+            False,
+            {"thinkingConfig": {"thinkingBudget": 2048}},
+        ),
+        (
+            {
+                "generationConfig": {
+                    "presence_penalty": 0.1,
+                    "response_mime_type": "text/plain",
+                }
+            },
+            SamplingConfig(
+                presencePenalty=0.5,
+                generationConfig={"responseMimeType": "application/json"},
+            ),
+            False,
+            {
+                "presencePenalty": 0.5,
+                "responseMimeType": "application/json",
+            },
+        ),
+        (
+            {},
+            SamplingConfig(max_tokens=500, generationConfig={"max_output_tokens": 200}),
+            False,
+            {"maxOutputTokens": 500},
+        ),
+        (
+            {
+                "generationConfig": {
+                    "temperature": 0.7,
+                    "top_p": 0.2,
+                    "max_output_tokens": 100,
+                    "top_k": 5,
+                    "stop_sequences": ["END"],
+                    "thinking_config": {
+                        "thinking_level": "HIGH",
+                        "include_thoughts": True,
+                    },
+                }
+            },
+            SamplingConfig(),
+            True,
+            {
+                "top_k": 5,
+                "stop_sequences": ["END"],
+                "thinkingConfig": {"include_thoughts": True},
+            },
+        ),
+        (
+            {
+                "generationConfig": {
+                    "frequencyPenalty": 0.1,
+                    "responseLogprobs": False,
+                }
+            },
+            SamplingConfig(
+                frequency_penalty=0.5,
+                generationConfig={"response_logprobs": True},
+            ),
+            False,
+            {
+                "frequency_penalty": 0.5,
+                "response_logprobs": True,
+            },
+        ),
+    ],
+    ids=[
+        "scalar_non_authoritative",
+        "scalar_authoritative",
+        "empty_sampling_preserves_caller_keys",
+        "thinking_level_and_include_thoughts",
+        "thinking_budget_alias",
+        "extra_gen_config_aliases",
+        "max_tokens_overrides_nested_snake_case",
+        "empty_sampling_authoritative_strips_owned_snake_case",
+        "snake_case_overlay_drops_camel_case_body_keys",
+    ],
+)
+def test_gemini_generate_content_apply_overrides_dedups_aliases(
+    body: dict,
+    sampling: SamplingConfig,
+    authoritative: bool,
+    expected_gen_config: dict,
+) -> None:
+    dialect = GeminiGenerateContentDialect()
+    sent = dialect.apply_overrides(
+        body, "gemini-3.8-flash", sampling, authoritative=authoritative
+    )
+    assert "generation_config" not in sent
+    assert sent["generationConfig"] == expected_gen_config
+    if "maxOutputTokens" in expected_gen_config:
+        parsed = dialect.parse_sampling(sent)
+        assert parsed.max_tokens == expected_gen_config["maxOutputTokens"]
+        if "topP" in expected_gen_config:
+            assert parsed.top_p == expected_gen_config["topP"]
+        if "topK" in expected_gen_config:
+            assert parsed.top_k == expected_gen_config["topK"]
+        if "stopSequences" in expected_gen_config:
+            assert parsed.stop_sequences == expected_gen_config["stopSequences"]
+        if "seed" in expected_gen_config:
+            assert parsed.seed == expected_gen_config["seed"]
+
+
+def test_gemini_generate_content_apply_overrides_pops_both_config_aliases() -> None:
+    dialect = GeminiGenerateContentDialect()
+    sent = dialect.apply_overrides(
+        {"contents": []},
+        "gemini-3.8-flash",
+        SamplingConfig(
+            generationConfig={"topK": 10},
+            generation_config={"seed": 7},
+            thinkingConfig={"thinkingLevel": "LOW"},
+            thinking_config={"thinking_budget": 512},
+            toolConfig={"functionCallingConfig": {"mode": "ANY"}},
+            tool_config={"function_calling_config": {"mode": "NONE"}},
+        ),
+        authoritative=False,
+    )
+    assert "generation_config" not in sent
+    assert "tool_config" not in sent
+    assert sent["generationConfig"] == {
+        "topK": 10,
+        "thinkingConfig": {"thinkingLevel": "LOW"},
+    }
+    assert sent["toolConfig"] == {"functionCallingConfig": {"mode": "ANY"}}
+
+
 def conversation(turns: int) -> list[dict]:
     messages: list[dict] = [{"role": "system", "content": "s"}]
     for turn in range(turns):
