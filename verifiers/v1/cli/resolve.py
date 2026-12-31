@@ -10,7 +10,7 @@ states explicitly is pre-narrowed — never to a type a config file could contra
 import contextlib
 from typing import TypeVar
 
-from pydantic import BaseModel, create_model
+from pydantic import BaseModel, Field, create_model
 
 import verifiers.v1 as vf
 
@@ -81,7 +81,10 @@ def narrow_taskset_config(base: type[ConfigT], taskset_id: str | None) -> type[C
     return create_model(
         base.__name__,
         __base__=base,
-        taskset=(taskset_type, taskset_type(id=taskset_id)),
+        taskset=(
+            taskset_type,
+            Field(default_factory=lambda: taskset_type(id=taskset_id)),
+        ),
     )
 
 
@@ -99,9 +102,13 @@ def narrow_config(base: type[ConfigT], argv: list[str]) -> type[ConfigT]:
     if taskset_id:
         # Nested narrowing: `--env.taskset.<knob>` parses typed and renders in -h.
         env_type = narrow_taskset_config(env_type, taskset_id)
-    default = env_type(id=env_id) if env_id else env_type()
     return create_model(
         base.__name__,
         __base__=base,
-        env=(env_type, default),
+        env=(
+            env_type,
+            Field(
+                default_factory=lambda: env_type(id=env_id) if env_id else env_type()
+            ),
+        ),
     )
