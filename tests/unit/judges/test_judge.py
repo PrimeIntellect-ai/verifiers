@@ -241,3 +241,42 @@ async def test_task_score_runs_plugged_judges(tmp_path, fake_judge_model, make_t
     assert (
         len(trace.info["judge_calls"]) == 2
     )  # every judge call recorded (rubric = one call)
+
+
+def test_resolve_judges_preserves_concrete_defaults():
+    default = vf.DecisionJudgeConfig()
+    base_model = vf.JudgeConfig().model
+
+    narrowed = vf.TaskConfig(judges=[vf.JudgeConfig(id="decision")]).judges[0]
+    assert isinstance(narrowed, vf.DecisionJudgeConfig)
+    assert narrowed.model == default.model
+    assert narrowed.base_url == default.base_url
+
+    with_override = vf.TaskConfig(
+        judges=[vf.JudgeConfig(id="decision", weight=0.5)]
+    ).judges[0]
+    assert isinstance(with_override, vf.DecisionJudgeConfig)
+    assert with_override.weight == 0.5
+    assert with_override.model == default.model
+    assert with_override.base_url == default.base_url
+
+    explicit_base_default = vf.TaskConfig(
+        judges=[vf.JudgeConfig(id="decision", model=base_model)]
+    ).judges[0]
+    assert isinstance(explicit_base_default, vf.DecisionJudgeConfig)
+    assert explicit_base_default.model == base_model
+    assert explicit_base_default.base_url == default.base_url
+
+    concrete = vf.TaskConfig(judges=[vf.DecisionJudgeConfig()]).judges[0]
+    assert isinstance(concrete, vf.DecisionJudgeConfig)
+    assert concrete.id == "decision"
+    assert concrete.model == default.model
+    assert concrete.base_url == default.base_url
+
+    from_dict = vf.TaskConfig.model_validate({"judges": [{"id": "decision"}]}).judges[0]
+    assert isinstance(from_dict, vf.DecisionJudgeConfig)
+    assert from_dict.model == default.model
+    assert from_dict.base_url == default.base_url
+
+    with pytest.raises(ValueError, match="needs an `id`"):
+        vf.TaskConfig(judges=[vf.JudgeConfig()])

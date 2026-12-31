@@ -36,15 +36,28 @@ def judge_key(config: JudgeConfig) -> str:
 def resolve_judges(entries: Sequence[Any]) -> list[JudgeConfig]:
     from verifiers.v1.utils.loaders import judge_config_type
 
-    resolved = []
+    resolved: list[JudgeConfig] = []
     for entry in entries:
-        raw = entry.model_dump() if isinstance(entry, BaseModel) else dict(entry)
-        if not raw.get("id"):
+        if isinstance(entry, BaseModel):
+            ident = getattr(entry, "id", "")
+        else:
+            entry = dict(entry)
+            ident = entry.get("id")
+        if not ident:
             raise ValueError(
                 "each `judges` entry needs an `id` (a judge plugin: `reference`, "
                 "`rubric`, `decision`, or an installed package)"
             )
-        resolved.append(judge_config_type(raw["id"]).model_validate(raw))
+        target = judge_config_type(ident)
+        if isinstance(entry, target):
+            resolved.append(entry)
+            continue
+        raw = (
+            {**entry.model_dump(exclude_unset=True), "id": ident}
+            if isinstance(entry, BaseModel)
+            else entry
+        )
+        resolved.append(target.model_validate(raw))
     return resolved
 
 
