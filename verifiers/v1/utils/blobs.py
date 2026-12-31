@@ -14,10 +14,11 @@ from __future__ import annotations
 
 import base64
 import binascii
+import contextlib
 import hashlib
 import os
 import re
-import tempfile
+import secrets
 import threading
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -102,6 +103,35 @@ def _parse_raster_data_uri(uri: str) -> tuple[bytes, str, str] | None:
     return raw, _EXT_TO_MIME[ext], ext
 
 
+def _write_blob_atomic(target: Path, raw: bytes) -> None:
+    """Atomically publish `raw` to `target` with unpredictable temp path and umask-respecting mode."""
+    flags = (
+        os.O_WRONLY
+        | os.O_CREAT
+        | os.O_EXCL
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_BINARY", 0)
+    )
+    for _ in range(16):
+        tmp = target.parent / f".{target.name}.{secrets.token_hex(8)}.tmp"
+        try:
+            fd = os.open(tmp, flags, 0o666)
+        except FileExistsError:
+            continue
+        break
+    else:
+        raise FileExistsError(f"failed to create temporary blob for {target.name}")
+
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(raw)
+        os.replace(tmp, target)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp)
+        raise
+
+
 def store_data_uri(blobs_dir: Path, uri: str) -> str:
     """Persist one raster `data:image/...;base64,...` URI into `blobs_dir` and return `vf-blob://<sha>.<ext>`.
 
@@ -122,14 +152,7 @@ def store_data_uri(blobs_dir: Path, uri: str) -> str:
     if not _remember(cache_key):
         if not target.is_file():
             shard.mkdir(parents=True, exist_ok=True)
-            fd, tmp = tempfile.mkstemp(prefix=f".{name}.", suffix=".tmp", dir=shard)
-            try:
-                with os.fdopen(fd, "wb") as f:
-                    f.write(raw)
-                os.replace(tmp, target)
-            except BaseException:
-                os.unlink(tmp)
-                raise
+            _write_blob_atomic(target, raw)
         _mark(cache_key)
     return f"{BLOB_SCHEME}{name}"
 
