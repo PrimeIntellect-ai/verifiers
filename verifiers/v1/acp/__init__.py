@@ -250,12 +250,15 @@ class ACPHarnessSession(HarnessSession):
         self._detached: list[str] | None = None
         """The runner's argv once it runs as a job of the box (`memory`): each request
         is then a job too, since no connection from the host survives a stopped box."""
+        self._runner_dir: str | None = None
+        """Original runner socket directory when reattached in a box restored under a
+        different `trace.id`."""
         self._prompt: dict[str, Any] | None = None
         """The reply file and the trace's call count of the prompt request under way."""
 
     @property
     def _dir(self) -> str:
-        return f"{ACP_ROOT}/{self.trace.id}"
+        return self._runner_dir or f"{ACP_ROOT}/{self.trace.id}"
 
     @property
     def _running(self) -> bool:
@@ -352,12 +355,29 @@ class ACPHarnessSession(HarnessSession):
         state = super().memory_state()
         if state is None or self._prompt is None or self._detached is None:
             return None
-        return {**state, **self._prompt, "runner": list(self._detached)}
+        return {
+            **state,
+            **self._prompt,
+            "runner": list(self._detached),
+            "dir": self._dir,
+        }
+
+    def idle_state(self) -> dict[str, Any] | None:
+        if self._detached is None:
+            return None
+        return {"runner": list(self._detached), "dir": self._dir}
+
+    def reattach_idle(self, state: dict[str, Any]) -> None:
+        self._detached = list(state["runner"])
+        if runner_dir := state.get("dir"):
+            self._runner_dir = str(runner_dir)
 
     async def _continue(self, state: dict[str, Any]) -> ProgramResult:
         # The restored box runs the runner and the request's job; only their result
         # is still to collect.
         self._detached = list(state["runner"])
+        if runner_dir := state.get("dir"):
+            self._runner_dir = str(runner_dir)
         async with self._lock:
             self._prompt = {
                 "reply": state["reply"],

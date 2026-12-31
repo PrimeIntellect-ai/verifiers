@@ -5,7 +5,11 @@ from typing import Literal
 from verifiers.v1.clients import ModelContext
 from verifiers.v1.configs.harness import HarnessConfig
 from verifiers.v1.configs.runtime import NetworkPolicyConfig
-from verifiers.v1.harness import Harness
+from verifiers.v1.harness import CompactionBoundary, Harness, match_compaction_boundary
+from verifiers.v1.harnesses.utils.compaction import (
+    CHECKPOINT_COMPACTION_PROMPT,
+    POST_COMPACTION_FRAMING,
+)
 from verifiers.v1.harnesses.utils.launch import (
     CHAT_PROGRAM_SOURCE,
     CompactionConfig,
@@ -15,6 +19,7 @@ from verifiers.v1.harnesses.utils.launch import (
 from verifiers.v1.runtimes import ProgramResult, Runtime
 from verifiers.v1.task import TaskData
 from verifiers.v1.trace import Trace
+from verifiers.v1.types import Messages
 
 # Frames the model as a coding agent and names its local tools (a pure-text chat loop gets no
 # harness-injected prompt). The edit clause is appended only when the `edit` tool is enabled.
@@ -55,6 +60,13 @@ class BashHarness(Harness[BashHarnessConfig]):
     SUPPORTS_MEMORY_RESTORE = True
     SUPPORTS_TOOL_INTERCEPTION = True
     NEEDS_CONTAINER = False
+
+    def compaction_boundary(self, messages: Messages) -> CompactionBoundary | None:
+        return match_compaction_boundary(
+            messages,
+            pre_prefix=CHECKPOINT_COMPACTION_PROMPT,
+            post_prefix=POST_COMPACTION_FRAMING,
+        )
 
     async def setup(self, runtime: Runtime) -> None:
         await runtime.prepare_uv_script(CHAT_PROGRAM_SOURCE, self.config.resolved_env)
