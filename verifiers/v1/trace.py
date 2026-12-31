@@ -1302,6 +1302,7 @@ class Trace(BaseModel, Generic[DataT, StateT, AgentConfigT]):
         dropped = [s for c in rewound if not c.pinned for s in c.snapshots.values()]
         self.rewards = {}
         self.metrics = {}
+        self.passed = None
         self.dropped = None
         self.root_reply = None
         self.is_completed = False
