@@ -241,24 +241,29 @@ def _at_end(fd: int) -> bool:
     return not os.read(fd, 65536)
 
 
-def _discard_until_eof(fd: int) -> None:
-    """Read a held pipe to EOF, so its writer neither blocks nor gets SIGPIPE."""
-    with open(fd, "rb", buffering=0) as pipe:
-        while pipe.read(65536):
-            pass
-
-
 def _drain_in_background(fd: int) -> None:
-    """Drain a held pipe on a daemon thread; never raises."""
+    """Hand a held pipe to a detached reader that outlives the chat program; never raises."""
     try:
         copy = os.dup(fd)
     except OSError:
         return
     try:
-        threading.Thread(target=_discard_until_eof, args=(copy,), daemon=True).start()
-    except Exception:  # noqa: BLE001 - e.g. no more threads
+        process = subprocess.Popen(
+            ["cat"],
+            stdin=copy,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+    except Exception:  # noqa: BLE001 - e.g. no process slots
         with suppress(OSError):
             os.close(copy)
+        return
+    with suppress(OSError):
+        os.close(copy)
+    # Reap the reader once its writers close while this process is still alive.
+    with suppress(Exception):
+        threading.Thread(target=process.wait, daemon=True).start()
 
 
 def run_bash(command: str) -> str:
