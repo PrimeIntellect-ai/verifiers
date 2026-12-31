@@ -969,6 +969,14 @@ def _compare(a: str, b: str, deadline: float, depth: int = 0) -> bool:
         if ma or mb:
             return compare(a[ma.end() :] if ma else a, b[mb.end() :] if mb else b)
 
+    # Unwrap a single assignment before comparing the shape of its value.
+    if ("=" in a) != ("=" in b):
+        equation, value = (a, b) if "=" in a else (b, a)
+        if re.fullmatch(r"[a-zA-Z]\s*=[^=<>≤≥]+", equation) and not any(
+            op in value for op in _RELATIONS
+        ):
+            return compare(equation.partition("=")[2].strip(), value)
+
     if a.startswith(r"\begin{") or b.startswith(r"\begin{"):
         kind, width, cells = _matrix(a)
         other, cols, items = _matrix(b)
@@ -1002,14 +1010,6 @@ def _compare(a: str, b: str, deadline: float, depth: int = 0) -> bool:
 
     a, b = left[0], right[0]
     if any(op in a or op in b for op in _RELATIONS):
-        # A single assignment can stand in for its value (x = 5 vs 5).
-        if ("=" in a) != ("=" in b):
-            equation, value = (a, b) if "=" in a else (b, a)
-            if re.fullmatch(r"[a-zA-Z]\s*=[^=<>≤≥]+", equation) and not any(
-                op in value for op in _RELATIONS
-            ):
-                return compare(equation.partition("=")[2].strip(), value)
-            return False
         g, p = _relations(a), _relations(b)
         if len(g) != len(p):
             return False
