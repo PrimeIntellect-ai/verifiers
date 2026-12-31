@@ -148,7 +148,6 @@ jobs:
             tests: tests/integration/test_limits.py
           - behavior: Train Client
             tests: tests/integration/test_train_client.py
-            uv_args: --with "renderers[transformers]"
           - behavior: Rubric Judge
             tests: tests/integration/test_rubric_judge.py
           - behavior: Agentic Judge
@@ -191,7 +190,7 @@ jobs:
           PRIME_TEAM_ID: ${{ secrets.PRIME_TEAM_ID }}
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
         run: |
-          uv run ${{ matrix.uv_args }} python -m pytest ${{ matrix.tests }} -vv -n ${{ matrix.workers || 8 }} --dist worksteal --durations=25 --junitxml=test-results.xml
+          uv run pytest ${{ matrix.tests }} -vv -n ${{ matrix.workers || 8 }} --dist worksteal --durations=25 --junitxml=test-results.xml
 
       - name: Upload test results
         if: always()

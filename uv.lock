@@ -3525,17 +3525,18 @@ wheels = [
 
 [[package]]
 name = "renderers"
-version = "0.4.2.dev42"
+version = "0.4.2.dev43"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
-    { name = "jinja2" },
+    { name = "huggingface-hub" },
     { name = "openai-harmony" },
     { name = "prime-pydantic-config" },
     { name = "tiktoken" },
+    { name = "tokenizers" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/1f/96/80aa509f3d6079beb3d5a1c48200058d7610740a205eb5b34d2edaa06d24/renderers-0.4.2.dev42.tar.gz", hash = "sha256:a1215d0b2227dbc5c898b6e1c11beebd912924ad3c4ffcaafcaf30a10e331a37", size = 479516, upload-time = "2026-12-30T08:55:25.204Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/19/0c/5bb46436cd466b10405991d753bd0fe4f856b1c8b94097863575e05a7659/renderers-0.4.2.dev43.tar.gz", hash = "sha256:e79fac0f681a7cabc4e9b429e2af46785cf02084cba7bc6528b4bcad5a67dd60", size = 481130, upload-time = "2026-12-31T14:05:22.869Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/03/07/70e9d4d47cce31136843e0268982b80b9fa233be88d287d64fd0ee618c02/renderers-0.4.2.dev42-py3-none-any.whl", hash = "sha256:15581da7b706bdae05e5f5276ca19d1d850299a30dc81e1ec96dab28d04da094", size = 228222, upload-time = "2026-12-30T08:55:23.69Z" },
+    { url = "https://files.pythonhosted.org/packages/81/2e/afba95b856871c592743e9d40dca140e046540177dc838288b261d47c917/renderers-0.4.2.dev43-py3-none-any.whl", hash = "sha256:70ef5b4db87ae181d8f67e8aeda837413c59e87114c93adc3a6b344b0a067642", size = 228624, upload-time = "2026-12-31T14:05:21.509Z" },
 ]
 
 [[package]]
