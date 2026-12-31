@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import io
+import ipaddress
 import math
 import shlex
 import tempfile
@@ -216,6 +217,42 @@ def _can_gang(backends: list[PrimeBackend]) -> bool:
     )
 
 
+def _canonical_egress_entry(entry: str) -> str:
+    """Normalize an egress allowlist/denylist entry so host IPs match Prime's CIDR form."""
+    text = entry.strip().lower()
+    if not text:
+        return ""
+    try:
+        return str(ipaddress.ip_network(text, strict=False))
+    except ValueError:
+        return text.rstrip(".")
+
+
+def _egress_policy_matches(current: Any, requested: dict[str, list[str]]) -> bool:
+    """Verify the platform's reported `SandboxEgressPolicy` matches what we requested."""
+    allowlist = getattr(current, "allowlist", None)
+    denylist = getattr(current, "denylist", None)
+    if requested == {"allow": ["*"]}:
+        return allowlist is None and not denylist
+    if requested == {"deny": ["*"]}:
+        return allowlist == [] and denylist is None
+    if "allow" in requested:
+        return (
+            allowlist is not None
+            and denylist is None
+            and {_canonical_egress_entry(e) for e in allowlist}
+            == {_canonical_egress_entry(e) for e in requested["allow"]}
+        )
+    if "deny" in requested:
+        return (
+            allowlist is None
+            and denylist is not None
+            and {_canonical_egress_entry(e) for e in denylist}
+            == {_canonical_egress_entry(e) for e in requested["deny"]}
+        )
+    return False
+
+
 class PrimeBackend(RuntimeBackend):
     SUPPORTS_TASK_IMAGES: ClassVar[bool] = True
     SUPPORTS_USER_SWITCHING: ClassVar[bool] = True
@@ -237,8 +274,9 @@ class PrimeBackend(RuntimeBackend):
         # once it is running, within `wait_for_creation` on the creating client.
         self.lan: tuple[str, list[str]] | None = None
         # When True, include `network_allowlist=[]` in the sandbox creation request so
-        # internal services have no internet egress from boot (including memory restores).
-        self.boot_offline: bool = False
+        # internal services (or prebaked offline workspaces) have no internet egress from
+        # boot (including memory restores).
+        self.boot_offline: bool = config.boot_offline
         self._applied_egress: dict[str, list[str]] | None = None
         self._egress_lock = asyncio.Lock()
         self._awake = asyncio.Event()
@@ -835,6 +873,13 @@ class PrimeBackend(RuntimeBackend):
                         "prime egress policy was not applied within 60s on sandbox "
                         f"{self.info.id}; refusing to start the agent unrestricted"
                     ) from e
+                current = getattr(status, "policy", None)
+                if current is not None and not _egress_policy_matches(current, policy):
+                    raise SandboxError(
+                        f"prime egress policy mismatch on sandbox {self.info.id}: "
+                        f"requested {policy!r}, platform applied "
+                        f"allowlist={current.allowlist!r} denylist={current.denylist!r}"
+                    )
                 self._applied_egress = policy
         except SandboxError:
             raise

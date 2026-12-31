@@ -6,6 +6,7 @@ import asyncio
 from collections.abc import AsyncIterator, Collection, Mapping, Sequence
 from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass, field
+from typing import Any
 
 from verifiers.v1.configs.deployment import DeploymentConfig
 from verifiers.v1.runtimes import (
@@ -261,6 +262,18 @@ class Deployment:
         """Apply each target's execution policy: the harness's keeps `routes`, and a tool
         server's own VM keeps only `state_route`, its state channel."""
         await self._strategy.prepare_execution(self, routes, state_route)
+
+    def drain_security_events(self) -> list[dict[str, Any]]:
+        """Collect and clear containment events recorded across this deployment's backends."""
+        events: list[dict[str, Any]] = []
+        seen: set[int] = set()
+        for name, backend in self.target_backends.items():
+            if id(backend) in seen:
+                continue
+            seen.add(id(backend))
+            for event in backend.drain_security_events():
+                events.append({"target": name, **event})
+        return events
 
     async def close(self) -> None:
         async def release():

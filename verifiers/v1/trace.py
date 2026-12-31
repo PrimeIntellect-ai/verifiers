@@ -470,6 +470,32 @@ class PolicyEvent(BaseModel):
     """Value-free native request paths affected by the decision."""
 
 
+MAX_SECURITY_EVENTS = 256
+"""Maximum detailed security events retained per trace in `trace.info["security_events"]`."""
+SECURITY_EVENTS_KEY = "security_events"
+SECURITY_EVENT_COUNTS_KEY = "security_event_counts"
+
+
+def record_security_event(
+    trace: Trace, kind: str, *, count: int = 1, **details: Any
+) -> None:
+    """Record a bounded containment/security event onto `trace.info`.
+
+    Leaves `trace.info` untouched when no security events occur. Exact counts per kind
+    are always tracked in `trace.info["security_event_counts"]` even past the detail cap.
+    Pass `count > 1` with no details to record overflow counts accurately.
+    """
+    if count <= 0:
+        return
+    counts = trace.info.setdefault(SECURITY_EVENT_COUNTS_KEY, {})
+    counts[kind] = int(counts.get(kind, 0)) + count
+    events = trace.info.setdefault(SECURITY_EVENTS_KEY, [])
+    if details and len(events) < MAX_SECURITY_EVENTS:
+        events.append({"kind": kind, **details})
+    elif not details and count == 1 and len(events) < MAX_SECURITY_EVENTS:
+        events.append({"kind": kind})
+
+
 class ModelCall(BaseModel):
     """A model call, automatically recorded at intercept time."""
 

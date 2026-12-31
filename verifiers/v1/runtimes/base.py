@@ -495,6 +495,10 @@ class RuntimeBackend(ABC):
             and self.config.network_restricted
         )
 
+    def drain_security_events(self) -> list[dict[str, Any]]:
+        """Return and clear any containment/security events observed by this backend."""
+        return []
+
     @property
     def published_port(self) -> int | None:
         """A fixed service port published to host loopback at startup, if any."""
