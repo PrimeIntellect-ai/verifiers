@@ -23,6 +23,7 @@ from __future__ import annotations
 import binascii
 import hashlib
 import json
+import math
 import time
 import weakref
 from collections import defaultdict
@@ -441,6 +442,65 @@ def _node_key(
     )
 
 
+_CHILDREN_KEY = object()
+
+
+def _same_json(a: Any, b: Any) -> bool:
+    if a is b:
+        return True
+    ta = type(a)
+    if ta is not type(b):
+        return False
+    if ta is dict:
+        return len(a) == len(b) and all(k in b and _same_json(a[k], b[k]) for k in a)
+    if ta is list:
+        return len(a) == len(b) and all(_same_json(x, y) for x, y in zip(a, b))
+    if ta is float:
+        return a == b and math.copysign(1.0, a) == math.copysign(1.0, b)
+    return ta in (str, int, bool, type(None)) and a == b
+
+
+def _same_message(a: Message, b: Message) -> bool:
+    if a is b:
+        return True
+    if type(a) is not type(b) or a != b:
+        return False
+    if isinstance(a, AssistantMessage) and isinstance(b, AssistantMessage):
+        return _same_json(a.provider_state, b.provider_state)
+    return True
+
+
+def _same_tools(a: list[Tool], b: list[Tool]) -> bool:
+    if a is b:
+        return True
+    if len(a) != len(b):
+        return False
+    for x, y in zip(a, b):
+        if x is y:
+            continue
+        if (
+            x != y
+            or x.strict is not y.strict
+            or not _same_json(x.parameters, y.parameters)
+        ):
+            return False
+        if not _same_json(x.model_extra, y.model_extra):
+            return False
+    return True
+
+
+def _children_index(trace: Trace) -> dict[int | None, list[int]]:
+    entry = trace._head_index.get(_CHILDREN_KEY)
+    nodes = trace.nodes
+    n = len(nodes)
+    children, indexed = ({}, 0) if entry is None or entry[1] > n else entry
+    if entry is None or indexed < n:
+        for nid in range(indexed, n):
+            children.setdefault(nodes[nid].parent, []).append(nid)
+        trace._head_index[_CHILDREN_KEY] = (children, n)
+    return children
+
+
 def _head_index(
     trace: Trace, dialect: DialectName | None
 ) -> dict[tuple[int | None, str | None, str], list[int]]:
@@ -459,9 +519,14 @@ def _head_index(
 
 
 def _index_node(trace: Trace, node_id: int) -> None:
-    """Point every built dialect index at a new node."""
+    """Point every built dialect index and the children index at a new node."""
     node = trace.nodes[node_id]
-    for dialect, index in trace._head_index.items():
+    for dialect, index in list(trace._head_index.items()):
+        if dialect is _CHILDREN_KEY:
+            if index[1] == node_id:
+                index[0].setdefault(node.parent, []).append(node_id)
+                trace._head_index[_CHILDREN_KEY] = (index[0], node_id + 1)
+            continue
         key = _node_key(trace, node.parent, node.message, node.tools, dialect=dialect)
         index[key].append(node_id)
 
@@ -470,19 +535,25 @@ def message_prefix_len(
     trace: Trace, prompt: list[Message], dialect: DialectName | None = None
 ) -> int:
     """Length of the longest message-only graph prefix matching `prompt`."""
-    children: dict[int | None, list[int]] = {}
-    for node_id, node in enumerate(trace.nodes):
-        children.setdefault(node.parent, []).append(node_id)
-
+    children = _children_index(trace)
+    nodes = trace.nodes
     parents: list[int | None] = [None]
     matched = 0
     for message in prompt:
+        if len(parents) == 1:
+            sibs = children.get(parents[0])
+            if not sibs:
+                break
+            if len(sibs) == 1 and _same_message(nodes[sibs[0]].message, message):
+                parents = [sibs[0]]
+                matched += 1
+                continue
         key = replay_message_hash(trace, message, dialect)
         parents = [
-            node_id
+            nid
             for parent in parents
-            for node_id in children.get(parent, [])
-            if replay_message_hash(trace, trace.nodes[node_id].message, dialect) == key
+            for nid in children.get(parent, ())
+            if replay_message_hash(trace, nodes[nid].message, dialect) == key
         ]
         if not parents:
             break
@@ -501,6 +572,8 @@ def _matching_node(
     dialect: DialectName | None,
 ) -> int | None:
     """Find the newest matching child, optionally requiring exact token spans."""
+    if not _children_index(trace).get(parent):
+        return None
     key = _node_key(trace, parent, message, tools, dialect=dialect)
     for node_id in reversed(_head_index(trace, dialect).get(key, ())):
         node = trace.nodes[node_id]
@@ -533,6 +606,8 @@ def _matching_prefix_node(
     otherwise-missing message boundary. The next attributed message's start bounds the match:
     a sampled variant must never consume tokens that the renderer assigned to that message.
     """
+    if not _children_index(trace).get(parent):
+        return None
     key = _node_key(trace, parent, message, tools, dialect=dialect)
     best = None
     best_length = -1
@@ -675,36 +750,35 @@ def prepare_turn(
 ) -> PendingTurn:
     """Resolve a physical message-and-tools prefix without mutating the trace. `dialect`
     is the request's wire format, whose replay view matches the prompt to stored nodes."""
-    idx = _head_index(trace, dialect)
+    children, nodes = _children_index(trace), trace.nodes
     tools = list(tools or [])
-    tools_hash = _tools_hash(tools)
+    idx = None
+    tools_hash: str | None = None
     parent: int | None = None
     path_len = 0
     prefix_node_ids: list[int] = []
     for msg in prompt:
-        existing = None
-        if (
-            isinstance(msg.content, list)
-            and len(idx) <= 10
-            and any(part.type == "image_url" for part in msg.content)
+        sibs = children.get(parent)
+        if not sibs:
+            break
+        last = sibs[-1]
+        node = nodes[last]
+        if (parent is not None or _same_tools(node.tools, tools)) and _same_message(
+            node.message, msg
         ):
-            children = [
-                variants[-1]
-                for (node_parent, node_tools_hash, _), variants in idx.items()
-                if node_parent == parent
-                and (parent is not None or node_tools_hash == tools_hash)
-            ]
-            # Repeated image URLs are cheaper to compare than to encode and hash again.
-            # Only scan short, unambiguous parents; all other cases use the stable index.
-            if len(children) == 1 and trace.nodes[children[0]].message == msg:
-                existing = children[0]
-        if existing is None:
-            message_key = replay_message_hash(trace, msg, dialect)
-            variants = idx.get(
-                (parent, tools_hash if parent is None else None, message_key)
+            existing: int | None = last
+        else:
+            if idx is None:
+                idx = _head_index(trace, dialect)
+            if parent is None and tools_hash is None:
+                tools_hash = _tools_hash(tools)
+            key = (
+                parent,
+                tools_hash if parent is None else None,
+                replay_message_hash(trace, msg, dialect),
             )
-            if variants:
-                existing = variants[-1]
+            variants = idx.get(key)
+            existing = variants[-1] if variants else None
         if existing is None:
             break
         prefix_node_ids.append(existing)
@@ -1030,7 +1104,9 @@ def _commit_turn(turn: PendingTurn, response: Response) -> int:
             MessageNode.model_construct(
                 parent=parent,
                 tools=turn.tools if parent is None else [],
+                semantic_parents=[],
                 message=prompt[i],
+                timestamp=time.time(),
                 token_ids=node_tokens,
                 renderer_token_ids=renderer_prompt_ids[
                     renderer_start:renderer_end
@@ -1041,6 +1117,7 @@ def _commit_turn(turn: PendingTurn, response: Response) -> int:
                 is_content=is_content[start:end].copy()
                 if has_is_content
                 else np.zeros(0, dtype=np.bool_),
+                logprobs=np.zeros(0, dtype=np.float32),
             )
         )
         parent = len(trace.nodes) - 1
@@ -1057,8 +1134,10 @@ def _commit_turn(turn: PendingTurn, response: Response) -> int:
         MessageNode.model_construct(
             parent=parent,
             tools=turn.tools if parent is None else [],
+            semantic_parents=[],
             message=response.message,
             sampled=True,
+            timestamp=time.time(),
             token_ids=np.concatenate([gen_prompt, comp_ids]),
             renderer_token_ids=np.concatenate(
                 [renderer_prompt_ids[renderer_start:], comp_ids]

@@ -759,3 +759,35 @@ def test_prompt_supplied_assistant_messages_are_not_sampled_turns():
     assert [n.sampled for n in trace.nodes] == [False, False, False, True]
     assert trace.num_turns == 1
     assert trace.assistant_messages == [response]
+
+
+def test_prepare_turn_fast_path_and_json_type_guards(monkeypatch):
+    trace = vf.Trace(
+        agent=vf.AgentInfo(config=vf.AgentConfig()),
+        task=vf.TraceTask(type="Task", data=vf.TaskData(idx=0, prompt="x")),
+    )
+    t_int = [vf.Tool(name="f", parameters={"a": 1}, x_ext=1)]
+    t_bool = [vf.Tool(name="f", parameters={"a": True}, x_ext=True)]
+    u1 = vf.UserMessage(content="u1")
+    a1 = vf.AssistantMessage(content="a1", provider_state=[{"k": 1}])
+    graph.prepare_turn(trace, [u1], tools=t_int).commit(_response(a1))
+    n0 = trace.nodes[0]
+    assert n0.semantic_parents == [] and n0.timestamp > 0
+    assert n0.logprobs.dtype == np.float32 and len(n0.logprobs) == 0
+
+    def fail(*_a, **_k):
+        raise AssertionError("fast path should skip hashing")
+
+    monkeypatch.setattr(graph, "_tools_hash", fail)
+    monkeypatch.setattr(graph, "_message_hash", fail)
+    q = [
+        vf.UserMessage(content="u1"),
+        vf.AssistantMessage(content="a1", provider_state=[{"k": 1}]),
+    ]
+    t_same = [vf.Tool(name="f", parameters={"a": 1}, x_ext=1)]
+    turn = graph.prepare_turn(trace, [*q, vf.UserMessage(content="u2")], tools=t_same)
+    assert turn.prefix_node_ids == [0, 1] and graph.message_prefix_len(trace, q) == 2
+    monkeypatch.undo()
+    assert graph.prepare_turn(trace, [q[0]], tools=t_bool).prefix_node_ids == []
+    a_bool = vf.AssistantMessage(content="a1", provider_state=[{"k": True}])
+    assert graph.prepare_turn(trace, [u1, a_bool], tools=t_int).prefix_node_ids == [0]
