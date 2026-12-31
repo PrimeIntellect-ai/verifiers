@@ -12,10 +12,12 @@ uv sync
 The checkout installs the example tasksets right away, so you can verify your setup with a local check that doesn't call a model:
 
 ```bash
-uv run vf-validate reverse-text -n 1
+uv run vf-validate reverse-text -n 1 --runtime.type subprocess
 ```
 
-To run a few episodes against a model, use `uv run vf-run reverse-text -n 2 -r 1`. For full model evaluations, use [`uv run eval` in prime-rl](https://github.com/PrimeIntellect-ai/prime-rl/blob/main/docs/eval.md).
+`vf-validate` runs tasks on the `prime` runtime by default, so `--runtime.type subprocess` keeps this check on your machine.
+
+To run a few episodes against a model, log in with `prime login` or set `PRIME_API_KEY`, then use `uv run vf-run reverse-text -n 2 -r 1`. For full model evaluations, use [`uv run eval` in prime-rl](https://github.com/PrimeIntellect-ai/prime-rl/blob/main/docs/eval.md).
 
 To work with other tasksets, including packages you build yourself following [building environments](building-environments.md#create-a-package), install them into the environment first (for example, `uv pip install -e environments/<package_dir>`) so the CLI can resolve their IDs. Harbor-based tasksets require Python 3.12+ and the `harbor` extra (`uv sync --extra harbor`).
 
