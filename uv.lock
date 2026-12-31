@@ -3525,7 +3525,7 @@ wheels = [
 
 [[package]]
 name = "renderers"
-version = "0.4.2.dev43"
+version = "0.5.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "huggingface-hub" },
@@ -3534,9 +3534,9 @@ dependencies = [
     { name = "tiktoken" },
     { name = "tokenizers" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/19/0c/5bb46436cd466b10405991d753bd0fe4f856b1c8b94097863575e05a7659/renderers-0.4.2.dev43.tar.gz", hash = "sha256:e79fac0f681a7cabc4e9b429e2af46785cf02084cba7bc6528b4bcad5a67dd60", size = 481130, upload-time = "2026-12-31T14:05:22.869Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/a8/20/5cd1f0f4b11a6ed203579c6013626baedaa9f9e34b28c2c9737ae7996288/renderers-0.5.0.tar.gz", hash = "sha256:b4f3f3fa3cf3c1ca1c295bff007a5f6c590dd4e97216e8dfdedf17dabe13f0f0", size = 481431, upload-time = "2026-12-31T18:35:57.075Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/81/2e/afba95b856871c592743e9d40dca140e046540177dc838288b261d47c917/renderers-0.4.2.dev43-py3-none-any.whl", hash = "sha256:70ef5b4db87ae181d8f67e8aeda837413c59e87114c93adc3a6b344b0a067642", size = 228624, upload-time = "2026-12-31T14:05:21.509Z" },
+    { url = "https://files.pythonhosted.org/packages/bb/f9/70e2acef6ad42b33dbd15866684c9b9eef567e820c29c9d6e7498c5fbf12/renderers-0.5.0-py3-none-any.whl", hash = "sha256:b7e854186fd37d2a332f16a9865e59b116ea4596846ff6f3d5b6133e23cc7285", size = 228632, upload-time = "2026-12-31T18:35:55.461Z" },
 ]
 
 [[package]]
