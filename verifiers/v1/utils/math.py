@@ -1018,17 +1018,20 @@ def _compare(a: str, b: str, deadline: float, depth: int = 0) -> bool:
             and all(_same_relation(x, y, deadline) for x, y in zip(g, reversed(p)))
         )
 
+    # For “write 555 in base 5”, accepting decimal equivalents would reward copying 555.
     ba, bb = _BASE.fullmatch(a), _BASE.fullmatch(b)
-    if ba and bb:
+    if ba or bb:
         return (
-            (ba[2] or ba[3]) == (bb[2] or bb[3])
+            ba is not None
+            and bb is not None
+            and (ba[2] or ba[3]) == (bb[2] or bb[3])
             and len(ba[1]) <= 100
             and len(bb[1]) <= 100
             and int(ba[1]) == int(bb[1])
         )
     try:
-        x = _Parser(ba[1] if ba else a).parse()
-        y = _Parser(bb[1] if bb else b).parse()
+        x = _Parser(a).parse()
+        y = _Parser(b).parse()
         if _equivalent(x, y, deadline):
             return True
         for marker in ("%", "°"):
