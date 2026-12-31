@@ -198,6 +198,8 @@ def trace_record_parts(
     exclude: dict,
     float_decimals: int | None,
     exclude_none: bool,
+    *,
+    transform: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
 ) -> tuple[dict, Iterator[dict]]:
     """Dump the record head and encode the selected nodes in source order."""
     head = dump(
@@ -205,6 +207,8 @@ def trace_record_parts(
         exclude=head_exclude(exclude, "nodes"),
         exclude_none=exclude_none,
     )
+    if transform is not None:
+        head = transform(head)
 
     def nodes() -> Iterator[dict]:
         adapter = item_adapter(type(trace), "nodes")
@@ -216,6 +220,8 @@ def trace_record_parts(
                 exclude=mask | skipped if mask else skipped,
                 exclude_none=exclude_none,
             )
+            if transform is not None:
+                record = transform(record)
             record.update(node.record_streams(float_decimals, exclude_none))
             yield record
 
@@ -259,9 +265,13 @@ def trace_json_parts(
     exclude: dict,
     float_decimals: int | None,
     exclude_none: bool,
+    *,
+    transform: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
 ) -> list[bytes]:
     exclude = record_exclude(trace, exclude)
-    head, nodes = trace_record_parts(trace, dump, exclude, float_decimals, exclude_none)
+    head, nodes = trace_record_parts(
+        trace, dump, exclude, float_decimals, exclude_none, transform=transform
+    )
 
     def encoded_nodes() -> Iterator[list[bytes]]:
         last_yield = time.perf_counter()
