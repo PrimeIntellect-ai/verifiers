@@ -374,9 +374,9 @@ async def scripted_engine():
 
     import numpy as np
     from aiohttp import web
-    from transformers import AutoTokenizer
+    from renderers.base import load_tokenizer
 
-    reply = AutoTokenizer.from_pretrained(ENGINE_MODEL).encode(
+    reply = load_tokenizer(ENGINE_MODEL).encode(
         "DETERMINISTIC_BLOCK", add_special_tokens=False
     )
 
