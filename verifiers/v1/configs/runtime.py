@@ -219,6 +219,8 @@ class PrimeConfig(NetworkPolicyConfig):
     holds the memory of, instead of booting from its disk."""
     idle_timeout: float | None = 3600
     """Seconds of inactivity before the sandbox self-deletes (None disables)."""
+    timeout_minutes: int = Field(default=1440, gt=0)
+    """Maximum lifetime of the sandbox in minutes before the platform terminates it."""
     creates_per_min: int | None = None
     """Pace sandbox creation to this many per minute, enforced run-wide across every
     process of the run (None/<= 0 disables it). (Tunnel creation is limited separately
