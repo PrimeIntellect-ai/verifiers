@@ -481,11 +481,17 @@ class HarborTask(Task[HarborData, State, HarborTaskConfig]):
         # of its own starts with an empty log directory: anything already there came
         # from the image or from the agent's restored artifacts, not from this grader.
         isolated = wipe or self.scoring.mode == "isolated"
-        prepare = (
-            f"{clear}{'rm -rf /logs/verifier && ' if isolated else ''}"
+        # Replace any symlink or non-directory at /logs, /logs/verifier, or /logs/artifacts
+        # so mkdir -p, rm -rf, and chmod 777 cannot follow an agent-planted link.
+        logs_prepare = (
+            f"for d in /logs /logs/verifier {ARTIFACTS_DIR}; do "
+            'if [ -L "$d" ] || { [ -e "$d" ] && [ ! -d "$d" ]; }; then '
+            'rm -f -- "$d" || exit 1; fi; done && '
+            f"{'rm -rf /logs/verifier && ' if isolated else ''}"
             f"mkdir -p /logs/verifier {ARTIFACTS_DIR} && "
             f"chmod 777 /logs/verifier {ARTIFACTS_DIR}"
         )
+        prepare = f"{clear}{logs_prepare}"
         result = await setup.run(["sh", "-c", prepare], {})
         if result.exit_code:
             raise TaskError(
