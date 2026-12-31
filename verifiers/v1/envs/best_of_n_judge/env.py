@@ -278,6 +278,9 @@ class BestOfNJudgeEnv(BestOfNEnv, vf.Env[BestOfNJudgeEnvConfig]):
             # A failed attempt already fails the episode, and trainers skip failed
             # episodes whole: a ranking of the rest would be spent for nothing.
             return
+        attempts = [attempt for attempt in attempts if not attempt.is_dropped]
+        if len(attempts) < 2:
+            return
         async with asyncio.TaskGroup() as tg:
             judged = [
                 tg.create_task(self._rank(task, attempts, agents))
@@ -327,17 +330,22 @@ class BestOfNJudgeEnv(BestOfNEnv, vf.Env[BestOfNJudgeEnvConfig]):
         )
 
     async def finalize(self, task: vf.Task, episode: vf.Episode) -> None:
-        """best-of-n's sibling metrics over the attempts alone: `best` marks the
-        attempt with the top final (judged) reward, `pass_at_n` whether any
-        attempt's own task reward reached the threshold."""
+        """Sibling metrics from attempts that carry a reward signal.
+
+        `best` marks the top final reward; `pass_at_n` uses task rewards.
+        """
         attempts = [t for t in episode.traces if t.agent.name == "agent"]
-        top = max(t.reward for t in attempts)
+        kept = [t for t in attempts if not t.is_dropped]
+        top = max((t.reward for t in kept), default=None)
         solved = float(
-            max(t.metrics["task_reward"] or 0.0 for t in attempts)
-            >= self.config.threshold
+            any(
+                (t.metrics["task_reward"] or 0.0) >= self.config.threshold for t in kept
+            )
         )
         for trace in attempts:
-            trace.record_metric("best", float(trace.reward == top))
+            trace.record_metric(
+                "best", float(not trace.is_dropped and trace.reward == top)
+            )
             trace.record_metric("pass_at_n", solved)
 
 
