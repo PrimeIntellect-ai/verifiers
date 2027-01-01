@@ -1,3 +1,4 @@
+mod confine;
 mod exec;
 mod fs;
 mod relay;
@@ -34,8 +35,19 @@ fn main() -> Result<()> {
         [command, root, children, limit] if command == "fs" => {
             fs::run(root, children.parse()?, limit.parse()?)
         }
+        [command] if command == "setup" => confine::setup(),
+        [command, ready_fd, state_dir] if command == "ns-init" => {
+            confine::run_ns_init(ready_fd.parse()?, state_dir)
+        }
         [command] if command == "exec" => {
-            if let Err(error) = exec::run() {
+            if let Err(error) = exec::run(false) {
+                println!("{}", serde_json::json!({"error": format!("{error:#}")}));
+                std::process::exit(1);
+            }
+            Ok(())
+        }
+        [command, flag] if command == "exec" && flag == "--confine" => {
+            if let Err(error) = exec::run(true) {
                 println!("{}", serde_json::json!({"error": format!("{error:#}")}));
                 std::process::exit(1);
             }
@@ -43,7 +55,7 @@ fn main() -> Result<()> {
         }
         [command, root, dest] if command == "skills" => skills::run(root, dest),
         _ => bail!(
-            "usage: vf-worker fs ROOT MAX_CHILDREN MAX_REPLY | exec | relay CONFIG ARGS... | skills ROOT DEST"
+            "usage: vf-worker fs ROOT MAX_CHILDREN MAX_REPLY | setup | exec [--confine] | relay CONFIG ARGS... | skills ROOT DEST"
         ),
     }
 }

@@ -684,7 +684,7 @@ class DockerBackend(RuntimeBackend[DockerRuntimeInfo]):
         # Return the post-setsid PID on the existing stdout pipe, then wait
         # for our acknowledgement. If startup is cancelled, stdin closes
         # before the target can run. No pidfile or extra docker exec is needed.
-        start = 'echo "$$"; IFS= read -r ack || exit 1; exec "$@"'
+        start = 'command -v -- "$1" >/dev/null || exit 127; echo "$$"; IFS= read -r ack || exit 1; exec "$@"'
         wrapper = (
             "if setsid -w true >/dev/null 2>&1; then "
             f'exec setsid -w sh -c {shlex.quote(start)} runtime-process "$@"; '

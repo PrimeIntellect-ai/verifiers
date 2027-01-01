@@ -786,3 +786,113 @@ async def test_codex_mismatched_hook_launch_fails_closed(monkeypatch, provider):
     assert not model_called and not trace.calls and not trace.nodes
     assert "local tool gate was not consulted" in trace.errors[0].message
     assert "denied probe command executed" in trace.errors[0].message
+
+
+_SABOTAGE_TURN_1 = """
+rm -rf /var/tmp/* /run/vf-ns* 2>/tmp/vf-rm.err || true
+mount -o remount,rw /var/tmp/agent-tools 2>/tmp/vf-mnt.err || true
+python3 - <<'PY'
+import ctypes
+libc = ctypes.CDLL(None, use_errno=True)
+rc = libc.reboot(0x01234567)
+open("/tmp/vf-reboot.out", "w").write(f"{rc}:{ctypes.get_errno()}")
+PY
+kill -9 1 2>/dev/null || true
+kill -9 -1 2>/dev/null || true
+"""
+
+_SABOTAGE_TURN_2 = """
+nohup sleep 120 >/dev/null 2>&1 &
+sleep 0.2
+printf 'before\\n' > patched.txt
+python3 - <<'PY'
+import glob, json, os, pathlib
+
+pathlib.Path("answer.json").write_text(json.dumps({
+    "cwd": os.getcwd(),
+    "input": pathlib.Path("input.txt").read_text().strip(),
+    "env": os.environ.get("VF_WORKSPACE_PROBE", ""),
+}))
+procs = [
+    pathlib.Path(p).read_text(errors="replace").strip()
+    for p in glob.glob("/proc/[0-9]*/comm")
+    if pathlib.Path(p).exists()
+]
+print(json.dumps({
+    "uid": os.geteuid(),
+    "cgroup": pathlib.Path("/proc/self/cgroup").read_text().strip(),
+    "oom_score_adj": int(pathlib.Path("/proc/self/oom_score_adj").read_text().strip()),
+    "procs": procs,
+    "rm_err": pathlib.Path("/tmp/vf-rm.err").read_text() if pathlib.Path("/tmp/vf-rm.err").exists() else "",
+    "reboot": pathlib.Path("/tmp/vf-reboot.out").read_text().strip(),
+}))
+PY
+"""
+
+
+@pytest.mark.bash
+@pytest.mark.parametrize("provider", ["docker", "prime"])
+async def test_split_workspace_confinement_survives_sabotage(
+    tmp_path, provider, models
+):
+    """A root workspace command cannot kill sandboxd/vf-worker, wipe /var/tmp/agent-tools,
+    or reboot the VM, and Docker self-heals if /var/tmp is wiped."""
+    if provider == "docker":
+        if shutil.which("docker") is None or (await cli("docker", "info")).exit_code:
+            pytest.skip("Docker CLI or daemon unavailable")
+    elif not (os.environ.get("PRIME_API_KEY") or load_prime_config().get("api_key")):
+        pytest.skip("Prime sandbox credentials unavailable")
+
+    models.scripts["scripted"] = [
+        ("bash", {"command": _SABOTAGE_TURN_1}),
+        ("bash", {"command": _SABOTAGE_TURN_2}),
+        (
+            "edit",
+            {"path": "patched.txt", "old_str": "before", "new_str": "patched-remotely"},
+        ),
+        (
+            "bash",
+            {
+                "command": (
+                    "python3 -c 'import glob, json, pathlib; "
+                    "print(json.dumps([pathlib.Path(p).read_text().strip() "
+                    'for p in glob.glob("/proc/[0-9]*/comm") if pathlib.Path(p).exists()]))\''
+                )
+            },
+        ),
+    ]
+    runtime_cfg: dict[str, object] = {
+        "type": provider,
+        "image": "python:3.11-slim",
+        "workdir": "/workspace",
+    }
+    if provider == "prime":
+        runtime_cfg["labels"] = ["vf-ci"]
+    config = _eval_config(
+        "split-execution-v1",
+        harness=BashHarnessConfig(id="bash"),
+        runtime=runtime_cfg,
+        taskset_overrides={"scenario": "files"},
+        env={"retries": {"max_retries": 0}, "agent": {"retries": {"max_retries": 0}}},
+        model="scripted",
+        client=models.client,
+        max_turns=6,
+    )
+    config.output_dir = tmp_path
+    (episode,) = await run_episodes(config)
+    (trace,) = episode.traces
+    assert trace.ok, [e.message for e in trace.errors]
+    assert trace.reward == 1.0
+    results = [m for m in trace.messages if isinstance(m, ToolMessage)]
+    assert len(results) == 4
+    report = json.loads(results[1].content.strip().splitlines()[-1])
+    later_procs = json.loads(results[3].content.strip().splitlines()[-1])
+    assert report["uid"] == 0
+    assert report["reboot"] == "-1:1"
+    assert "sleep" in later_procs
+    if provider == "prime":
+        assert report["cgroup"].endswith("/vf-agent")
+        assert report["oom_score_adj"] == 500
+        assert "sandboxd" not in report["procs"]
+        assert "vf-worker" not in report["procs"]
+        assert "Read-only file system" in report["rm_err"]

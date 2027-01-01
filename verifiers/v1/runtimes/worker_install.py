@@ -157,7 +157,7 @@ def local_worker(machine: str | None = None) -> Path:
     return crate / "target" / target / "release/vf-worker"
 
 
-async def workspace_worker(runtime: Runtime) -> str:
+async def workspace_worker(runtime: Runtime, *, refresh: bool = False) -> str:
     """Share one static executable across filesystem, process and skill requests."""
     if runtime.type == "subprocess":
         return str(await asyncio.to_thread(local_worker))
@@ -165,15 +165,21 @@ async def workspace_worker(runtime: Runtime) -> str:
     if cache is None:
         return "/var/tmp/agent-tools/vf-worker"
     async with cache.scripts.lock("vf-worker"):
+        if refresh:
+            cache.workspace_worker = None
         if cache.workspace_worker is None:
-            setup = runtime.with_user(None)
+            setup = runtime.with_user("0" if runtime.type == "docker" else None)
             arch = await _checked(
                 setup, ["uname", "-m"], "workspace architecture check"
             )
             data = await asyncio.to_thread(lambda: local_worker(arch).read_bytes())
             path = f"/var/tmp/agent-tools/vf-worker-{uuid.uuid4().hex}"
             await setup.write(path, data)
-            await _checked(setup, ["chmod", "755", path], "workspace worker install")
+            await _checked(
+                setup,
+                ["sh", "-ec", 'chmod 755 "$1" && "$1" setup', "vf-setup", path],
+                "workspace worker install",
+            )
             cache.workspace_worker = path
         return cache.workspace_worker
 

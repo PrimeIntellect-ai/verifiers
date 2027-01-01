@@ -63,6 +63,7 @@ class _StreamBuffer:
     reader: AsyncIterator[bytes] | None = None
     pending: asyncio.Task[None] | None = None
     eof: bool = False
+    saw_exit: bool = False
     error: Exception | None = None
     on_detached_ready: Callable[[], None] | None = None
     tail: bytes = b""
@@ -93,6 +94,8 @@ class _StreamBuffer:
         if chunk is None:
             self.eof = True
         elif chunk:
+            if chunk.startswith(b'{"exit":') or b'\n{"exit":' in chunk:
+                self.saw_exit = True
             if self.on_detached_ready is not None:
                 data = self.tail + chunk
                 parts = data.split(b"\n")
@@ -231,7 +234,21 @@ class ExecutionConnection:
         env = {"VF_EXEC_ID": self._marker}
         if seq > 0:
             env["VF_EXEC_SEQ"] = str(seq)
-        return await self.runtime.exec(argv, env)
+        try:
+            return await self.runtime.exec(argv, env)
+        except SandboxError:
+            cache = getattr(self.runtime.backend, "cache", None)
+            if (
+                not argv
+                or self.worker is None
+                or argv[0] != self.worker
+                or getattr(cache, "workspace_worker", None) != self.worker
+            ):
+                raise
+            from verifiers.v1.runtimes.worker_install import workspace_worker
+
+            self.worker = await workspace_worker(self.runtime, refresh=True)
+            return await self.runtime.exec([self.worker, *argv[1:]], env)
 
     def _mutate(self, operation: Coroutine[Any, Any, dict]) -> asyncio.Task[dict]:
         """Finish launches and relay writes before detaching the streams."""
@@ -283,6 +300,28 @@ class ExecutionConnection:
                 message = f"worker {worker.name} {stream} failed"
                 raise HarnessError(message) from buf.error
             elif buf.eof:
+                if worker.name == "process" and stream == "stdout" and not buf.saw_exit:
+                    buf.saw_exit = True
+                    code = await worker.process.poll()
+                    if code is None:
+                        with contextlib.suppress(TimeoutError, Exception):
+                            async with asyncio.timeout(0.5):
+                                code = await worker.process.wait()
+                    # In unprivileged containers without nested PID namespaces,
+                    # `kill -9 -1` kills `vf-worker exec` alongside the shell.
+                    # Report the signal exit when the container itself is alive.
+                    if (
+                        code is not None
+                        and (code < 0 or 128 < code < 192)
+                        and code != 130
+                        and await self.runtime.backend.lost() is None
+                    ):
+                        sig = code if code < 0 else -(code - 128)
+                        synthetic = f'{{"exit":{sig}}}\n'.encode()
+                        buf.seq += 1
+                        buf.chunks[buf.seq] = synthetic
+                        after_seq += 1
+                        yield after_seq, synthetic
                 return
             else:
                 # Share a single read even if the previous HTTP consumer disconnects.
@@ -359,7 +398,10 @@ class ExecutionConnection:
     def open_process(self, process_id: str) -> asyncio.Task[dict]:
         if self.worker is None:
             raise HarnessError("split execution is not enabled for this session")
-        return self._start_worker(process_id, "process", [self.worker, "exec"])
+        argv = [self.worker, "exec"]
+        if self.runtime.type != "subprocess":
+            argv.append("--confine")
+        return self._start_worker(process_id, "process", argv)
 
     async def _release(self, process_id: str) -> dict:
         # A native launch is short lived. Drop its replay window but remember

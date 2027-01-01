@@ -119,16 +119,35 @@ class WorkspaceFSClient:
                 await task
 
     async def start_worker(self) -> None:
-        """Start once and reattach the reader after a checkpoint."""
+        """Start once, reattach after a checkpoint, or replace an exited worker."""
         async with self._worker_init_lock:
+            respawn = False
             if self._reader_task is not None:
-                if self._reader_task.done():
-                    raise OSError(errno.EIO, "workspace filesystem worker exited")
-                return
+                if not self._reader_task.done():
+                    return
+                old_id = self._worker_id
+                self._reader_task = None
+                self._opening = None
+                self._ready = False
+                self._releases.clear()
+                self._worker_id = uuid.uuid4().hex
+                respawn = True
+                with contextlib.suppress(Exception):
+                    await self.bridge._release(old_id)
             worker_id = self._worker_id
             if self._opening is None:
                 from verifiers.v1.runtimes.worker_install import workspace_worker
 
+                if (
+                    respawn
+                    and self.worker is None
+                    and getattr(self.bridge.runtime.backend, "cache", None)
+                ):
+                    refreshed = await workspace_worker(
+                        self.bridge.runtime, refresh=True
+                    )
+                    if self.bridge.worker is not None:
+                        self.bridge.worker = refreshed
                 worker = self.worker or await workspace_worker(self.bridge.runtime)
                 # Reserve the request UUID and separator in the reply budget.
                 limits = [str(_MAX_CACHED_CHILDREN), str(_MAX_FS_REPLY_BYTES - 33)]
@@ -140,6 +159,10 @@ class WorkspaceFSClient:
             # without the replay window used by remote HTTP clients.
             stream = self.bridge.workers[worker_id].process.stdout
             if not self._ready and await anext(stream, b"") != b"1":
+                self._opening = None
+                self._worker_id = uuid.uuid4().hex
+                with contextlib.suppress(Exception):
+                    await self.bridge._release(worker_id)
                 raise OSError(errno.EIO, "workspace filesystem worker failed to start")
             self._ready = True
             self._reader_task = asyncio.create_task(self._pump_worker_stdout(stream))

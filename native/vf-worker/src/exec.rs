@@ -253,7 +253,17 @@ struct Terminal {
     fds: [bool; 3],
 }
 
-fn spawn(launch: &Launch, files: &Files, signals: SigSet) -> Result<(Child, Option<Terminal>)> {
+fn spawn(
+    launch: &Launch,
+    files: &Files,
+    signals: SigSet,
+    confine: bool,
+) -> Result<(Child, Option<Terminal>)> {
+    let confinement = if confine {
+        Some(crate::confine::Confinement::prepare(&launch.cwd)?)
+    } else {
+        None
+    };
     let argv0 = launch.argv.first().context("empty workspace command")?;
     let mut cmd = Command::new(launch.executable.as_ref().unwrap_or(argv0));
     cmd.arg0(argv0)
@@ -321,6 +331,9 @@ fn spawn(launch: &Launch, files: &Files, signals: SigSet) -> Result<(Child, Opti
     unsafe {
         cmd.pre_exec(move || {
             signals.thread_unblock()?;
+            if let Some(plan) = &confinement {
+                plan.apply_in_child()?;
+            }
             setsid()?;
             if let Some(fd) = controlling {
                 Errno::result(libc::ioctl(fd as RawFd, libc::TIOCSCTTY, 0))?;
@@ -647,6 +660,7 @@ fn execute(
     files: &Files,
     requests: &mut StdinLock<'_>,
     signals: SigSet,
+    confine: bool,
 ) -> Result<(Option<i32>, Vec<Value>, bool)> {
     let dir = launch
         .output_dir
@@ -665,7 +679,7 @@ fn execute(
     let flags = SfdFlags::SFD_CLOEXEC | SfdFlags::SFD_NONBLOCK;
     let stop = SignalFd::with_flags(&cancel, flags)?;
     let child_events = SignalFd::with_flags(&Signal::SIGCHLD.into(), flags)?;
-    let (mut child, terminal) = spawn(launch, files, signals)?;
+    let (mut child, terminal) = spawn(launch, files, signals, confine)?;
     let result = relay(
         &mut child,
         terminal,
@@ -687,7 +701,7 @@ fn execute(
     Ok((status, events, cancelled))
 }
 
-pub fn run() -> Result<()> {
+pub fn run(confine: bool) -> Result<()> {
     let mut requests = io::stdin().lock();
     let mut line = String::new();
     requests.by_ref().take(LIMIT as u64).read_line(&mut line)?;
@@ -702,7 +716,7 @@ pub fn run() -> Result<()> {
     if let Some(path) = &launch.output_dir {
         fs::DirBuilder::new().mode(0o700).create(path)?;
     }
-    let result = execute(&launch, &files, &mut requests, signals);
+    let result = execute(&launch, &files, &mut requests, signals, confine);
     if let Some(path) = &launch.output_dir {
         let _ = fs::remove_dir_all(path);
     }

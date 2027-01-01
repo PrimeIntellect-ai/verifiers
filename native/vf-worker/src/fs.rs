@@ -416,6 +416,7 @@ impl Worker {
 }
 
 pub fn run(root: &str, children: usize, limit: usize) -> anyhow::Result<()> {
+    crate::confine::protect_self();
     // The FUSE kernel client already applied the caller's umask to creation modes.
     umask(Mode::empty());
     let root = std::fs::canonicalize(root)?;
