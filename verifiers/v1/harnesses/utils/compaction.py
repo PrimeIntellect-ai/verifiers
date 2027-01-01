@@ -18,6 +18,9 @@ tool-calling reply is resampled."""
 TOOL_OUTPUT_MAX_BYTES = 20_000
 """Middle-out truncation budget for one tool result before it enters the conversation."""
 
+IMAGE_TOKENS = 1_500
+"""Rough token count for one image. The next completion's usage has the real cost."""
+
 CODEX_COMPACTION_PROMPT = """You are performing a CONTEXT CHECKPOINT COMPACTION. Create a handoff summary for another LLM that will resume the task.
 
 Include:
@@ -149,6 +152,17 @@ def truncate_tool_output(text: str) -> str:
 def estimated_tokens(chars: str) -> int:
     """Rough token count at four characters per token."""
     return (len(chars) + 3) // 4
+
+
+def estimated_content_tokens(content: str | list[dict] | None) -> int:
+    """Rough token count of a tool result. Providers charge for an image by its size
+    in pixels, so the length of its base64 data says nothing about its cost."""
+    if not isinstance(content, list):
+        return estimated_tokens(content or "")
+    return sum(
+        estimated_tokens(part["text"]) if part["type"] == "text" else IMAGE_TOKENS
+        for part in content
+    )
 
 
 def context_tokens(completion) -> int:
