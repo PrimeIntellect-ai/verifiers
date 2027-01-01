@@ -39,15 +39,24 @@ fn main() -> Result<()> {
         [command, ready_fd, state_dir] if command == "ns-init" => {
             confine::run_ns_init(ready_fd.parse()?, state_dir)
         }
-        [command] if command == "exec" => {
-            if let Err(error) = exec::run(false) {
-                println!("{}", serde_json::json!({"error": format!("{error:#}")}));
-                std::process::exit(1);
+        [command, rest @ ..] if command == "exec" => {
+            let mut confine = false;
+            let mut user: Option<&str> = None;
+            let mut iter = rest.iter();
+            while let Some(arg) = iter.next() {
+                match arg.as_str() {
+                    "--confine" => confine = true,
+                    "--user" => {
+                        user = Some(
+                            iter.next()
+                                .ok_or_else(|| anyhow::anyhow!("--user requires an argument"))?
+                                .as_str(),
+                        );
+                    }
+                    other => bail!("unexpected exec flag: {other}"),
+                }
             }
-            Ok(())
-        }
-        [command, flag] if command == "exec" && flag == "--confine" => {
-            if let Err(error) = exec::run(true) {
+            if let Err(error) = exec::run(confine, user) {
                 println!("{}", serde_json::json!({"error": format!("{error:#}")}));
                 std::process::exit(1);
             }
@@ -55,7 +64,7 @@ fn main() -> Result<()> {
         }
         [command, root, dest] if command == "skills" => skills::run(root, dest),
         _ => bail!(
-            "usage: vf-worker fs ROOT MAX_CHILDREN MAX_REPLY | setup | exec [--confine] | relay CONFIG ARGS... | skills ROOT DEST"
+            "usage: vf-worker fs ROOT MAX_CHILDREN MAX_REPLY | setup | exec [--confine] [--user USER] | relay CONFIG ARGS... | skills ROOT DEST"
         ),
     }
 }

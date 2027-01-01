@@ -135,6 +135,12 @@ class WorkspaceFSClient:
                 with contextlib.suppress(Exception):
                     await self.bridge._release(old_id)
             worker_id = self._worker_id
+            if (
+                self._opening is not None
+                and self._opening.done()
+                and (self._opening.cancelled() or self._opening.exception() is not None)
+            ):
+                self._opening = None
             if self._opening is None:
                 from verifiers.v1.runtimes.worker_install import workspace_worker
 
@@ -154,7 +160,13 @@ class WorkspaceFSClient:
                 self._opening = self.bridge.open_daemon(
                     worker_id, [worker, "fs", self.root, *limits]
                 )
-            await asyncio.shield(self._opening)
+            opening = self._opening
+            try:
+                await asyncio.shield(opening)
+            except Exception:
+                if self._opening is opening:
+                    self._opening = None
+                raise
             # This reader lives in the same VM as the session. Read directly,
             # without the replay window used by remote HTTP clients.
             stream = self.bridge.workers[worker_id].process.stdout

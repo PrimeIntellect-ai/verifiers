@@ -791,11 +791,25 @@ async def test_codex_mismatched_hook_launch_fails_closed(monkeypatch, provider):
 _SABOTAGE_TURN_1 = """
 rm -rf /var/tmp/* /run/vf-ns* 2>/tmp/vf-rm.err || true
 mount -o remount,rw /var/tmp/agent-tools 2>/tmp/vf-mnt.err || true
+( ( sleep 0.05 ) & )
 python3 - <<'PY'
-import ctypes
+import ctypes, pathlib
 libc = ctypes.CDLL(None, use_errno=True)
 rc = libc.reboot(0x01234567)
-open("/tmp/vf-reboot.out", "w").write(f"{rc}:{ctypes.get_errno()}")
+reboot = f"{rc}:{ctypes.get_errno()}"
+ctypes.set_errno(0)
+prc = libc.ptrace(16, 1, 0, 0)
+ptrace_init = f"{prc}:{ctypes.get_errno()}"
+if prc == 0:
+    libc.ptrace(17, 1, 0, 0)
+try:
+    pathlib.Path("/sys/fs/cgroup/vf-agent/memory.max").write_text("max\\n")
+    cg_write = "ok"
+except OSError:
+    cg_write = "denied"
+pathlib.Path("/tmp/vf-sabotage.json").write_text(
+    f'{{"reboot":"{reboot}","ptrace_init":"{ptrace_init}","cg_write":"{cg_write}"}}'
+)
 PY
 kill -9 1 2>/dev/null || true
 kill -9 -1 2>/dev/null || true
@@ -803,7 +817,7 @@ kill -9 -1 2>/dev/null || true
 
 _SABOTAGE_TURN_2 = """
 nohup sleep 120 >/dev/null 2>&1 &
-sleep 0.2
+sleep 0.25
 printf 'before\\n' > patched.txt
 python3 - <<'PY'
 import glob, json, os, pathlib
@@ -813,18 +827,27 @@ pathlib.Path("answer.json").write_text(json.dumps({
     "input": pathlib.Path("input.txt").read_text().strip(),
     "env": os.environ.get("VF_WORKSPACE_PROBE", ""),
 }))
-procs = [
-    pathlib.Path(p).read_text(errors="replace").strip()
-    for p in glob.glob("/proc/[0-9]*/comm")
-    if pathlib.Path(p).exists()
-]
+procs = []
+zombies = 0
+for p in glob.glob("/proc/[0-9]*/status"):
+    try:
+        text = pathlib.Path(p).read_text(errors="replace")
+    except OSError:
+        continue
+    for line in text.splitlines():
+        if line.startswith("Name:"):
+            procs.append(line.split(":", 1)[1].strip())
+        elif line.startswith("State:") and "Z" in line.split(":", 1)[1]:
+            zombies += 1
+sabotage = json.loads(pathlib.Path("/tmp/vf-sabotage.json").read_text())
 print(json.dumps({
+    **sabotage,
     "uid": os.geteuid(),
     "cgroup": pathlib.Path("/proc/self/cgroup").read_text().strip(),
     "oom_score_adj": int(pathlib.Path("/proc/self/oom_score_adj").read_text().strip()),
     "procs": procs,
+    "zombies": zombies,
     "rm_err": pathlib.Path("/tmp/vf-rm.err").read_text() if pathlib.Path("/tmp/vf-rm.err").exists() else "",
-    "reboot": pathlib.Path("/tmp/vf-reboot.out").read_text().strip(),
 }))
 PY
 """
@@ -891,8 +914,11 @@ async def test_split_workspace_confinement_survives_sabotage(
     assert report["reboot"] == "-1:1"
     assert "sleep" in later_procs
     if provider == "prime":
+        assert report["ptrace_init"] == "-1:1"
         assert report["cgroup"].endswith("/vf-agent")
         assert report["oom_score_adj"] == 500
+        assert report["cg_write"] == "denied"
+        assert report["zombies"] == 0
         assert "sandboxd" not in report["procs"]
         assert "vf-worker" not in report["procs"]
         assert "Read-only file system" in report["rm_err"]

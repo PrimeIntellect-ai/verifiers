@@ -12,7 +12,7 @@ use nix::sys::signal::{SigSet, Signal, killpg};
 use nix::sys::signalfd::{SfdFlags, SignalFd};
 use nix::sys::socket::{ControlMessageOwned, MsgFlags, recvmsg};
 use nix::sys::stat::{Mode, fchmod, fstat};
-use nix::unistd::{Pid, Whence, dup2, lseek, read, setsid, write};
+use nix::unistd::{Gid, Pid, Uid, Whence, chown, dup2, fchown, lseek, read, setsid, write};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::{HashMap, VecDeque};
@@ -257,25 +257,40 @@ fn spawn(
     launch: &Launch,
     files: &Files,
     signals: SigSet,
-    confine: bool,
+    confinement: Option<crate::confine::Confinement>,
 ) -> Result<(Child, Option<Terminal>)> {
-    let confinement = if confine {
-        Some(crate::confine::Confinement::prepare(&launch.cwd)?)
-    } else {
-        None
-    };
     let argv0 = launch.argv.first().context("empty workspace command")?;
     let mut cmd = Command::new(launch.executable.as_ref().unwrap_or(argv0));
-    cmd.arg0(argv0)
-        .args(&launch.argv[1..])
-        .current_dir(&launch.cwd);
+    cmd.arg0(argv0).args(&launch.argv[1..]);
+    if confinement.is_none() {
+        cmd.current_dir(&launch.cwd);
+    } else if let Some(creds) = confinement.as_ref().and_then(|c| c.creds())
+        && creds.switch_ids
+    {
+        let current_home = std::env::var("HOME").ok();
+        if matches!(current_home.as_deref(), None | Some("") | Some("/root"))
+            && let Some(home) = &creds.home
+        {
+            cmd.env("HOME", home);
+        }
+        if let Some(name) = &creds.name {
+            if matches!(std::env::var("USER").ok().as_deref(), None | Some("") | Some("root")) {
+                cmd.env("USER", name);
+            }
+            if matches!(
+                std::env::var("LOGNAME").ok().as_deref(),
+                None | Some("") | Some("root")
+            ) {
+                cmd.env("LOGNAME", name);
+            }
+        }
+    }
     // ExecutionConnection supplies a hex UUID and a numeric sequence outside
-    // the launch request. Keep the cleanup tag unambiguous for process reaping.
+    // the launch request. Parse into integers so only typed IDs reach `env`.
     if let Ok(marker) = std::env::var("VF_EXEC_ID") {
-        ensure!(
-            marker.len() == 32 && marker.bytes().all(|b| b.is_ascii_hexdigit()),
-            "invalid workspace execution marker"
-        );
+        ensure!(marker.len() == 32, "invalid workspace execution marker");
+        let marker_id =
+            u128::from_str_radix(&marker, 16).context("invalid workspace execution marker")?;
         let seq = std::env::var("VF_EXEC_SEQ")
             .ok()
             .filter(|s| !s.is_empty())
@@ -284,9 +299,9 @@ fn spawn(
             .context("invalid workspace execution sequence")?;
         cmd.env_remove("VF_EXEC_SEQ");
         let value = match (launch.keep_detached, seq) {
-            (true, Some(seq)) => format!("{marker}:{seq}"),
-            (true, None) => format!("{marker}:{}", nix::unistd::getpid()),
-            (false, _) => marker,
+            (true, Some(seq)) => format!("{marker_id:032x}:{seq}"),
+            (true, None) => format!("{marker_id:032x}:{}", nix::unistd::getpid()),
+            (false, _) => format!("{marker_id:032x}"),
         };
         cmd.env("VF_EXEC_ID", value);
     }
@@ -300,6 +315,18 @@ fn spawn(
         }
         let pty = openpty(Some(&winsize(size)), None)?;
         fcntl(&pty.master, F_SETFD(FdFlag::FD_CLOEXEC))?;
+        if let Some(creds) = confinement.as_ref().and_then(|c| c.creds())
+            && creds.switch_ids
+            && unsafe { libc::geteuid() } == 0
+        {
+            let _ = fchown(
+                &pty.slave,
+                Some(Uid::from_raw(creds.uid)),
+                Some(Gid::from_raw(creds.tty_gid)),
+            );
+            let mode = if creds.tty_gid != creds.gid { 0o620 } else { 0o600 };
+            let _ = fchmod(&pty.slave, Mode::from_bits_truncate(mode));
+        }
         Some(pty)
     } else {
         None
@@ -660,7 +687,7 @@ fn execute(
     files: &Files,
     requests: &mut StdinLock<'_>,
     signals: SigSet,
-    confine: bool,
+    confinement: Option<crate::confine::Confinement>,
 ) -> Result<(Option<i32>, Vec<Value>, bool)> {
     let dir = launch
         .output_dir
@@ -679,7 +706,7 @@ fn execute(
     let flags = SfdFlags::SFD_CLOEXEC | SfdFlags::SFD_NONBLOCK;
     let stop = SignalFd::with_flags(&cancel, flags)?;
     let child_events = SignalFd::with_flags(&Signal::SIGCHLD.into(), flags)?;
-    let (mut child, terminal) = spawn(launch, files, signals, confine)?;
+    let (mut child, terminal) = spawn(launch, files, signals, confinement)?;
     let result = relay(
         &mut child,
         terminal,
@@ -701,7 +728,8 @@ fn execute(
     Ok((status, events, cancelled))
 }
 
-pub fn run(confine: bool) -> Result<()> {
+pub fn run(confine: bool, user: Option<&str>) -> Result<()> {
+    let creds = user.map(crate::confine::resolve_user).transpose()?;
     let mut requests = io::stdin().lock();
     let mut line = String::new();
     requests.by_ref().take(LIMIT as u64).read_line(&mut line)?;
@@ -711,12 +739,27 @@ pub fn run(confine: bool) -> Result<()> {
     }
     let launch: Launch = serde_json::from_str(&line)?;
     let files = inputs(&launch, &mut requests)?;
+    let confinement = if confine || creds.is_some() {
+        Some(crate::confine::Confinement::prepare(&launch.cwd, creds.clone())?)
+    } else {
+        None
+    };
     let signals = Signal::SIGTERM | Signal::SIGHUP | Signal::SIGCHLD;
     signals.thread_block()?;
     if let Some(path) = &launch.output_dir {
         fs::DirBuilder::new().mode(0o700).create(path)?;
+        if let Some(c) = &creds
+            && c.switch_ids
+            && unsafe { libc::geteuid() } == 0
+        {
+            chown(
+                path,
+                Some(Uid::from_raw(c.uid)),
+                Some(Gid::from_raw(c.gid)),
+            )?;
+        }
     }
-    let result = execute(&launch, &files, &mut requests, signals, confine);
+    let result = execute(&launch, &files, &mut requests, signals, confinement);
     if let Some(path) = &launch.output_dir {
         let _ = fs::remove_dir_all(path);
     }

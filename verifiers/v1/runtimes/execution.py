@@ -229,13 +229,25 @@ class ExecutionConnection:
             self.worker = await workspace_worker(self.runtime)
         return self.worker
 
-    async def _spawn(self, argv: list[str], *, seq: int = 0) -> RuntimeProcess:
+    def _target_user(self) -> str | None:
+        user = self.runtime.user or getattr(self.runtime.backend, "_image_user", None)
+        if user in (None, "", "0", "0:0", "root", "root:root"):
+            return None
+        return user
+
+    async def _spawn(
+        self, argv: list[str], *, seq: int = 0, as_root: bool = False
+    ) -> RuntimeProcess:
         self._marker = self._marker or uuid.uuid4().hex
         env = {"VF_EXEC_ID": self._marker}
         if seq > 0:
             env["VF_EXEC_SEQ"] = str(seq)
+        target = self.runtime
+        if as_root and target.backend.SUPPORTS_USER_SWITCHING:
+            env = target.process_env(env)
+            target = target.with_user("0" if target.type == "docker" else None)
         try:
-            return await self.runtime.exec(argv, env)
+            return await target.exec(argv, env)
         except SandboxError:
             cache = getattr(self.runtime.backend, "cache", None)
             if (
@@ -248,7 +260,7 @@ class ExecutionConnection:
             from verifiers.v1.runtimes.worker_install import workspace_worker
 
             self.worker = await workspace_worker(self.runtime, refresh=True)
-            return await self.runtime.exec([self.worker, *argv[1:]], env)
+            return await target.exec([self.worker, *argv[1:]], env)
 
     def _mutate(self, operation: Coroutine[Any, Any, dict]) -> asyncio.Task[dict]:
         """Finish launches and relay writes before detaching the streams."""
@@ -353,7 +365,7 @@ class ExecutionConnection:
         self._attached.set()
 
     def _start_worker(
-        self, process_id: str, kind: str, argv: list[str]
+        self, process_id: str, kind: str, argv: list[str], *, as_root: bool = False
     ) -> asyncio.Task[dict]:
         async def start() -> dict:
             async with self._open_lock:
@@ -368,7 +380,7 @@ class ExecutionConnection:
                         self._next_seq += 1
                         seq = self._next_seq
                         self._unfinished.add(seq)
-                    process = await self._spawn(argv, seq=seq)
+                    process = await self._spawn(argv, seq=seq, as_root=as_root)
                     done_cb = (
                         (lambda s=seq: self._unfinished.discard(s)) if seq > 0 else None
                     )
@@ -399,9 +411,14 @@ class ExecutionConnection:
         if self.worker is None:
             raise HarnessError("split execution is not enabled for this session")
         argv = [self.worker, "exec"]
+        as_root = False
         if self.runtime.type != "subprocess":
             argv.append("--confine")
-        return self._start_worker(process_id, "process", argv)
+            user = self._target_user()
+            if user is not None and self.runtime.backend.SUPPORTS_USER_SWITCHING:
+                argv.extend(["--user", user])
+                as_root = True
+        return self._start_worker(process_id, "process", argv, as_root=as_root)
 
     async def _release(self, process_id: str) -> dict:
         # A native launch is short lived. Drop its replay window but remember
@@ -480,7 +497,10 @@ class ExecutionConnection:
 
     async def _cleanup(self, argv: list[str]) -> None:
         try:
-            result = await run_control(self.runtime.with_env({}), argv)
+            target = self.runtime.with_env({})
+            if target.type != "subprocess" and target.backend.SUPPORTS_USER_SWITCHING:
+                target = target.with_user("0" if target.type == "docker" else None)
+            result = await run_control(target, argv)
             if result.exit_code:
                 logger.warning(
                     "Worker cleanup failed: %s", clip(result.stderr or result.stdout)

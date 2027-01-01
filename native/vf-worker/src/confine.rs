@@ -31,7 +31,8 @@ const MIN_HEADROOM_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_HEADROOM_BYTES: u64 = 1024 * 1024 * 1024;
 const MIN_AGENT_MEMORY_BYTES: u64 = 256 * 1024 * 1024;
 
-// Linux capability constants from <linux/capability.h> and <sys/prctl.h>.
+// Linux capability and prctl constants from <linux/capability.h> and <sys/prctl.h>.
+const PR_SET_DUMPABLE: libc::c_int = 4;
 const PR_CAPBSET_DROP: libc::c_int = 24;
 const PR_CAP_AMBIENT: libc::c_int = 47;
 const PR_CAP_AMBIENT_CLEAR_ALL: libc::c_ulong = 4;
@@ -40,18 +41,22 @@ const LINUX_CAPABILITY_VERSION_3: u32 = 0x2008_0522;
 const CAP_LINUX_IMMUTABLE: u32 = 9;
 const CAP_SYS_MODULE: u32 = 16;
 const CAP_SYS_RAWIO: u32 = 17;
+const CAP_SYS_PTRACE: u32 = 19;
 const CAP_SYS_ADMIN: u32 = 21;
 const CAP_SYS_BOOT: u32 = 22;
 const CAP_SYS_TIME: u32 = 25;
 
-const DROPPED_CAPS: [u32; 6] = [
+const DROPPED_CAPS: [u32; 7] = [
     CAP_LINUX_IMMUTABLE,
     CAP_SYS_MODULE,
     CAP_SYS_RAWIO,
+    CAP_SYS_PTRACE,
     CAP_SYS_ADMIN,
     CAP_SYS_BOOT,
     CAP_SYS_TIME,
 ];
+
+extern "C" fn reap_sigchld(_: libc::c_int) {}
 
 #[repr(C)]
 struct CapUserHeader {
@@ -383,6 +388,17 @@ pub fn run_ns_init(ready_fd: RawFd, state_dir: &str) -> Result<()> {
                 None,
             )?;
             bind_readonly(Path::new(TOOLS_DIR))?;
+            bind_readonly(Path::new(CGROUP_ROOT))?;
+            if let Ok(mountinfo) = fs::read_to_string("/proc/self/mountinfo") {
+                let prefix = format!("{CGROUP_ROOT}/");
+                for line in mountinfo.lines() {
+                    if let Some(mp) = line.split_whitespace().nth(4)
+                        && mp.starts_with(&prefix)
+                    {
+                        let _ = bind_readonly(Path::new(mp));
+                    }
+                }
+            }
             let state = Path::new(state_dir);
             if state.is_dir() {
                 let _ = mount_c(
@@ -409,6 +425,22 @@ pub fn run_ns_init(ready_fd: RawFd, state_dir: &str) -> Result<()> {
             let _ = write(&inner_w, format!("err:{err:#}\n").as_bytes());
             std::process::exit(1);
         }
+        unsafe {
+            let _ = libc::prctl(libc::PR_SET_NAME, c"vf-ns-init".as_ptr(), 0, 0, 0);
+            let _ = libc::prctl(PR_SET_DUMPABLE, 0, 0, 0, 0);
+            let _ = drop_all_caps();
+        }
+        let mut sigchld: libc::sigset_t = unsafe { std::mem::zeroed() };
+        unsafe {
+            libc::sigemptyset(&mut sigchld);
+            libc::sigaddset(&mut sigchld, libc::SIGCHLD);
+            let mut sa: libc::sigaction = std::mem::zeroed();
+            sa.sa_sigaction = reap_sigchld as *const () as libc::sighandler_t;
+            sa.sa_mask = sigchld;
+            sa.sa_flags = libc::SA_RESTART | libc::SA_NOCLDSTOP;
+            libc::sigaction(libc::SIGCHLD, &sa, std::ptr::null_mut());
+            libc::pthread_sigmask(libc::SIG_BLOCK, &sigchld, std::ptr::null_mut());
+        }
         let _ = write(&inner_w, b"ok\n");
         drop(inner_w);
         // PID 1 of the child PID namespace: reap adopted orphans forever.
@@ -416,7 +448,8 @@ pub fn run_ns_init(ready_fd: RawFd, state_dir: &str) -> Result<()> {
             let mut status = 0;
             let waited = unsafe { libc::waitpid(-1, &mut status, 0) };
             if waited < 0 && Errno::last() == Errno::ECHILD {
-                unsafe { libc::pause() };
+                let mut signal = 0;
+                unsafe { libc::sigwait(&sigchld, &mut signal) };
             }
         }
     }
@@ -443,16 +476,156 @@ pub fn setup() -> Result<()> {
     Ok(())
 }
 
+#[derive(Clone, Debug)]
+pub struct UserCreds {
+    pub uid: libc::uid_t,
+    pub gid: libc::gid_t,
+    pub tty_gid: libc::gid_t,
+    pub groups: Vec<libc::gid_t>,
+    pub name: Option<String>,
+    pub home: Option<String>,
+    pub switch_ids: bool,
+}
+
+pub fn resolve_user(spec: &str) -> Result<UserCreds> {
+    let spec = spec.trim();
+    ensure!(!spec.is_empty(), "empty workspace user specification");
+    let (user_part, group_part) = match spec.split_once(':') {
+        Some((u, g)) => (u, Some(g).filter(|s| !s.is_empty())),
+        None => (spec, None),
+    };
+    ensure!(!user_part.is_empty(), "missing user in specification: {spec}");
+
+    let passwd = fs::read_to_string("/etc/passwd").unwrap_or_default();
+    let group_db = fs::read_to_string("/etc/group").unwrap_or_default();
+
+    let mut tty_gid = None;
+    let mut parsed_groups: Vec<(&str, libc::gid_t, &str)> = Vec::new();
+    for line in group_db.lines() {
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let mut fields = line.splitn(4, ':');
+        let (Some(gname), Some(_), Some(gid_str), Some(members)) =
+            (fields.next(), fields.next(), fields.next(), fields.next())
+        else {
+            continue;
+        };
+        if let Ok(gid) = gid_str.parse::<libc::gid_t>() {
+            if gname == "tty" && tty_gid.is_none() {
+                tty_gid = Some(gid);
+            }
+            parsed_groups.push((gname, gid, members));
+        }
+    }
+
+    let numeric_uid = user_part
+        .bytes()
+        .all(|b| b.is_ascii_digit())
+        .then(|| user_part.parse::<libc::uid_t>())
+        .transpose()
+        .context("invalid numeric workspace uid")?;
+
+    let mut matched: Option<(String, libc::uid_t, libc::gid_t, String)> = None;
+    for line in passwd.lines() {
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let mut fields = line.splitn(7, ':');
+        let (Some(uname), Some(_), Some(uid_str), Some(gid_str), Some(_), Some(home)) = (
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+        ) else {
+            continue;
+        };
+        let (Ok(uid), Ok(gid)) = (uid_str.parse::<libc::uid_t>(), gid_str.parse::<libc::gid_t>())
+        else {
+            continue;
+        };
+        let hit = match numeric_uid {
+            Some(target_uid) => uid == target_uid,
+            None => uname == user_part,
+        };
+        if hit {
+            matched = Some((uname.to_owned(), uid, gid, home.to_owned()));
+            break;
+        }
+    }
+
+    let (uid, default_gid, name, home) = match (numeric_uid, matched) {
+        (_, Some((uname, uid, gid, home))) => (
+            uid,
+            gid,
+            Some(uname),
+            (!home.is_empty()).then_some(home),
+        ),
+        (Some(uid), None) => (uid, 0, None, None),
+        (None, None) => bail!("unknown workspace user: {user_part}"),
+    };
+
+    let (gid, groups) = if let Some(gpart) = group_part {
+        let explicit_gid = if gpart.bytes().all(|b| b.is_ascii_digit()) {
+            gpart
+                .parse::<libc::gid_t>()
+                .context("invalid numeric workspace gid")?
+        } else {
+            parsed_groups
+                .iter()
+                .find(|(gname, _, _)| *gname == gpart)
+                .map(|(_, gid, _)| *gid)
+                .ok_or_else(|| anyhow!("unknown workspace group: {gpart}"))?
+        };
+        (explicit_gid, vec![explicit_gid])
+    } else {
+        let mut gids = vec![default_gid];
+        if let Some(uname) = name.as_deref() {
+            for (_, ggid, members) in &parsed_groups {
+                if !gids.contains(ggid)
+                    && members
+                        .split(',')
+                        .map(str::trim)
+                        .any(|member| !member.is_empty() && member == uname)
+                {
+                    gids.push(*ggid);
+                }
+            }
+        }
+        (default_gid, gids)
+    };
+
+    Ok(UserCreds {
+        uid,
+        gid,
+        tty_gid: tty_gid.unwrap_or(gid),
+        groups,
+        name,
+        home,
+        switch_ids: uid != 0 || gid != 0 || group_part.is_some(),
+    })
+}
+
 pub struct Confinement {
     cgroup_procs: Option<OwnedFd>,
     _pid_ns: Option<OwnedFd>,
     mnt_ns: Option<OwnedFd>,
+    creds: Option<UserCreds>,
     cwd: CString,
 }
 
 impl Confinement {
-    pub fn prepare(cwd: &Path) -> Result<Self> {
+    pub fn prepare(cwd: &Path, creds: Option<UserCreds>) -> Result<Self> {
         protect_self();
+        if let Some(c) = &creds
+            && c.switch_ids
+            && unsafe { libc::geteuid() } != 0
+            && (unsafe { libc::geteuid() } != c.uid || unsafe { libc::getegid() } != c.gid)
+        {
+            bail!("switching to workspace user {} requires root worker", c.uid);
+        }
         if unsafe { libc::geteuid() } == 0 && !Path::new(AGENT_CGROUP).is_dir() {
             let _ = setup_cgroup();
         }
@@ -477,8 +650,13 @@ impl Confinement {
             cgroup_procs,
             _pid_ns: pid_ns,
             mnt_ns,
+            creds,
             cwd,
         })
+    }
+
+    pub fn creds(&self) -> Option<&UserCreds> {
+        self.creds.as_ref()
     }
 
     /// Async-signal-safe confinement steps executed in the child between `fork` and `exec`.
@@ -498,17 +676,45 @@ impl Confinement {
             };
             unsafe { libc::close(oom_fd) };
         }
-        if let Some(mnt) = &self.mnt_ns {
-            if unsafe { libc::setns(mnt.as_raw_fd(), libc::CLONE_NEWNS) } < 0 {
-                return Err(io::Error::last_os_error());
-            }
-            if unsafe { libc::chdir(self.cwd.as_ptr()) } < 0 {
-                return Err(io::Error::last_os_error());
-            }
+        if let Some(mnt) = &self.mnt_ns
+            && unsafe { libc::setns(mnt.as_raw_fd(), libc::CLONE_NEWNS) } < 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        if unsafe { libc::geteuid() } == 0 {
             unsafe { drop_dangerous_caps()? };
+            if let Some(creds) = &self.creds
+                && creds.switch_ids
+            {
+                if unsafe { libc::setgroups(creds.groups.len() as _, creds.groups.as_ptr()) } < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                if unsafe { libc::setresgid(creds.gid, creds.gid, creds.gid) } < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                if unsafe { libc::setresuid(creds.uid, creds.uid, creds.uid) } < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+            }
+        }
+        if unsafe { libc::chdir(self.cwd.as_ptr()) } < 0 {
+            return Err(io::Error::last_os_error());
         }
         Ok(())
     }
+}
+
+unsafe fn drop_all_caps() -> io::Result<()> {
+    let _ = unsafe { libc::prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_CLEAR_ALL, 0, 0, 0) };
+    let hdr = CapUserHeader {
+        version: LINUX_CAPABILITY_VERSION_3,
+        pid: 0,
+    };
+    let data = [CapUserData::default(); 2];
+    if unsafe { libc::syscall(libc::SYS_capset, &hdr, data.as_ptr()) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 unsafe fn drop_dangerous_caps() -> io::Result<()> {

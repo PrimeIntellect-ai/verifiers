@@ -727,7 +727,9 @@ async def _build_daemon_session(
         task=TraceTask.from_task(task),
         state=state_cls(type(task)).model_validate(boot.get("state", {})),
         agent=AgentInfo(
-            config=AgentConfig(model=boot["model"], harness=harness.config)
+            config=AgentConfig(model=boot["model"]).model_copy(
+                update={"harness": harness.config}
+            )
         ),
     )
     fs_worker = ws_info["fs_worker"]

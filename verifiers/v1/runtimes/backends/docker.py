@@ -224,6 +224,7 @@ class DockerBackend(RuntimeBackend[DockerRuntimeInfo]):
         self._container: str | None = None  # our `--name` (used for exec/rm)
         self._service_url: str | None = None
         self._image_env: dict[str, str] = {}
+        self._image_user: str | None = None
         self._stopped = False
         self._proxy: EgressProxy | None = None
         self._cut = False
@@ -288,6 +289,7 @@ class DockerBackend(RuntimeBackend[DockerRuntimeInfo]):
         info = json.loads(await _checked("Container inspection failed", *args))
         if section == "Config":
             self._image_env = dict(entry.split("=", 1) for entry in info["Env"] or [])
+            self._image_user = (info.get("User") or "").strip() or None
             # Compose determines its actual image and working directory. Owned
             # containers honor the configured override before the image default.
             if self.info.borrowed:
