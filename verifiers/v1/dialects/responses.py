@@ -26,8 +26,8 @@ from verifiers.v1.dialects.base import (
     RequestFilter,
     StreamParser,
     append_user_notice,
+    openai_error,
     openai_error_status,
-    openai_stream_error,
     provider_domains,
     terminal_sse_payload,
 )
@@ -336,7 +336,7 @@ class ResponsesStreamParser(StreamParser):
         # A bare error can end the stream without a response.failed event.
         event = terminal_sse_payload(raw, _STREAM_MARKERS)
         if event.get("type") == "error":
-            raise openai_stream_error(event.get("error") or event)
+            raise openai_error(event.get("error") or event, streaming=True)
         if event.get("type") in FINAL_EVENTS:
             self.response = event["response"]
             self.done = True

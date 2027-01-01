@@ -268,12 +268,13 @@ def openai_error_status(error: object) -> int:
     return 502
 
 
-def openai_stream_error(error: object) -> ProviderError:
+def openai_error(error: object, *, streaming: bool) -> ProviderError:
     message = error
     if isinstance(error, dict):
         message = error.get("message") or error.get("detail") or error.get("code")
+    source = "stream" if streaming else "response"
     return ProviderError(
-        f"upstream stream failed: {message or 'unknown error'}",
+        f"upstream {source} failed: {message or 'unknown error'}",
         status_code=openai_error_status(error),
     )
 
