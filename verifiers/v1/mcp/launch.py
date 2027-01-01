@@ -233,15 +233,13 @@ def _dist_name(filename: str, data: bytes) -> str | None:
 
 
 def _run_package_build(
-    command: list[str], src: Path
+    command: list[str], src: Path, *, cwd: Path | None = None
 ) -> subprocess.CompletedProcess[str]:
     try:
-        # Run from the source root so uv discovers this project's workspace,
-        # uv.toml, indexes, constraints, and Python configuration rather than
-        # inheriting configuration from the launcher's working directory.
+        # Source builds need the project's own uv configuration and workspace.
         return subprocess.run(
             command,
-            cwd=src,
+            cwd=cwd or src,
             capture_output=True,
             text=True,
             check=False,
@@ -319,7 +317,8 @@ def _build_package(src: Path) -> tuple[str, bytes]:
                 str(out),
                 str(package),
             ]
-            result = _run_package_build(command, src)
+            # uv refuses to run inside its cache, where the installed wheel may live.
+            result = _run_package_build(command, src, cwd=out)
         else:
             # Prefer a platform-independent pure-Python wheel so target VMs skip PEP 517
             # build-backend downloads; fall back to an sdist for platform-specific builds
