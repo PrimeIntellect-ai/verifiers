@@ -1,6 +1,7 @@
 """Runtime provider configs and the execution-time network policy they share."""
 
 from fnmatch import fnmatchcase
+from functools import cache
 from glob import has_magic
 from itertools import product
 from pathlib import PurePosixPath
@@ -57,8 +58,12 @@ def validate_mounts(mounts: dict[str, Mount]) -> dict[str, Mount]:
 
 def intersect_network_hosts(left: str, right: str) -> str:
     """Return the narrower host pattern, rejecting unprovable glob overlaps."""
+    if left == right:
+        return left
+    if not has_magic(left) and not has_magic(right):
+        return ""
     for parent, child in ((left, right), (right, left)):
-        if parent in ("*", child):
+        if parent == "*":
             return child
         # Matching a pattern as text proves containment only for domain suffixes.
         if has_magic(child) and not (
@@ -119,29 +124,35 @@ class NetworkPolicyConfig(BaseConfig):
         if "*" in allow:
             allow = self.allow
         elif "*" not in self.allow:
+            # Parse a rule at its first comparison, preserving errors and exact matches.
+            @cache
+            def parse(rule: str) -> tuple[str, str, int | None] | None:
+                url, host, port = parse_network_rule(rule)
+                # Bare paths can be provider-specific CIDRs, not URL paths to discard.
+                if not url.hostname or (url.path and not url.scheme):
+                    return None
+                return url.scheme, host, port
+
             intersection = []
-            for left, right in product(allow, self.allow):
+            for left, right in product(dict.fromkeys(allow), dict.fromkeys(self.allow)):
                 if left == right:
                     intersection.append(left)
                     continue
-                a, a_host, a_port = parse_network_rule(left)
-                b, b_host, b_port = parse_network_rule(right)
-                # Bare paths can be provider-specific CIDRs, not URL paths to discard.
-                if any(
-                    not url.hostname or (url.path and not url.scheme) for url in (a, b)
-                ):
+                a, b = parse(left), parse(right)
+                if a is None or b is None:
                     raise ValueError(
                         f"cannot intersect network rules {left!r} and {right!r}"
                     )
-                if (
-                    len({a.scheme, b.scheme} - {""}) > 1
-                    or len({a_port, b_port} - {None}) > 1
+                a_scheme, a_host, a_port = a
+                b_scheme, b_host, b_port = b
+                if (a_scheme and b_scheme and a_scheme != b_scheme) or (
+                    a_port is not None and b_port is not None and a_port != b_port
                 ):
                     continue
                 host = intersect_network_hosts(a_host, b_host)
                 if not host:
                     continue
-                scheme = a.scheme or b.scheme
+                scheme = a_scheme or b_scheme
                 port = a_port if a_port is not None else b_port
                 authority = f"[{host}]" if ":" in host else host
                 if port is not None:

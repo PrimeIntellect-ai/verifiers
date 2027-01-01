@@ -430,10 +430,7 @@ class ChatDialect(Dialect[ChatCompletion]):
         request_filter = ChatRequestFilter(policy)
         capabilities = request_filter.capabilities
 
-        if mediated.pop("web_search_options", None) is not None:
-            capabilities.append("web_search_options")
-        if mediated.pop("plugins", None) is not None:
-            capabilities.append("plugins")
+        request_filter.remove_fields(mediated, "web_search_options", "plugins")
 
         audio = mediated.get("audio")
         voice = audio.get("voice") if isinstance(audio, dict) else None
@@ -447,9 +444,7 @@ class ChatDialect(Dialect[ChatCompletion]):
                 ] or ["text"]
 
         raw_tools = mediated.get("tools")
-        tools = request_filter.tools(raw_tools)
-        if "tools" in mediated:
-            mediated["tools"] = tools
+        tools = request_filter.filter_tools(mediated)
 
         choice = mediated.get("tool_choice")
         valid_choice = choice is None or (

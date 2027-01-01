@@ -497,9 +497,7 @@ class AnthropicDialect(Dialect[AnthropicMessage]):
                 f"messages[{message_index}].content",
             )
 
-        tools = request_filter.tools(mediated.get("tools"))
-        if "tools" in mediated:
-            mediated["tools"] = tools
+        tools = request_filter.filter_tools(mediated)
 
         choice = mediated.get("tool_choice")
         valid_choice = choice is None
