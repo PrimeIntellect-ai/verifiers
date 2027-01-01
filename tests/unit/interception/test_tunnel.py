@@ -1,6 +1,6 @@
 """A prime tunnel is kept serving by the SDK through the service's health route. A tunnel
 that can never work again retires its server: the pools skip it, its rollouts that reach
-it through a relay move to a new tunnel, and the others fail."""
+it through a harness session move to a new tunnel, and the others fail."""
 
 import asyncio
 import logging
@@ -13,6 +13,7 @@ from prime_tunnel import TunnelClient, TunnelGoneError, TunnelTimeoutError
 
 from verifiers.v1.configs.interception import (
     InterceptionServerConfig,
+    PrimeTunnelConfig,
     StaticInterceptionPoolConfig,
 )
 from verifiers.v1.errors import TunnelError
@@ -56,7 +57,7 @@ def tunnel(monkeypatch):
     monkeypatch.setattr(prime, "ensure_prime_auth", lambda: None)
     monkeypatch.setattr(prime, "tunnel_limiter", unlimited)
     monkeypatch.setattr("prime_tunnel.Tunnel", FakeClient)
-    return prime.PrimeTunnel()
+    return prime.PrimeTunnel(PrimeTunnelConfig())
 
 
 async def test_held_tunnel_is_kept_serving_and_stopped_on_exit(tunnel):
@@ -81,7 +82,7 @@ def starts(tunnel, monkeypatch):
         pass
 
     monkeypatch.setattr(FakeClient, "start", start)
-    monkeypatch.setattr("tenacity.asyncio._portable_async_sleep", no_wait)
+    monkeypatch.setattr(asyncio, "sleep", no_wait)
     return state
 
 
@@ -91,7 +92,7 @@ def starts(tunnel, monkeypatch):
         # The service may still create the tunnel, and nobody would know its ID.
         (httpx.ReadTimeout, 1),
         # The request never reached the service.
-        (httpx.ConnectTimeout, 4),
+        (httpx.ConnectTimeout, 8),
     ],
 )
 async def test_create_request_is_retried_only_if_it_was_never_sent(
@@ -117,7 +118,7 @@ async def test_frpc_that_was_slow_to_connect_is_retried(tunnel, starts):
     with pytest.raises(TunnelError, match="connection timed out"):
         async with tunnel.expose(1234):
             pass
-    assert starts.count == 4
+    assert starts.count == 8
 
 
 async def test_gone_tunnel_reports_once_and_is_still_stopped_on_exit(

@@ -26,31 +26,37 @@ class BindMount(BaseConfig):
 Mount = TypeVar("Mount", bound=BaseConfig)
 
 
+def mount_target(target: str) -> PurePosixPath:
+    """Normalize a guest mount and keep runtime files outside it."""
+    path = PurePosixPath("/" + target.lstrip("/"))
+    if (
+        not target.startswith("/")
+        or path == PurePosixPath("/")
+        or ".." in path.parts
+        or "\x00" in target
+    ):
+        raise ValueError(
+            f"mount target {target!r} must be an absolute path below '/' with no '..' or NUL"
+        )
+    if any(
+        path.is_relative_to(reserved) or reserved.is_relative_to(path)
+        for reserved in (PurePosixPath("/tmp"), PurePosixPath("/var/tmp"))
+    ):
+        raise ValueError(
+            "/tmp and /var/tmp are reserved for runtime and artifact staging"
+        )
+    return path
+
+
 def validate_mounts(mounts: dict[str, Mount]) -> dict[str, Mount]:
     """Normalize disjoint guest mount targets without covering runtime staging."""
     paths: dict[PurePosixPath, Mount] = {}
     for target, mount in mounts.items():
-        path = PurePosixPath("/" + target.lstrip("/"))
-        if (
-            not target.startswith("/")
-            or path == PurePosixPath("/")
-            or ".." in path.parts
-            or "\x00" in target
-        ):
-            raise ValueError(
-                f"mount target {target!r} must be an absolute path below '/' with no '..' or NUL"
-            )
+        path = mount_target(target)
         if any(
             path.is_relative_to(other) or other.is_relative_to(path) for other in paths
         ):
             raise ValueError(f"mount target {target!r} overlaps another mount")
-        if any(
-            path.is_relative_to(reserved) or reserved.is_relative_to(path)
-            for reserved in (PurePosixPath("/tmp"), PurePosixPath("/var/tmp"))
-        ):
-            raise ValueError(
-                "/tmp and /var/tmp are reserved for runtime and artifact staging"
-            )
         paths[path] = mount
     return {str(path): mount for path, mount in paths.items()}
 
@@ -92,7 +98,9 @@ class NetworkPolicyConfig(BaseConfig):
             # Empty allowlists and wildcard blocks both mean framework-only access.
             self.allow = []
             self.block = ["*"]
-        elif self.allow != ["*"] and self.block:
+        elif "*" in self.allow:
+            self.allow = ["*"]
+        elif self.block:
             raise ValueError(
                 "non-empty concrete allow and block egress lists are mutually exclusive"
             )
@@ -158,6 +166,8 @@ class SubprocessConfig(BaseConfig):
 
 class DockerConfig(NetworkPolicyConfig):
     type: Literal["docker"] = "docker"
+    trust_workspace_files: bool = False
+    """Let third-party file tools open a shared volume. Only enable for trusted tasks."""
     image: str = "python:3.11-slim"
     workdir: str | None = None
     """Working directory override; None uses the task's workdir, the image's WORKDIR, or /app."""
@@ -165,7 +175,8 @@ class DockerConfig(NetworkPolicyConfig):
     cpu: float | None = None
     """Pin the container to this many CPU cores. None = unlimited."""
     memory: float | None = None
-    """Hard memory limit in GB. None = unlimited."""
+    """Workspace hard limit in GiB. Agent workspaces without a runtime, task or
+    Compose limit get 2 GiB. The harness reserves another 4 GiB."""
     gpu: str | None = None
     """GPU spec, e.g. "A100" or "2". Docker exposes that many GPUs (needs the nvidia
     container toolkit) and checks requested types with nvidia-smi. None = none."""

@@ -3,7 +3,7 @@
 import asyncio
 import inspect
 import math
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Mapping
 from typing import Any, TypeVar, get_origin, get_type_hints, overload
 
 F = TypeVar("F", bound=Callable[..., Any])
@@ -60,6 +60,22 @@ def unseed(scores: dict[str, Any], name: str) -> None:
     its result's keys, not its function name."""
     if scores.get(name) is None:
         scores.pop(name, None)
+
+
+async def score_metrics(
+    metrics: list[Callable[..., Any]], available: dict[str, Any]
+) -> None:
+    """Task and harness metrics accept the same scalar or named results."""
+    trace = available["trace"]
+    names = [getattr(fn, "__name__", type(fn).__name__) for fn in metrics]
+    seed(trace.metrics, names)
+    results = await invoke_all(metrics, available)
+    for name, result in zip(names, results, strict=True):
+        if isinstance(result, Mapping):
+            unseed(trace.metrics, name)
+            trace.record_metrics(result)
+        else:
+            trace.record_metric(name, result)
 
 
 def mark(attr: str, **extra: Any) -> Callable[[F], F]:

@@ -109,14 +109,8 @@ async def run_submission(
         # The execution image is trusted; submitted bytes are inert until all
         # provisioning and privilege checks have completed.
         child = runtime.with_user(user)
-        identity = await child.run(["sh", "-c", "id -u; id -g"], {})
-        ids = identity.stdout.split()
-        if (
-            identity.exit_code
-            or len(ids) != 2
-            or not all(value.isdigit() for value in ids)
-            or int(ids[0]) == 0
-        ):
+        uid, gid = await child.user_ids()
+        if uid == 0:
             raise SandboxError("submission user must resolve to a non-root account")
         prepared = await runtime.run(
             [
@@ -124,7 +118,8 @@ async def run_submission(
                 "-c",
                 'mkdir -p /submission && chown "$1:$2" /submission && chmod 700 /submission',
                 "submission",
-                *ids,
+                str(uid),
+                str(gid),
             ],
             {},
         )

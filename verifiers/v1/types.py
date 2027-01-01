@@ -152,6 +152,8 @@ class ToolMessage(BaseModel):
     content: MessageContent
     name: str | None = None
     """Needed by templates such as Harmony when bridge tails omit the issuing call."""
+    is_error: bool | None = Field(default=None, exclude=True)
+    """Execution status for replacing a native permission refusal on the wire."""
 
 
 Message = Annotated[

@@ -1,5 +1,5 @@
 from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 from typing import Annotated
 
 from pydantic import Field
@@ -28,10 +28,12 @@ from verifiers.v1.runtimes.base import (
     Program,
     ProgramResult,
     RuntimeBackend,
+    RuntimeLoss,
     RuntimeProcess,
     Snapshot,
     register,
 )
+from verifiers.v1.runtimes.docker_memory import reserve_service, reserve_workspace
 from verifiers.v1.runtimes.runtime import Runtime
 
 RuntimeInfo = Annotated[
@@ -62,18 +64,27 @@ async def provision_backend(
     config: RuntimeConfig,
     name: str | None = None,
     env: dict[str, str] | None = None,
+    *,
+    workspace: bool = False,
+    memory_label: str | None = None,
 ) -> AsyncIterator[RuntimeBackend]:
     """Provision a box from `config` and tear it down on exit.
 
-    `start()` sits inside the `try`: a failed start may already hold a paid sandbox, so
-    it has to reach `stop()` (which is safe on a partially-started runtime)."""
+    Register `stop()` before `start()`: a failed start may already hold a paid sandbox."""
     backend = make_backend(config, name)
-    backend.env = dict(env or {})
-    try:
+    async with AsyncExitStack() as stack:
+        if isinstance(backend, DockerBackend):
+            if workspace:
+                await stack.enter_async_context(reserve_workspace(backend))
+                backend.ensure_workspace_volume()
+            else:
+                await stack.enter_async_context(
+                    reserve_service(backend, label=memory_label)
+                )
+        backend.env = dict(env or {})
+        stack.push_async_callback(backend.stop)
         await backend.start()
         yield backend
-    finally:
-        await backend.stop()
 
 
 @asynccontextmanager
@@ -83,7 +94,7 @@ async def provision_runtime(
     env: dict[str, str] | None = None,
 ) -> AsyncIterator[Runtime]:
     """Lend an execution view; the context owns provisioning and cleanup."""
-    async with provision_backend(config, name, env) as backend:
+    async with provision_backend(config, name, env, workspace=True) as backend:
         yield backend.bind()
 
 
@@ -110,6 +121,7 @@ __all__ = [
     "RuntimeBackend",
     "RuntimeConfig",
     "RuntimeInfo",
+    "RuntimeLoss",
     "RuntimeProcess",
     "Snapshot",
     "SubprocessBackend",

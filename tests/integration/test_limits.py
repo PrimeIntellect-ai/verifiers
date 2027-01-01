@@ -29,6 +29,23 @@ async def test_cap(run, cap, stop_condition):
     assert trace.num_turns == 1
 
 
+@pytest.mark.prime
+@pytest.mark.mini_swe_agent
+async def test_mini_swe_agent_stops_before_timeout_on_token_cap(run, scripted_model):
+    # The harness VM rejects retries locally, so the evaluator cannot count them.
+    (episode,) = await run(
+        "echo",
+        harness="mini-swe-agent",
+        runtime={"type": "prime"},
+        client=scripted_model,
+        env={"agent": {"max_output_tokens": 1}},
+        rollout_timeout=30,
+    )
+    (trace,) = episode.traces
+    assert trace.ok and trace.stop_condition == "max_output_tokens", trace.errors
+    assert trace.num_turns == 1 and not trace.is_timeout
+
+
 async def test_rollout_timeout(run):
     (episode,) = await run(
         "counter-tool",
@@ -131,11 +148,17 @@ async def test_max_turns(run, harness, harness_runtime):
     "skip", [False, True, -1.0], ids=["scored", "skipped", "skipped-reward"]
 )
 async def test_skip_scoring_on_stop(run, scripted_model, skip):
+    import shutil
+
+    from verifiers.v1.runtimes.backends.docker import cli
+
+    if shutil.which("docker") is None or (await cli("docker", "info")).exit_code:
+        pytest.skip("Docker CLI or daemon unavailable")
     stop = {"fn": "counter_tool:any_response", "skip_scoring": skip}
     (episode,) = await run(
         "counter-tool",
         harness="null",
-        runtime={"type": "subprocess"},
+        runtime={"type": "docker"},
         client=scripted_model,
         taskset_overrides={
             "task": {"constant_reward": True, "stops": {"any_response": stop}}

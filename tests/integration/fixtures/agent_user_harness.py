@@ -1,10 +1,4 @@
-"""agent-user-harness: one turn of any harness running as a non-root agent user.
-
-Root setup creates the task's `agent_user` (images normally ship one) and hands it the
-workdir; the harness then installs, launches as that user, and answers a one-line prompt.
-With the integration suite's scripted upstream answering, the run is deterministic: it fails only if
-the harness can't set up or run without root.
-"""
+"""A scripted model answers one turn with a non-root workspace."""
 
 import verifiers.v1 as vf
 from verifiers.v1.runtimes import Runtime
@@ -16,8 +10,6 @@ AGENT_USER = "vf-agent"
 
 class AgentUserHarnessTask(vf.Task):
     async def setup(self, trace: vf.Trace, runtime: Runtime) -> None:
-        # Stands in for the image, which normally ships the user and gives it the
-        # workdir: kimi-code, pi, and openclaw keep per-rollout state there.
         setup = f"useradd -m {AGENT_USER} && chown -R {AGENT_USER} ."
         result = await runtime.run(["sh", "-c", setup], {})
         if result.exit_code != 0:

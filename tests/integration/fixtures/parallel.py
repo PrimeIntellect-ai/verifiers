@@ -8,14 +8,12 @@ import asyncio
 from pydantic import PositiveInt
 
 import verifiers.v1 as vf
-from verifiers.v1.clients import ModelContext
 from verifiers.v1.configs.harness import HarnessConfig
-from verifiers.v1.harness import Harness
+from verifiers.v1.harness import ExecutionEnv, Harness
 from verifiers.v1.harnesses.utils.launch import (
-    CHAT_PROGRAM_SOURCE,
     launch_chat_program,
 )
-from verifiers.v1.runtimes import ProgramResult, Runtime
+from verifiers.v1.runtimes import ProgramResult
 
 __all__ = ["ParallelHarness", "ParallelTaskset"]
 
@@ -28,23 +26,9 @@ class ParallelHarnessConfig(HarnessConfig):
 class ParallelHarness(Harness[ParallelHarnessConfig]):
     APPENDS_SYSTEM_PROMPT = True
     EXECUTES_CODE = False
-    NEEDS_CONTAINER = False
 
-    async def setup(self, runtime: Runtime) -> None:
-        await runtime.prepare_uv_script(CHAT_PROGRAM_SOURCE, self.config.resolved_env)
-
-    async def launch(
-        self,
-        ctx: ModelContext,
-        trace: vf.Trace,
-        runtime: Runtime,
-        endpoint: str,
-        secret: str,
-        mcp_urls: dict[str, str],
-        data: vf.TaskData,
-        tool_interception_url: str | None = None,
-    ) -> ProgramResult:
-        system_prompt, prompt = self.resolve_prompt(data)
+    async def launch(self, env: ExecutionEnv) -> ProgramResult:
+        system_prompt, prompt = self.resolve_prompt(env.data)
 
         def copy_prompt(i: int) -> str:
             return prompt if self.config.same_prompt else f"{prompt} ({i})"
@@ -52,14 +36,8 @@ class ParallelHarness(Harness[ParallelHarnessConfig]):
         results = await asyncio.gather(
             *(
                 launch_chat_program(
-                    CHAT_PROGRAM_SOURCE,
                     self.config,
-                    ctx,
-                    trace,
-                    runtime,
-                    endpoint,
-                    secret,
-                    mcp_urls,
+                    env,
                     system_prompt,
                     copy_prompt(i),
                 )

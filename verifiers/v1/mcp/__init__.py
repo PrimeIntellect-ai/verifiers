@@ -1,3 +1,4 @@
+from verifiers.v1.mcp.auth import MCPEndpoint
 from verifiers.v1.mcp.launch import (
     SharedToolServer,
     serve,
@@ -13,6 +14,7 @@ from verifiers.v1.mcp.toolset import (
 )
 
 __all__ = [
+    "MCPEndpoint",
     "ServerBase",
     "SharedToolServer",
     "SharedToolsetConfig",

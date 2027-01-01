@@ -386,7 +386,7 @@ async def _run_check(task: Task, config: ValidateConfig, mode: str) -> ResultRow
                 trainable=False,
             ),
         )
-        await deployment.start()
+        await deployment._start_task()
         runtime = deployment.workspace
         await runtime.backend.prepare_setup()
         await asyncio.wait_for(

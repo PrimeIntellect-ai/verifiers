@@ -27,6 +27,10 @@ from verifiers.v1.utils.compile import validate_pairing
 
 VERDICT_FILE = "/tmp/verdict.json"
 TRACE_FILE = "/tmp/trace.json"
+WORKSPACE_FILE_NOTE = """\
+Use the workspace shell or code running in the workspace to read evidence and
+write the verdict under `/tmp`. Native file tools share only the working
+directory and may see a different `/tmp`."""
 HIDDEN_REASONING = {"reasoning_content", "provider_state"}
 """Message fields a judge's trace file leaves out by default: hidden reasoning and
 provider-only state."""
@@ -57,6 +61,8 @@ def _verdict_section(criteria: list[Criterion]) -> str:
 Grade the attempt on these criteria:
 
 {listing}
+
+{WORKSPACE_FILE_NOTE}
 
 When you are done verifying, write your verdict as JSON to `{VERDICT_FILE}`:
 
@@ -334,7 +340,7 @@ class AgenticJudgeEnv(vf.Env[AgenticJudgeEnvConfig]):
             )
             # The workspace already has the verifier's image and network policy.
             # Do not reapply the solver's requirements to an overridden verifier.
-            updates = {
+            updates: dict = {
                 "image": runtime.config.image,
                 "workdir": runtime.config.workdir,
             }

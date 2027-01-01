@@ -1,12 +1,6 @@
 """Tool-output bounding and context compaction for bundled chat programs."""
 
-from typing import TYPE_CHECKING
-
 from openai import APIError, APIStatusError, AsyncOpenAI
-
-if TYPE_CHECKING:
-    # The harness bundles this module into the generated script before execution.
-    from verifiers.v1.harnesses.utils.core import chat  # noqa: TC004
 
 RESERVE_TOKENS = 16_384
 """Compact when this many tokens remain below the model context window."""
@@ -112,6 +106,31 @@ async def discover_threshold(client: AsyncOpenAI, model: str) -> int | None:
     return None
 
 
+class ToolOutput:
+    """Keep the beginning and end of a stream within the tool output budget."""
+
+    # Leave room for the exit code inside the tool message budget.
+    LIMIT = TOOL_OUTPUT_MAX_BYTES - 256
+
+    def __init__(self) -> None:
+        self.data = bytearray()
+        self.size = 0
+
+    def add(self, chunk: bytes) -> None:
+        half = self.LIMIT // 2
+        self.size += len(chunk)
+        self.data.extend(chunk)
+        del self.data[half:-half]
+
+    def __str__(self) -> str:
+        data = self.data.copy()
+        if self.size > len(data):
+            note = f"\n[... output truncated from {self.size} bytes ...]\n".encode()
+            keep = (self.LIMIT - len(note)) // 2
+            data[keep:-keep] = note
+        return data.decode(errors="replace")
+
+
 def compactable(messages: list[dict]) -> bool:
     """Whether compaction can reclaim anything - some history beyond the task exists."""
     first_user = next(
@@ -161,10 +180,8 @@ def context_tokens(completion) -> int:
 class Compactor:
     """Compact once and retry once when a model turn exhausts its context."""
 
-    def __init__(self, client, model, tools, enabled, threshold, attempts):
-        self.client = client
-        self.model = model
-        self.tools = tools
+    def __init__(self, chat, enabled, threshold, attempts):
+        self.chat = chat
         self.enabled = enabled
         self.threshold = threshold
         self.attempts = attempts
@@ -184,7 +201,7 @@ class Compactor:
 
     async def complete(self, messages: list[dict]):
         try:
-            completion = await chat(self.client, self.model, messages, self.tools)
+            completion = await self.chat(messages)
         except APIStatusError as error:
             if (
                 not self.enabled
@@ -211,7 +228,7 @@ class Compactor:
 
         messages = await self.compact(messages)
         try:
-            completion = await chat(self.client, self.model, messages, self.tools)
+            completion = await self.chat(messages)
         except APIStatusError as error:
             # A large tool response may still exceed the available space.
             if is_context_overflow(error):
@@ -232,13 +249,7 @@ class Compactor:
                 {"role": "user", "content": CHECKPOINT_COMPACTION_PROMPT},
             ]
             try:
-                completion = await chat(
-                    self.client,
-                    self.model,
-                    checkpoint,
-                    self.tools,
-                    tool_choice="none",
-                )
+                completion = await self.chat(checkpoint, tool_choice="none")
             except APIStatusError as error:
                 if not is_context_overflow(error):
                     raise

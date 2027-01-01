@@ -32,7 +32,7 @@ class Tunnel(ABC, Generic[ConfigT]):
     default — frpc reaches it over localhost; `CustomTunnel` binds all interfaces so a
     remote consumer can reach it directly (or via a proxy)."""
 
-    def __init__(self, config: ConfigT | None = None) -> None:
+    def __init__(self, config: ConfigT) -> None:
         self.config = config
         self.on_gone: Callable[[], None] | None = None
         """Called if the URL has stopped working and can never work again."""

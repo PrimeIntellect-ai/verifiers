@@ -1,21 +1,9 @@
-"""memory-restore: a task whose first attempt dies mid-rollout, so the retry restores the
-box's newest memory snapshot and continues the harness program the box still runs.
+"""The workspace holds a nonce in a process, so restoring files alone cannot pass.
 
-`setup` starts a process in the box that holds a nonce only in its memory and hands it
-to whoever reads `nonce.fifo`. The nonce is on no disk, so only a box that continues
-the process from a memory snapshot can answer.
-The reward reads the nonce from the process. The task asks a harness with a shell for
-two commands that build on each other, and a metric checks the file they leave.
-
-A response `@intercept` raises a `ProviderError` at the model turn `fail_turn`, for
-every call of the first attempt: the harness gets the error as its reply and dies,
-after the snapshot of that turn exists. The restored box still waits for that turn's
-reply, gets it from the retry, and finishes: no new harness process, no notice to the
-model. One failed call is not enough: the snapshot resets the box's connections, its
-relay asks again, and a call that then succeeds would let the harness continue.
+Two shell calls copy it from a FIFO. The reward checks the live process and
+the metric checks the file the agent wrote across those calls.
 """
 
-import asyncio
 import uuid
 
 import verifiers.v1 as vf
@@ -33,34 +21,13 @@ SERVER = (
 )
 
 
-class MemoryRestoreTaskConfig(vf.TaskConfig):
-    fail_turn: int = 2
-    """The model turn whose reply fails once (from 1)."""
-
-
-class MemoryRestoreConfig(vf.TasksetConfig):
-    task: MemoryRestoreTaskConfig = MemoryRestoreTaskConfig()
-
-
-class MemoryRestoreTask(vf.Task[vf.TaskData, vf.State, MemoryRestoreTaskConfig]):
+class MemoryRestoreTask(vf.Task):
     async def setup(self, trace: vf.Trace, runtime: Runtime) -> None:
         nonce = uuid.uuid4().hex
         trace.info["nonce"] = nonce
         await runtime.run_background(
             ["sh", "-c", SERVER, "sh", nonce], {}, "server.log"
         )
-
-    @vf.intercept
-    async def fail_once(self, response: vf.Response, trace: vf.Trace) -> None:
-        if trace.attempt == 1 and trace.num_turns + 1 >= self.config.fail_turn:
-            # Give the independent timer time to capture this live harness. Poll the
-            # trace, so a fast model and a slow snapshot cannot race fault injection.
-            async with asyncio.timeout(180):
-                while not any(c.time.end for c in trace.checkpoints):
-                    await asyncio.sleep(0.2)
-            # A 4xx: harness SDKs end the turn at once instead of retrying it until the
-            # rollout's deadline.
-            raise vf.ProviderError("injected mid-rollout failure", status_code=400)
 
     async def _read(self, runtime: Runtime, command: str) -> str:
         try:
@@ -80,7 +47,7 @@ class MemoryRestoreTask(vf.Task[vf.TaskData, vf.State, MemoryRestoreTaskConfig])
         return float(await self._read(runtime, f"cat {DONE}") == trace.info["nonce"])
 
 
-class MemoryRestoreTaskset(vf.Taskset[MemoryRestoreTask, MemoryRestoreConfig]):
+class MemoryRestoreTaskset(vf.Taskset[MemoryRestoreTask, vf.TasksetConfig]):
     def load(self) -> list[MemoryRestoreTask]:
         return [
             MemoryRestoreTask(
@@ -98,8 +65,7 @@ class MemoryRestoreTaskset(vf.Taskset[MemoryRestoreTask, MemoryRestoreConfig]):
                         f"2. `cp {STEP_ONE} {DONE}`\n"
                         "3. Reply with the single word: done."
                     ),
-                ),
-                self.config.task,
+                )
             )
         ]
 

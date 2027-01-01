@@ -1,30 +1,25 @@
 """Run Kimi Code's native ACP server against interception."""
 
-import tomllib
 from typing import Literal
 
 import tomli_w
 
-from verifiers.v1.acp import ACPConfig, ACPHarness
-from verifiers.v1.clients import ModelContext
+from verifiers.v1.acp import ACPConfig
 from verifiers.v1.configs.harness import DialectName, HarnessConfig, PinnedVersion
-from verifiers.v1.harnesses.node import NodePackages
-from verifiers.v1.harnesses.utils.install import remove_dir
+from verifiers.v1.errors import HarnessError
+from verifiers.v1.harness import ExecutionEnv
+from verifiers.v1.harnesses.utils.launch import MountedACPHarness
 from verifiers.v1.harnesses.utils.replay import drop_blank_text
-from verifiers.v1.runtimes import Runtime
-from verifiers.v1.task import TaskData
-from verifiers.v1.trace import Trace
 from verifiers.v1.types import Message
-from verifiers.v1.utils.logging import get_logger
 
-logger = get_logger(__name__)
-
-KIMI_HOME = ".vf-kimi-code"
+KIMI_DIR = "/var/tmp/vf-kimi-code"
+KIMI_BIN = f"{KIMI_DIR}/node_modules/.bin/kimi"
+ACP_COMMAND = ["node", KIMI_BIN, "acp"]
 
 
 class KimiCodeHarnessConfig(HarnessConfig):
     version: PinnedVersion = "2.10.2"
-    """Kimi Code release to install, pinned for reproducibility."""
+    """Kimi Code release used by the harness image."""
     dialect: Literal[
         "chat_completions",
         "responses",
@@ -33,11 +28,8 @@ class KimiCodeHarnessConfig(HarnessConfig):
     ] = "chat_completions"
 
 
-class KimiCodeHarness(ACPHarness[KimiCodeHarnessConfig]):
-    APPENDS_SYSTEM_PROMPT = True
-    SUPPORTS_MCP = True
-    SUPPORTS_SKILLS = True
-    SUPPORTS_TOOL_INTERCEPTION = True
+class KimiCodeHarness(MountedACPHarness[KimiCodeHarnessConfig]):
+    HARNESS_TARGET = "kimi-code"
 
     # Kimi Code drops whitespace-only assistant text when it stores a step, so every
     # transport replays it without. Recheck on version bumps:
@@ -46,44 +38,25 @@ class KimiCodeHarness(ACPHarness[KimiCodeHarnessConfig]):
     def replay_view(self, message: Message, dialect: DialectName | None) -> Message:
         return drop_blank_text(message)
 
-    @property
-    def _packages(self) -> NodePackages:
-        return NodePackages(f"/var/tmp/vf-kimi-code-{self.config.version}")
-
-    async def setup(self, runtime: Runtime) -> None:
-        logger.debug("Ensuring Kimi Code %s is installed", self.config.version)
-        # Use npm because some sandbox networks cannot reach Kimi's installer.
-        await self._packages.install(
-            runtime,
-            {"kimi": f"@moonshot-ai/kimi-code@{self.config.version}"},
-            label="Kimi Code",
-        )
-        await super().setup(runtime)
-
-    async def prepare_acp(
-        self,
-        ctx: ModelContext,
-        trace: Trace,
-        runtime: Runtime,
-        endpoint: str,
-        secret: str,
-        mcp_urls: dict[str, str],
-        data: TaskData,
-    ) -> ACPConfig:
-        kimi_home = f"{KIMI_HOME}/{trace.id}"
-        skills_dir = f"{kimi_home}/skills"
-        await self.install_skills(runtime, skills_dir)
+    async def prepare_acp(self, env: ExecutionEnv) -> ACPConfig:
+        skills_dir = await self.install_skills(env)
         provider_type = {
             "chat_completions": "openai",
             "responses": "openai_responses",
             "anthropic_messages": "anthropic",
             "gemini_generate_content": "google-genai",
         }[self.config.dialect]
-        base_url = (
-            endpoint.removesuffix("/v1")
-            if self.config.dialect in ("anthropic_messages", "gemini_generate_content")
-            else endpoint
-        )
+        openai = self.config.dialect in ("chat_completions", "responses")
+        rules = [
+            {
+                "decision": "deny",
+                "scope": "user",
+                "pattern": tool,
+                "reason": "Disabled by the current configuration.",
+            }
+            for tool in self.config.disabled_tools or []
+        ]
+        rules.append({"decision": "ask", "scope": "user", "pattern": "*"})
         config = {
             "extra_skill_dirs": [skills_dir] if self.config.skills else [],
             # Kimi waits 2 s for MCP servers by default. It only announces tools from
@@ -91,54 +64,28 @@ class KimiCodeHarness(ACPHarness[KimiCodeHarnessConfig]):
             # Wait up to Kimi's 30 s connect timeout instead. Recheck on version bumps:
             # https://github.com/MoonshotAI/kimi-code/blob/@moonshot-ai/kimi-code@2.10.2/packages/agent-core-v2/src/features/toolSelect/toolSelectService.ts#L185-L189
             "mcp": {"startup_wait_ms": 30_000},
-            **(
-                {
-                    "permission": {
-                        "rules": [
-                            {
-                                "decision": "deny",
-                                "scope": "user",
-                                "pattern": tool,
-                                "reason": "Disabled by the current configuration.",
-                            }
-                            for tool in self.config.disabled_tools
-                        ]
-                    }
-                }
-                if self.config.disabled_tools
-                else {}
-            ),
+            "permission": {"rules": rules},
         }
-        await runtime.write(f"{kimi_home}/config.toml", tomli_w.dumps(config).encode())
+        await env.write_agent_file("config.toml", tomli_w.dumps(config))
+        # Kimi looks here before it downloads ripgrep. Images built before the
+        # binary was added still fall back to that download.
+        link = 'mkdir -p "$2" && { [ ! -x "$1" ] || ln -s "$1" "$2/rg"; }'
+        linked = await env.harness.run(
+            ["sh", "-c", link, "sh", f"{KIMI_DIR}/bin/rg", f"{env.agent_dir}/bin"], {}
+        )
+        if linked.exit_code:
+            raise HarnessError(f"could not install ripgrep: {linked.stderr.strip()}")
 
-        system_prompt, prompt = self.resolve_prompt(data)
-        return ACPConfig(
-            env={
-                **self.config.resolved_env,
-                "KIMI_CODE_HOME": kimi_home,
-                "KIMI_MODEL_NAME": ctx.model,
-                "KIMI_MODEL_API_KEY": secret,
-                "KIMI_MODEL_BASE_URL": base_url,
+        return await self._acp(
+            env,
+            ACP_COMMAND,
+            {
+                "KIMI_CODE_HOME": env.agent_dir,
+                "KIMI_MODEL_NAME": env.ctx.model,
+                "KIMI_MODEL_API_KEY": env.secret,
+                "KIMI_MODEL_BASE_URL": env.endpoint if openai else env.base_url,
                 "KIMI_MODEL_PROVIDER_TYPE": provider_type,
                 "KIMI_DISABLE_TELEMETRY": "1",
                 "KIMI_CODE_NO_AUTO_UPDATE": "1",
             },
-            command=self._packages.command("kimi", "acp"),
-            prompt=prompt,
-            system_prompt=system_prompt,
         )
-
-    async def cleanup(self, trace: Trace, runtime: Runtime) -> None:
-        await remove_dir(runtime, f"{KIMI_HOME}/{trace.id}", "Kimi Code state")
-
-    async def gate_tools(
-        self, config: ACPConfig, runtime: Runtime, url: str, secret: str
-    ) -> None:
-        # An `ask` rule for every tool routes each call through Kimi's approval bridge,
-        # which its ACP server turns into a permission request for the runner.
-        path = f"{config.env['KIMI_CODE_HOME']}/config.toml"
-        settings = tomllib.loads((await runtime.read(path)).decode())
-        settings.setdefault("permission", {}).setdefault("rules", []).append(
-            {"decision": "ask", "scope": "user", "pattern": "*"}
-        )
-        await runtime.write(path, tomli_w.dumps(settings).encode())

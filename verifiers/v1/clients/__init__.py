@@ -1,3 +1,5 @@
+from typing import TYPE_CHECKING, Any
+
 from verifiers.v1.clients.client import (
     Client,
     ModelContext,
@@ -6,13 +8,15 @@ from verifiers.v1.clients.client import (
     resolve_client,
 )
 from verifiers.v1.clients.eval import EvalClient
-from verifiers.v1.clients.train import TrainClient
 from verifiers.v1.configs.client import (
     BaseClientConfig,
     ClientConfig,
     EvalClientConfig,
     TrainClientConfig,
 )
+
+if TYPE_CHECKING:
+    from verifiers.v1.clients.train import TrainClient as TrainClient
 
 __all__ = [
     "BaseClientConfig",
@@ -27,3 +31,12 @@ __all__ = [
     "TrainClientConfig",
     "resolve_client",
 ]
+
+
+def __getattr__(name: str) -> Any:
+    if name == "TrainClient":
+        from verifiers.v1.clients.train import TrainClient
+
+        globals()[name] = TrainClient
+        return TrainClient
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

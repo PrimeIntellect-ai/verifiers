@@ -30,7 +30,6 @@ from verifiers.v1.utils.logging import clip, get_logger
 from verifiers.v1.utils.retries import RetryState, backoff
 
 logger = get_logger(__name__)
-_SCORING_INFO_KEYS = ("judge_calls", "scoring_diagnostics")
 _grading: dict[int, tuple[Trace, Task, Task]] = {}
 """What a running `grade_task` grades, by the id of the trace it grades: the staged
 copy of the trace, the grader task staging prepared, and the task it was copied from."""
@@ -62,6 +61,15 @@ def staged_task_state(trace: Trace) -> dict[str, Any]:
     return changed
 
 
+def _evidence(trace: Trace) -> dict:
+    """Diagnostics that outlive a failed shared or isolated scoring attempt."""
+    return {
+        k: trace.info[k]
+        for k in ("judge_calls", "scoring_diagnostics")
+        if k in trace.info
+    }
+
+
 @contextmanager
 def scoring_transaction(trace: Trace):
     """Discard partial shared scores when a required scoring callback fails."""
@@ -71,9 +79,7 @@ def scoring_transaction(trace: Trace):
     try:
         yield
     except BaseException:
-        retained = {
-            key: trace.info[key] for key in _SCORING_INFO_KEYS if key in trace.info
-        }
+        retained = _evidence(trace)
         trace.state, trace.rewards, trace.metrics, trace.info, trace.dropped = saved
         trace.info.update(retained)
         raise
@@ -151,13 +157,6 @@ async def scoring_session(
     network: NetworkPolicyConfig | None = None,
 ):
     """Bind a revocable inference capability for this scoring attempt only."""
-    policy_network = (
-        network
-        if network is not None
-        else runtime.config
-        if isinstance(runtime.config, NetworkPolicyConfig)
-        else NetworkPolicyConfig()
-    )
     if policy.judge is None:
         if network is not None:
             await runtime.set_network(network)
@@ -168,6 +167,9 @@ async def scoring_session(
     from verifiers.v1.interception import serve_interception
     from verifiers.v1.session import RolloutSession
 
+    policy_network = network if network is not None else runtime.config
+    if not isinstance(policy_network, NetworkPolicyConfig):
+        policy_network = NetworkPolicyConfig()
     judge = policy.judge
     session = RolloutSession(
         ModelRoute(
@@ -180,24 +182,25 @@ async def scoring_session(
         ),
         judge_only=True,
     )
-    async with serve_interception(interception, runtime, session, [], {}) as (
-        base_url,
-        token,
-        _,
-    ):
+    async with serve_interception(interception, runtime, session, {}) as slot:
         connection = {
-            "base_url": runtime.host_url(f"{base_url.rstrip('/')}/v1"),
-            "api_key": token,
+            "base_url": f"{slot.url(runtime)}/v1",
+            "api_key": slot.model_secret,
         }
-        bound = runtime.with_env(
-            {
-                **runtime.env,
-                **{key: connection[value] for key, value in judge.env.items()},
-            }
-        )
+        env = {key: connection[value] for key, value in judge.env.items()}
+        bound = runtime.with_env({**runtime.env, **env})
         if network is not None or runtime.network_restricted:
             await runtime.set_network(policy_network, routes=[connection["base_url"]])
         yield bound
+
+
+async def score_task(
+    task: Task, trace: Trace, runtime: Runtime, deployment, on_score
+) -> None:
+    """The required callback shares the task's workspace and failure boundary."""
+    await task.score(trace, runtime, deployment)
+    if on_score is not None:
+        await on_score(trace, runtime)
 
 
 async def score_shared(
@@ -212,23 +215,15 @@ async def score_shared(
     on_score=None,
 ) -> None:
     """Prepare and score a task inside an existing runtime."""
-    scoring_runtime = bind_scoring_env(runtime, policy)
-    await invoke(task.stage_verifier, {"trace": trace, "runtime": scoring_runtime})
-    network = (
-        scoring_network(base_runtime, policy.network)
-        if policy.network is not None
-        else None
-    )
+    runtime = bind_scoring_env(runtime, policy)
+    await invoke(task.stage_verifier, {"trace": trace, "runtime": runtime})
+    network = policy.network
+    if network is not None:
+        network = scoring_network(base_runtime, network)
     async with scoring_session(
-        trace,
-        scoring_runtime,
-        policy,
-        interception=interception,
-        network=network,
-    ) as scoring_runtime:
-        await task.score(trace, scoring_runtime, deployment)
-        if on_score is not None:
-            await on_score(trace, scoring_runtime)
+        trace, runtime, policy, interception=interception, network=network
+    ) as bound:
+        await score_task(task, trace, bound, deployment, on_score)
 
 
 async def stage_verifier(task: Task, trace: Trace, runtime: Runtime) -> None:
@@ -282,6 +277,12 @@ def _copy_trace_for_grading(trace: Trace) -> Trace:
     return result
 
 
+def scoring_deadline(budget: float | None, elapsed: float) -> float | None:
+    if budget is None:
+        return None
+    return asyncio.get_running_loop().time() + max(0.0, budget - elapsed)
+
+
 async def grade_task(
     task: Task,
     trace: Trace,
@@ -305,11 +306,8 @@ async def grade_task(
     await deployment.prepare_verifier()
     # Provisioning, scoring, and retry backoff share the remaining scoring budget.
     # Setup may have an additional, stricter limit; retries do not reset scoring.
-    deadline = (
-        asyncio.get_running_loop().time() + max(0.0, timeouts.scoring - scoring_elapsed)
-        if timeouts.scoring is not None
-        else None
-    )
+    deadline = scoring_deadline(timeouts.scoring, scoring_elapsed)
+    network = config if isinstance(config, NetworkPolicyConfig) else None
     retry = RetryState(policy.retries)
     for attempt in range(retry.max_retries + 1):
         if attempt:
@@ -328,10 +326,7 @@ async def grade_task(
                     boundary(TaskError, "verifier setup"),
                 ):
                     runtime = await stack.enter_async_context(
-                        deployment.verifier(
-                            config,
-                            env=grader.runtime_env(),
-                        )
+                        deployment.verifier(config, env=grader.runtime_env())
                     )
                     runtime = bind_scoring_env(runtime, policy)
                     await runtime.backend.prepare_setup()
@@ -354,33 +349,19 @@ async def grade_task(
                             runtime,
                             policy,
                             interception=interception,
-                            network=config
-                            if isinstance(config, NetworkPolicyConfig)
-                            else None,
-                        ) as scoring_runtime,
+                            network=network,
+                        ) as bound,
                     ):
-                        await grader.score(result, scoring_runtime, deployment)
-                        if on_score is not None:
-                            await on_score(result, scoring_runtime)
+                        await score_task(grader, result, bound, deployment, on_score)
                 finally:
                     _grading.pop(id(trace), None)
                     # Preserve failed attempts' evidence and accounting without
                     # committing partial rewards/state.
                     trace.extra_usage = result.extra_usage
-                    trace.info.update(
-                        {
-                            key: result.info[key]
-                            for key in _SCORING_INFO_KEYS
-                            if key in result.info
-                        }
-                    )
+                    trace.info.update(_evidence(result))
                 # Cleanup failure must not discard an authoritative completed score.
-                trace.state, trace.rewards, trace.metrics, trace.dropped = (
-                    result.state,
-                    result.rewards,
-                    result.metrics,
-                    result.dropped,
-                )
+                trace.state, trace.dropped = result.state, result.dropped
+                trace.rewards, trace.metrics = result.rewards, result.metrics
                 trace.info = result.info
                 try:
                     await stack.aclose()
@@ -393,11 +374,7 @@ async def grade_task(
                     )
                 return
         except Exception as error:
-            recorded = Error(
-                type=type(error).__name__,
-                message=str(error),
-                status_code=getattr(error, "status_code", None),
-            )
+            recorded = Error.from_exception(error)
             if attempt == retry.max_retries or retry.next_error([recorded]) is None:
                 raise
             logger.warning(
@@ -435,7 +412,6 @@ async def grade_submission(
     deployment = Deployment(
         runtime.backend, borrowed_runtime=runtime, env=dict(runtime.env)
     )
-    await deployment.start()
     try:
         await grade_task(grader, trace, config, task.data.timeout, policy, deployment)
     except TimeoutError:

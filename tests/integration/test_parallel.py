@@ -8,9 +8,15 @@ from parallel import ParallelHarnessConfig
 N = 4
 
 
-@pytest.mark.parametrize("harness_runtime", ["subprocess"], indirect=True)
+@pytest.mark.parametrize("harness_runtime", ["docker"], indirect=True)
 @pytest.mark.parametrize("same_prompt", [True, False], ids=["same", "distinct"])
 async def test_parallel_requests(run, harness_runtime, scripted_model, same_prompt):
+    import shutil
+
+    from verifiers.v1.runtimes.backends.docker import cli
+
+    if shutil.which("docker") is None or (await cli("docker", "info")).exit_code:
+        pytest.skip("Docker CLI or daemon unavailable")
     (episode,) = await run(
         "parallel",
         harness=ParallelHarnessConfig(id="parallel", n=N, same_prompt=same_prompt),

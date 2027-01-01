@@ -3,7 +3,7 @@ these per run, on the task the agent actually receives."""
 
 from collections.abc import Collection
 
-from verifiers.v1.configs.runtime import NetworkPolicyConfig
+from verifiers.v1.configs.runtime import DockerConfig, NetworkPolicyConfig
 from verifiers.v1.harness import Harness
 from verifiers.v1.runtimes import (
     RuntimeConfig,
@@ -74,6 +74,18 @@ def resolve_runtime_config(
     return config
 
 
+def reject_subprocess_agent_runtime(
+    runtime_type: str, *, borrowed: bool = False
+) -> None:
+    """Refuse local host subprocess execution for any agent rollout."""
+    if runtime_type == "subprocess":
+        kind = "a borrowed subprocess runtime" if borrowed else "the subprocess runtime"
+        raise ValueError(
+            f"Agent rollouts cannot use {kind}; use Docker or Prime "
+            "(--env.agent.runtime.type docker or prime)."
+        )
+
+
 def validate_pairing(
     harness: Harness,
     task_cls: type[Task],
@@ -86,6 +98,7 @@ def validate_pairing(
     emptiness matters — task-declared and shared servers alike mean MCP is in play.
     (Hosting a user is interaction-scoped, not task-scoped — `Agent.interaction`
     checks the harness can resume an exchange.)"""
+    reject_subprocess_agent_runtime(runtime_config.type)
     if not harness.SUPPORTS_MCP and tools:
         raise ValueError(
             f"Harness {harness.config.id!r} does not support MCP tools, but the run "
@@ -99,11 +112,24 @@ def validate_pairing(
             "`skills` is set. Run them with a harness whose program discovers "
             "skills (e.g. --env.agent.harness.id claude-code)."
         )
+    if isinstance(runtime_config, DockerConfig) and harness.needs_workspace_fs:
+        from verifiers.v1.harnesses.bash import BashHarness
+
+        # The built-in editor checks the file descriptor after opening it.
+        # External programs reopen paths that a volume writer can still change.
+        if (
+            not isinstance(harness, BashHarness)
+            and not runtime_config.trust_workspace_files
+        ):
+            raise ValueError(
+                "Docker native file tools share a mutable volume. Use Prime for untrusted "
+                "workspaces or set runtime.trust_workspace_files=true for a trusted task."
+            )
     container = backend_cls(runtime_config).SUPPORTS_TASK_IMAGES
-    if harness.NEEDS_CONTAINER and not container:
+    if harness.EXECUTES_CODE and not container:
         raise ValueError(
             f"Harness {harness.config.id!r} needs a container runtime "
-            f"(NEEDS_CONTAINER), but this run resolves to the {runtime_config.type} "
+            f"(EXECUTES_CODE), but this run resolves to the {runtime_config.type} "
             "runtime; use a supported runtime."
         )
     if task_cls.NEEDS_CONTAINER and not container:

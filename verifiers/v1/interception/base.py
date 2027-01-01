@@ -12,16 +12,31 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from contextlib import AbstractAsyncContextManager, AsyncExitStack
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Self
 
 if TYPE_CHECKING:
+    from verifiers.v1.interception.server import InterceptionServer
+    from verifiers.v1.runtimes import Runtime
     from verifiers.v1.session import RolloutSession
 
 
-# (base_url, model_secret, state_secret): model inference and task state deliberately use
-# separate capabilities. `base_url` is universally reachable — the interception is exposed
-# whenever any consumer is remote.
-Slot = tuple[str, str, str]
+@dataclass(frozen=True)
+class Slot:
+    """One evaluator registration, with separate model and state capabilities."""
+
+    server: InterceptionServer
+    model_secret: str = field(repr=False)
+    state_secret: str = field(repr=False)
+
+    def url(self, runtime: Runtime) -> str:
+        """Use loopback for local consumers even when another role needs a tunnel."""
+        base = (
+            f"http://127.0.0.1:{self.server.port}"
+            if runtime.is_local
+            else self.server.base_url.rstrip("/")
+        )
+        return runtime.host_url(base).rstrip("/")
 
 
 class Interception(ABC):

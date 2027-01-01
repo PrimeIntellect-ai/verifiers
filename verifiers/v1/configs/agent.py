@@ -67,14 +67,14 @@ class AgentConfig(BaseConfig):
     harness: SerializeAsAny[HarnessConfig] | None = None
     """The agent's program (None = the taskset's default harness)."""
     runtime: RuntimeConfig = PrimeConfig()
-    """Runtime configuration for the harness program — the policy each run provisions its box
-    from; tool servers choose their placement separately."""
+    """Runtime configuration for the task workspace sandbox — the policy each run provisions
+    its workspace box from; tool servers choose their placement separately."""
 
     scoring: ScoringConfig = ScoringConfig()
     """Scoring overrides; unset fields inherit the task’s scoring defaults."""
 
     deployment: DeploymentConfig = DeploymentConfig()
-    """Workspace and service placement, including trust for local Compose tasks."""
+    """Trust settings for local Compose tasks."""
 
     model: str | None = None
     """Model id (None = the run's model, i.e. the policy under evaluation/training)."""

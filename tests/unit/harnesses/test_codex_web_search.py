@@ -1,5 +1,5 @@
-"""Codex enables its native `web_search` tool in `"cached"` mode by default (matching
-Codex itself), and lets callers switch it to `"live"` or `"disabled"`."""
+"""Contract tests for `CodexHarnessConfig.web_search`: defaults to `"cached"` (matching
+Codex itself), and lets callers switch to `"live"` or `"disabled"`."""
 
 import tomllib
 
@@ -39,8 +39,9 @@ async def test_codex_web_search_through_gateway(config, expected, network, monke
     # Like /responses, the upstream path is relative even on unversioned providers.
     app.router.add_post("/api/alpha/search", search)
     harness = CodexHarness(CodexHarnessConfig(id="codex", **config))
-    runtime = RecordingRuntime()
-    runtime.config = PrimeConfig(**network)
+    harness_rt = RecordingRuntime()
+    workspace_rt = RecordingRuntime()
+    workspace_rt.config = PrimeConfig(**network)
     data = vf.TaskData(idx=0, prompt="task")
     trace = vf.Trace(
         agent=vf.AgentInfo(config=vf.AgentConfig(harness=harness.config)),
@@ -54,14 +55,25 @@ async def test_codex_web_search_through_gateway(config, expected, network, monke
                 api_key_var="SEARCH_TEST_KEY",
             ),
         )
-        session = RolloutSession(ModelRoute(ctx), trace, network_policy=runtime.config)
+        session = RolloutSession(
+            ModelRoute(ctx), trace, network_policy=workspace_rt.config
+        )
         async with (
-            server.acquire(session) as (url, secret, _),
+            server.acquire(session) as slot,
             httpx.AsyncClient(trust_env=False) as client,
         ):
-            env = await harness.build_env(ctx, trace, runtime, url + "/v1", secret, {})
+            exec_env = vf.ExecutionEnv(
+                harness=harness_rt,  # type: ignore[arg-type]
+                bridge=vf.ExecutionConnection(workspace_rt),  # type: ignore[arg-type]
+                ctx=ctx,
+                trace=trace,
+                data=data,
+                base_url=slot.server.base_url,
+                secret=slot.model_secret,
+            )
+            env = await harness.build_env(exec_env)
             settings = tomllib.loads(
-                runtime.files[f"{env['CODEX_HOME']}/config.toml"].decode()
+                harness_rt.files[f"{env['CODEX_HOME']}/config.toml"].decode()
             )
             assert settings["web_search"] == expected
             gateway = settings["model_providers"][settings["model_provider"]]

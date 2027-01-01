@@ -21,6 +21,7 @@ from verifiers.v1.envs.agentic_judge.env import (
     HIDDEN_REASONING,
     HINT_SECTION,
     VERDICT_FILE,
+    WORKSPACE_FILE_NOTE,
     JudgeTaskConfig,
     ScoreConfig,
     TextSource,
@@ -68,6 +69,8 @@ def _verdict_section(labels: list[str]) -> str:
     listing = ", ".join(labels)
     return f"""\
 ## Your verdict
+
+{WORKSPACE_FILE_NOTE}
 
 The attempts are {listing}. When you are done verifying, write your ranking as
 JSON to `{VERDICT_FILE}`:

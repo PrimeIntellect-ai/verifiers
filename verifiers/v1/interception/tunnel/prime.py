@@ -61,7 +61,7 @@ async def _keep_serving(client: "TunnelClient", on_gone=None) -> None:
 
 
 class PrimeTunnel(Tunnel[PrimeTunnelConfig]):
-    def __init__(self, config: PrimeTunnelConfig | None = None) -> None:
+    def __init__(self, config: PrimeTunnelConfig) -> None:
         ensure_prime_auth()
         super().__init__(config)
 
@@ -76,15 +76,16 @@ class PrimeTunnel(Tunnel[PrimeTunnelConfig]):
         tunnel is torn down on exit."""
         import httpx
         from prime_tunnel import Tunnel as TunnelClient
-        from prime_tunnel import TunnelTimeoutError
+        from prime_tunnel import TunnelAuthError, TunnelTimeoutError
 
         from verifiers.v1.errors import TunnelError
         from verifiers.v1.utils.retries import retrying
 
         label = f"host tunnel (port {port})"
         try:
+            # Other hosts share the token. Back off through one full rate window.
             async for attempt in retrying(
-                give_up=_CreateTimedOut, retries=3, label=label
+                retries=7, give_up=(TunnelAuthError, _CreateTimedOut), label=label
             ):
                 with attempt:
                     client = TunnelClient(local_port=port)

@@ -98,11 +98,11 @@ async def _rollout(retry_turn_2: bool, *, continue_after: bool):
             ),
             trace,
         )
-        model_secret, state_secret = server.register(session)
+        slot = server.register(session)
         url = f"{server.base_url}/v1/chat/completions"
 
         async def send(turns: int, retry: int = 0) -> str:
-            headers = {"Authorization": f"Bearer {model_secret}"}
+            headers = {"Authorization": f"Bearer {slot.model_secret}"}
             if retry:
                 headers["x-stainless-retry-count"] = str(retry)
             body = {"model": "scripted", "messages": _messages(turns)}
@@ -120,7 +120,7 @@ async def _rollout(retry_turn_2: bool, *, continue_after: bool):
         if continue_after:
             assert await send(2) == "a3"
         cached = list(session.idempotent_requests.values())
-        server.unregister(model_secret, state_secret)
+        server.unregister(slot)
         return trace, model.requests, cached
 
 

@@ -2,7 +2,9 @@
 the runtime's own rules (in `grade_submission`, the agent's), and what the runtime asks
 its provider for."""
 
+import asyncio
 from typing import cast
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -11,7 +13,7 @@ from verifiers.v1 import grading
 from verifiers.v1.configs.scoring import resolve_scoring
 from verifiers.v1.errors import SandboxError, TaskError
 from verifiers.v1.grading import grade_submission, scoring_network
-from verifiers.v1.runtimes import deployment
+from verifiers.v1.runtimes import DockerBackend
 from verifiers.v1.runtimes.base import RuntimeBackend
 from verifiers.v1.runtimes.runtime import Runtime
 from verifiers.v1.utils.compile import resolve_runtime_config
@@ -51,9 +53,59 @@ class Backend:
         self.config = config
         self.network_restricted = restricted
         self.calls = []
+        self._workspace_network_lock = asyncio.Lock()
+        self._workspace_routes = {}
+        self._started_restricted = None
 
     async def prepare_execution(self, routes, network=None):
         self.calls.append((routes, None if network is None else network.allow))
+
+
+async def test_workspace_wildcard_keeps_control_plane_blocked(monkeypatch):
+    backend = DockerBackend(vf.DockerConfig())
+    monkeypatch.setattr(backend, "prepare_execution", AsyncMock())
+    policy = vf.NetworkPolicyConfig(allow=["example.com", "*"], block=["blocked.org"])
+    assert policy.allow == ["*"]
+    # A caller can extend a validated list before using the workspace.
+    policy.allow.append("example.com")
+    routes = ["https://api.example.org", "http://worker.sandbox.internal:8000"]
+    async with backend.workspace_network(policy, routes, borrowed=False):
+        assert backend.info.allow == ["*"]
+        assert backend.info.block == ["blocked.org", "api.example.org"]
+    with pytest.raises(SandboxError, match="framework endpoint"):
+        async with backend.workspace_network(
+            PYPI, ["https://pypi.org"], borrowed=False
+        ):
+            pytest.fail("a concrete allowlist must exclude the evaluator")
+
+
+async def test_borrower_restores_live_network_override(monkeypatch):
+    backend = DockerBackend(vf.DockerConfig(allow=["pypi.org", "example.org"]))
+    prepare = AsyncMock()
+    monkeypatch.setattr(backend, "prepare_execution", prepare)
+    runtime = backend.bind()
+    await runtime.set_network(PYPI)
+    async with backend.workspace_network(
+        vf.NetworkPolicyConfig(), ["https://api.example.net"], borrowed=True
+    ):
+        await runtime.set_network(vf.NetworkPolicyConfig(allow=["example.org"]))
+    assert prepare.await_args.args[1].allow == PYPI.allow
+    assert backend.active_network == PYPI
+
+
+async def test_failed_workspace_restore_fails_borrower_cleanup(monkeypatch):
+    backend = DockerBackend(vf.DockerConfig(allow=[]))
+    prepare = AsyncMock(side_effect=[None, None, SandboxError("policy update failed")])
+    monkeypatch.setattr(backend, "prepare_execution", prepare)
+    routes = ["https://api.example.org"]
+    async with backend.workspace_network(PYPI, routes, borrowed=False):
+        borrower = backend.deploy(borrowed_runtime=backend.bind())
+        await borrower.resources.enter_async_context(
+            backend.workspace_network(vf.NetworkPolicyConfig(), routes, borrowed=True)
+        )
+        with pytest.raises(SandboxError, match="policy update failed"):
+            await borrower.close()
+        assert prepare.await_args.args[1].allow == PYPI.allow
 
 
 async def test_set_network_enforces_a_policy_or_lifts_it():
@@ -79,18 +131,7 @@ async def test_grade_submission_widens_from_the_agents_runtime(monkeypatch):
     async def grade_task(task, trace, config, *args, **kwargs):
         graded.append(config)
 
-    class Deployment:
-        def __init__(self, *args, **kwargs):
-            pass
-
-        async def start(self):
-            pass
-
-        async def close(self):
-            pass
-
     monkeypatch.setattr(grading, "grade_task", grade_task)
-    monkeypatch.setattr(deployment, "Deployment", Deployment)
     task = vf.Task(
         vf.TaskData(
             prompt="",

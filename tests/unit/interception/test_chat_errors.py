@@ -69,9 +69,11 @@ async def test_chat_failure_reaches_the_sdk_and_trace(error, status, nested, det
             task=vf.TraceTask(type="Task", data=vf.TaskData(idx=0, prompt="q")),
         )
         async with (
-            server.acquire(RolloutSession(ModelRoute(ctx), trace)) as (url, secret, _),
+            server.acquire(RolloutSession(ModelRoute(ctx), trace)) as slot,
             openai.AsyncOpenAI(
-                api_key=secret, base_url=f"{url}/v1", max_retries=0
+                api_key=slot.model_secret,
+                base_url=f"{slot.server.base_url}/v1",
+                max_retries=0,
             ) as client,
         ):
             with pytest.raises(openai.APIStatusError, match=error["message"]) as raised:
