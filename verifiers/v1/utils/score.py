@@ -6,7 +6,7 @@ from decimal import Decimal, InvalidOperation
 from itertools import chain
 from typing import TYPE_CHECKING
 
-from math_verify import parse, verify
+from math_verify import LatexExtractionConfig, parse, verify
 from math_verify.errors import TimeoutException as MathVerifyTimeout
 
 from verifiers.v1.errors import SandboxError
@@ -16,6 +16,7 @@ if TYPE_CHECKING:
     from verifiers.v1.trace import Trace
 
 BOXED_START = "\\boxed{"
+BOXED_EXTRACTION_CONFIG = (LatexExtractionConfig(boxed_match_priority=0),)
 ANSI_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
 PYTEST_OUTCOMES = ("PASSED", "FAILED", "ERROR", "SKIPPED", "XFAIL", "XPASS")
 
@@ -119,11 +120,22 @@ def verify_boxed_math_answer(
     if not prediction or not gold:
         return 0.0
 
-    # math-verify expects both sides as boxed math expressions.
+    # Both sides are already wrapped in \boxed{...}; parse strictly as boxed LaTeX
+    # (no ExprExtractionConfig or lower-priority sub-expression fallback) so an
+    # unreadable expression cannot falsely match a stray number or fraction inside it.
+    # Unreadable LaTeX (e.g. a trailing full stop inside the box) therefore scores 0.0
+    # against a parsed expression instead of risking a false 1.0.
     try:
-        parsed_gold = parse(f"\\boxed{{{gold}}}", parsing_timeout=timeout_seconds)
+        parsed_gold = parse(
+            f"\\boxed{{{gold}}}",
+            extraction_config=BOXED_EXTRACTION_CONFIG,
+            extraction_mode="first_match",
+            parsing_timeout=timeout_seconds,
+        )
         parsed_prediction = parse(
             f"\\boxed{{{prediction}}}",
+            extraction_config=BOXED_EXTRACTION_CONFIG,
+            extraction_mode="first_match",
             parsing_timeout=timeout_seconds,
         )
         return float(
