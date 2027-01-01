@@ -68,7 +68,20 @@ class AlphabetSortTask(vf.Task[AlphabetSortTaskData, vf.State, AlphabetSortTaskC
     async def alphabet_sort(self, trace: vf.Trace) -> float:
         ground_truths = self.data.info["ground_truths"]
         num_turns = self.data.info["num_turns"]
-        responses = [m.content or "" for m in trace.assistant_messages]
+        # Segment by user turn rather than indexing `trace.assistant_messages` directly:
+        # tool-calling harnesses emit multiple model calls per user turn, so taking the
+        # last non-empty sampled assistant message per segment avoids shifting later turns.
+        responses: list[str] = []
+        for node in trace.nodes:
+            if isinstance(node.message, vf.UserMessage):
+                responses.append("")
+            elif node.sampled and isinstance(node.message, vf.AssistantMessage):
+                content = node.message.content or ""
+                if content.strip():
+                    if not responses:
+                        responses.append(content)
+                    else:
+                        responses[-1] = content
         scores = []
         for t in range(num_turns):
             tag = "alphabetical_sorted" if t == 0 else "combined_alphabetical_sorted"
