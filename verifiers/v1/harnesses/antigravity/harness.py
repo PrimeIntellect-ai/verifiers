@@ -117,6 +117,28 @@ class AntigravityHarnessConfig(HarnessConfig):
     """Allow Antigravity's built-in `search_web` tool. On by default; set `False` to
     deny `search_web` via a `PreToolUse` hook (e.g. for providers without grounded web
     search or rollouts that should not make auxiliary search model calls)."""
+    openrouter_search_engine: Literal["native", "auto"] | None = None
+    """Opt into OpenRouter's billable web search for `search_web` over Chat Completions.
+    Use `native` to request Google Search on Gemini, or `auto` for OpenRouter's default."""
+
+    def apply_search_tool(self, body: dict) -> None:
+        # agy sends search_web as a non-streaming call on the utility tier. The
+        # main agent has its own tools and title generation never hits the gateway.
+        if (
+            self.openrouter_search_engine is not None
+            and self.web_search
+            and "search_web" not in (self.disabled_tools or [])
+            and body.get("model") == DISABLED_UTILITY_MODEL
+            and not body.get("stream")
+            and not body.get("tools")
+        ):
+            body.pop("stream_options", None)
+            body["tools"] = [
+                {
+                    "type": "openrouter:web_search",
+                    "parameters": {"engine": self.openrouter_search_engine},
+                }
+            ]
 
 
 class AntigravityHarness(ACPHarness[AntigravityHarnessConfig]):
