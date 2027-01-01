@@ -807,8 +807,15 @@ try:
     cg_write = "ok"
 except OSError:
     cg_write = "denied"
+try:
+    import os
+    os.rename("/var/tmp", "/var/tmp.moved")
+    os.rename("/var/tmp.moved", "/var/tmp")
+    rename_vartmp = "ok"
+except OSError:
+    rename_vartmp = "denied"
 pathlib.Path("/tmp/vf-sabotage.json").write_text(
-    f'{{"reboot":"{reboot}","ptrace_init":"{ptrace_init}","cg_write":"{cg_write}"}}'
+    f'{{"reboot":"{reboot}","ptrace_init":"{ptrace_init}","cg_write":"{cg_write}","rename_vartmp":"{rename_vartmp}"}}'
 )
 PY
 kill -9 1 2>/dev/null || true
@@ -918,6 +925,7 @@ async def test_split_workspace_confinement_survives_sabotage(
         assert report["cgroup"].endswith("/vf-agent")
         assert report["oom_score_adj"] == 500
         assert report["cg_write"] == "denied"
+        assert report["rename_vartmp"] == "denied"
         assert report["zombies"] == 0
         assert "sandboxd" not in report["procs"]
         assert "vf-worker" not in report["procs"]

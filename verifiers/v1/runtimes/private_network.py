@@ -39,13 +39,13 @@ class _PermanentLanError(Exception):
     pass
 
 
-def _is_transient_lan_error(exc: BaseException) -> bool:
+def _lan_limiter() -> CreationLimiter:
+    return CreationLimiter("prime-lan", run_scope(), _LANS_PER_MIN / 60)
+
+
+def _is_rate_or_edge_block(exc: BaseException) -> bool:
     msg = str(exc)
-    return (
-        "Blocked at edge" in msg
-        or "HTTP 429" in msg
-        or any(f"HTTP {code}" in msg for code in (500, 502, 503, 504))
-    )
+    return "Blocked at edge" in msg or "HTTP 429" in msg
 
 
 WORKSPACE_TAG = "vf-workspace"
@@ -195,34 +195,21 @@ async def _lan_group(
 ) -> AsyncIterator[str]:
     """Start and release the LAN and all its VMs together, including partial boots."""
     vms = list(members)
-    scope = run_scope()
-    rates = [
-        vm.config.creates_per_min
-        for vm in vms
-        if vm.config.creates_per_min and vm.config.creates_per_min > 0
-    ]
-    lan_per_sec = min([_LANS_PER_MIN, *rates]) / 60
-    limiter = CreationLimiter("prime-lan", scope, lan_per_sec)
+    limiter = _lan_limiter()
     async with leased_client() as client, AsyncExitStack() as stack:
 
         async def delete_network(network_id: str) -> None:
             try:
                 async for attempt in retrying(
-                    retries=3,
-                    give_up=_PermanentLanError,
+                    retries=2,
                     label=f"delete prime LAN {network_id}",
                 ):
                     with attempt:
                         try:
                             await client.delete_lan_network(network_id)
                         except Exception as exc:
-                            if (
-                                "HTTP 404" in str(exc)
-                                or "not found" in str(exc).lower()
-                            ):
+                            if "HTTP 404" in str(exc):
                                 return
-                            if not _is_transient_lan_error(exc):
-                                raise _PermanentLanError(str(exc)) from exc
                             raise
             except Exception:
                 logger.warning(
@@ -252,7 +239,7 @@ async def _lan_group(
                                     f"vf-{uuid.uuid4().hex[:16]}", rules=rules
                                 )
                             except Exception as exc:
-                                if not _is_transient_lan_error(exc):
+                                if not _is_rate_or_edge_block(exc):
                                     raise _PermanentLanError(str(exc)) from exc
                                 raise
                         stack.push_async_callback(teardown, network.id)

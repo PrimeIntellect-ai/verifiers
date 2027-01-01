@@ -324,6 +324,40 @@ fn mount_c(
     Ok(())
 }
 
+fn pin_ancestors(path: &Path) -> Result<()> {
+    let mut roots = vec![path.to_path_buf()];
+    if let Ok(canon) = fs::canonicalize(path)
+        && canon != path
+    {
+        roots.push(canon);
+    }
+    let mut seen: Vec<PathBuf> = Vec::new();
+    for candidate in &roots {
+        let mut ancestors: Vec<&Path> = candidate
+            .ancestors()
+            .skip(1)
+            .filter(|p| *p != Path::new("/") && !p.as_os_str().is_empty())
+            .collect();
+        ancestors.reverse();
+        for dir in ancestors {
+            if !dir.is_dir() || seen.iter().any(|p| p == dir) {
+                continue;
+            }
+            let path_str = std::str::from_utf8(dir.as_os_str().as_bytes())
+                .context("non-UTF8 ancestor path")?;
+            mount_c(
+                Some(path_str),
+                dir,
+                None,
+                (libc::MS_BIND | libc::MS_REC) as libc::c_ulong,
+                None,
+            )?;
+            seen.push(dir.to_path_buf());
+        }
+    }
+    Ok(())
+}
+
 fn bind_readonly(path: &Path) -> Result<()> {
     if !path.exists() {
         return Ok(());
@@ -396,6 +430,7 @@ pub fn run_ns_init(ready_fd: RawFd, state_dir: &str) -> Result<()> {
                 (libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC) as libc::c_ulong,
                 None,
             )?;
+            pin_ancestors(Path::new(TOOLS_DIR))?;
             bind_readonly(Path::new(TOOLS_DIR))?;
             bind_readonly(Path::new(CGROUP_ROOT))?;
             if let Ok(mountinfo) = fs::read_to_string("/proc/self/mountinfo") {
@@ -410,6 +445,7 @@ pub fn run_ns_init(ready_fd: RawFd, state_dir: &str) -> Result<()> {
             }
             let state = Path::new(state_dir);
             if state.is_dir() {
+                let _ = pin_ancestors(state);
                 let _ = mount_c(
                     Some("tmpfs"),
                     state,
