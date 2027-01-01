@@ -2,6 +2,8 @@ import json
 import os
 from typing import Literal
 
+from pydantic import NonNegativeInt
+
 from verifiers.v1.clients import ModelContext
 from verifiers.v1.configs.harness import HarnessConfig
 from verifiers.v1.configs.runtime import NetworkPolicyConfig
@@ -47,6 +49,12 @@ class BashHarnessConfig(HarnessConfig):
     """Context compaction. Auto-compaction by default; set `summarize_at_tokens`
     for a fixed threshold, and `null` (`"None"` in TOML) to disable it."""
 
+    max_format_retries: NonNegativeInt = 0
+    """Maximum nonfatal recovery nudges per rollout when a model emits an empty
+    normal-stop reply (`finish_reason == 'stop'`, no refusal, no text, and no tool
+    calls). Exhausting retries stops the rollout with `format_violation`. 0 (default)
+    disables recovery and keeps existing termination behavior."""
+
 
 class BashHarness(Harness[BashHarnessConfig]):
     APPENDS_SYSTEM_PROMPT = True
@@ -85,6 +93,8 @@ class BashHarness(Harness[BashHarnessConfig]):
         if tool_interception_url:
             args.append(f"--tool-interception-url={tool_interception_url}")
         args += compaction_args(self.config.compaction)
+        if self.config.max_format_retries:
+            args.append(f"--max-format-retries={self.config.max_format_retries}")
         if self.config.edit:
             args.append("--edit")
         if self.config.search:

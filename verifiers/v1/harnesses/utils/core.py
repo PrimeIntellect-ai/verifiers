@@ -800,6 +800,30 @@ async def gate_tool_call(
     return decision
 
 
+def format_recovery_message(choice: Choice, *, has_tools: bool) -> str | None:
+    """Return a recovery prompt for an empty normal-stop reply, else None.
+
+    Only triggers on `finish_reason == "stop"` with no refusal, no tool calls, and
+    empty/whitespace content so refusals, length cutoffs, and valid text containing
+    code/markup examples are never nudged.
+    """
+    message = choice.message
+    if choice.finish_reason != "stop":
+        return None
+    if getattr(message, "refusal", None):
+        return None
+    if message.tool_calls:
+        return None
+    if (message.content or "").strip():
+        return None
+    if has_tools:
+        return (
+            "Your previous response was empty (no text and no tool call). "
+            "Please either call a tool to continue or provide your final answer."
+        )
+    return "Your previous response was empty. Please provide your final answer."
+
+
 async def run_chat_loop(
     args: argparse.Namespace,
     compactor: "Compactor",
@@ -809,6 +833,8 @@ async def run_chat_loop(
     tool_client: httpx.AsyncClient | None,
 ) -> None:
     """Run the tool-calling conversation until a text-only reply or context exhaustion."""
+    format_retries = 0
+    max_format_retries = getattr(args, "max_format_retries", 0)
     while True:
         try:
             completion, messages = await compactor.complete(messages)
@@ -821,10 +847,23 @@ async def run_chat_loop(
             if compacting or not is_context_overflow(error):
                 raise
             return
-        message = completion.choices[0].message
+        choice = completion.choices[0]
+        message = choice.message
         messages.append(message.model_dump(exclude_none=True))
         if not message.tool_calls:
-            return
+            if max_format_retries <= 0:
+                return
+            feedback = format_recovery_message(choice, has_tools=bool(compactor.tools))
+            if feedback is None:
+                return
+            if format_retries >= max_format_retries:
+                raise CompactionFormatViolation(
+                    f"empty reply persisted after {max_format_retries} recovery retries"
+                )
+            format_retries += 1
+            # Do not compact on the recovery turn so the model sees the nudge verbatim.
+            messages.append({"role": "user", "content": feedback})
+            continue
         tool_result_tokens = 0
         for call in message.tool_calls:
             name = call.function.name
@@ -908,6 +947,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--compaction", action="store_true")
     parser.add_argument("--summarize-at-tokens", type=int)
     parser.add_argument("--compaction-attempts", type=int, default=COMPACTION_ATTEMPTS)
+    parser.add_argument("--max-format-retries", type=int, default=0)
     parser.add_argument("--edit", action="store_true")
     parser.add_argument("--search", action="store_true")
     parser.add_argument("--search-block", type=json.loads, default=[])

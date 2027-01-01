@@ -1,5 +1,7 @@
 from typing import Literal
 
+from pydantic import NonNegativeInt
+
 from verifiers.v1.clients import ModelContext
 from verifiers.v1.configs.harness import HarnessConfig
 from verifiers.v1.harness import Harness
@@ -20,6 +22,11 @@ class NullHarnessConfig(HarnessConfig):
     """Context compaction, off by default. Set it (e.g. an empty `[compaction]` table for
     auto thresholds, or `summarize_at_tokens`) to summarize the conversation and continue
     instead of ending the run when the context window fills."""
+    max_format_retries: NonNegativeInt = 0
+    """Maximum nonfatal recovery nudges per rollout when a model emits an empty
+    normal-stop reply (`finish_reason == 'stop'`, no refusal, no text, and no tool
+    calls). Exhausting retries stops the rollout with `format_violation`. 0 (default)
+    disables recovery and keeps existing termination behavior."""
 
 
 class NullHarness(Harness[NullHarnessConfig]):
@@ -47,6 +54,8 @@ class NullHarness(Harness[NullHarnessConfig]):
     ) -> ProgramResult:
         system_prompt, prompt = self.resolve_prompt(data)
         args = compaction_args(self.config.compaction)
+        if self.config.max_format_retries:
+            args.append(f"--max-format-retries={self.config.max_format_retries}")
         if tool_interception_url:
             args.append(f"--tool-interception-url={tool_interception_url}")
         return await launch_chat_program(
