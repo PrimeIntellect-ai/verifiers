@@ -261,8 +261,14 @@ def _drain_in_background(fd: int) -> None:
             os.close(copy)
 
 
-def run_bash(command: str) -> str:
+def _run_bash_detailed(command: str) -> tuple[str, dict[str, Any]]:
+    started = time.time()
+    cwd = os.getcwd()
     held_open = False
+    timed_out = False
+    returncode: int | None = None
+    size: int | None = None
+    truncated = False
     try:
         with subprocess.Popen(
             ["bash", "-c", command],
@@ -284,6 +290,7 @@ def run_bash(command: str) -> str:
                             exited = now
                         if exited is None:
                             if now >= deadline:
+                                timed_out = True
                                 raise subprocess.TimeoutExpired(
                                     process.args, BASH_TIMEOUT
                                 )
@@ -313,11 +320,15 @@ def run_bash(command: str) -> str:
                             else:
                                 selector.unregister(key.fileobj)
                     process.wait(timeout=max(0, deadline - time.monotonic()))
+            except subprocess.TimeoutExpired:
+                timed_out = True
+                raise
             finally:
                 # Do not communicate() here: descendants may still hold the pipes.
                 if process.returncode is None:
                     process.kill()
                     process.wait()
+                returncode = process.returncode
         size = stdout.size + stderr.size
         # Leave room for the note.
         budget = TOOL_OUTPUT_MAX_BYTES - (
@@ -332,6 +343,7 @@ def run_bash(command: str) -> str:
                 for output in (stdout, stderr)
             )
         else:
+            truncated = True
             marker = f"\n[... bash output truncated; {size} bytes total ...]\n"
             keep = (budget - len(marker.encode())) // 2
             # Preserve stdout-then-stderr ordering, including when just one is large.
@@ -341,9 +353,36 @@ def run_bash(command: str) -> str:
         text = text.replace("\r\n", "\n").replace("\r", "\n")
         if held_open:
             text += ("\n" if text and not text.endswith("\n") else "") + BACKGROUND_NOTE
-        return text
+        meta = {
+            "status": "ok" if returncode == 0 else "error",
+            "exit_code": returncode,
+            "timed_out": False,
+            "held_pipes": held_open,
+            "cwd": cwd,
+            "command": command if isinstance(command, str) else None,
+            "output_bytes": size,
+            "truncated": truncated,
+            "time": {"start": started, "end": time.time()},
+        }
+        return text, meta
     except Exception as e:  # noqa: BLE001 - tool failures are returned to the model
-        return f"error: {e}"
+        text = f"error: {e}"
+        meta = {
+            "status": "timeout" if timed_out else "error",
+            "exit_code": returncode,
+            "timed_out": timed_out,
+            "held_pipes": held_open,
+            "cwd": cwd,
+            "command": command if isinstance(command, str) else None,
+            "output_bytes": len(text.encode("utf-8")) if size is None else size,
+            "truncated": truncated,
+            "time": {"start": started, "end": time.time()},
+        }
+        return text, meta
+
+
+def run_bash(command: str) -> str:
+    return _run_bash_detailed(command)[0]
 
 
 def run_edit(path: str, old_str: str, new_str: str) -> str:
@@ -800,6 +839,32 @@ async def gate_tool_call(
     return decision
 
 
+async def report_tool_execution(
+    client: httpx.AsyncClient | None,
+    url: str,
+    api_key: str,
+    record: dict[str, Any],
+) -> None:
+    """Best-effort out-of-band provenance report to `POST /tool/result`."""
+    if client is None or not url:
+        return
+    try:
+        response = await client.post(
+            url,
+            json=record,
+            headers={"Authorization": f"Bearer {api_key}"},
+            timeout=5.0,
+        )
+        if response.is_error:
+            logging.getLogger(__name__).warning(
+                "tool execution report rejected: status=%s", response.status_code
+            )
+    except Exception:
+        logging.getLogger(__name__).warning(
+            "tool execution report failed", exc_info=True
+        )
+
+
 async def run_chat_loop(
     args: argparse.Namespace,
     compactor: "Compactor",
@@ -809,6 +874,7 @@ async def run_chat_loop(
     tool_client: httpx.AsyncClient | None,
 ) -> None:
     """Run the tool-calling conversation until a text-only reply or context exhaustion."""
+    result_url = getattr(args, "tool_result_url", "")
     while True:
         try:
             completion, messages = await compactor.complete(messages)
@@ -846,10 +912,11 @@ async def run_chat_loop(
                         str(denied.get("content", ""))
                     )
                     continue
+            bash_meta: dict[str, Any] | None = None
             try:
                 tool_args = json.loads(call.function.arguments or "{}")
             except json.JSONDecodeError as e:
-                content = f"error: invalid JSON in tool arguments ({e}); resend the call with valid JSON"
+                content: Any = f"error: invalid JSON in tool arguments ({e}); resend the call with valid JSON"
             else:
                 # Valid JSON can still be a non-object (`[]`, `42`, `null`).
                 if not isinstance(tool_args, dict):
@@ -857,9 +924,14 @@ async def run_chat_loop(
                 elif name in dispatch:
                     content = await call_mcp(servers, dispatch, name, tool_args)
                 elif name == "bash" and args.bash:
-                    content = await asyncio.to_thread(
-                        run_bash, tool_args.get("command", "")
-                    )
+                    if result_url:
+                        content, bash_meta = await asyncio.to_thread(
+                            _run_bash_detailed, tool_args.get("command", "")
+                        )
+                    else:
+                        content = await asyncio.to_thread(
+                            run_bash, tool_args.get("command", "")
+                        )
                 elif name == "edit" and args.edit:
                     content = await asyncio.to_thread(
                         run_edit,
@@ -881,6 +953,13 @@ async def run_chat_loop(
             tool_message = bound_tool_message(tool_message)
             messages.append(tool_message)
             tool_result_tokens += estimated_tokens(str(tool_message["content"]))
+            if bash_meta is not None:
+                await report_tool_execution(
+                    tool_client,
+                    result_url,
+                    args.api_key,
+                    {"tool_call_id": call.id, "tool": name, **bash_meta},
+                )
         if compactor.reached(completion, tool_result_tokens) and compactable(messages):
             messages = await compactor.compact(messages)
 
@@ -904,6 +983,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--initial-messages-file", default="")
     parser.add_argument("--mcp-config", default="")
     parser.add_argument("--tool-interception-url", default="")
+    parser.add_argument("--tool-result-url", default="")
     parser.add_argument("--bash", action="store_true")
     parser.add_argument("--compaction", action="store_true")
     parser.add_argument("--summarize-at-tokens", type=int)
@@ -927,8 +1007,11 @@ async def main() -> None:
         http_client=DefaultAsyncHttpxClient(verify=certifi.where()),
     )
     tool_client = (
-        httpx.AsyncClient(timeout=httpx.Timeout(None, connect=5.0))
-        if args.tool_interception_url
+        httpx.AsyncClient(
+            timeout=httpx.Timeout(None, connect=5.0),
+            verify=certifi.where(),
+        )
+        if args.tool_interception_url or args.tool_result_url
         else None
     )
     config = json.loads(args.mcp_config or "{}")

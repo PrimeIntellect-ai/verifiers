@@ -543,6 +543,7 @@ class RolloutSession:
                 len(self.trace.request_rewrites),
                 len(self.trace.response_rewrites),
             ),
+            "tool_executions": len(self.trace.tool_executions),
             "pins": [
                 (prefix, call_id, message.model_dump(mode="json"))
                 for (prefix, call_id), message in self.pinned_tool_results.items()

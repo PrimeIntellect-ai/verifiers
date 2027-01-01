@@ -65,8 +65,14 @@ from verifiers.v1.interception.tunnel import Tunnel, make_tunnel
 from verifiers.v1.interception.tunnel.base import HEALTH_PATH
 from verifiers.v1.semantic import ACPInfo, extract_acp_info, routing_session_id
 from verifiers.v1.session import IdempotentRequest, ReplayResponse, RolloutSession
-from verifiers.v1.trace import Error, ModelCall, PolicyEvent, TimeSpan
-from verifiers.v1.types import FinishReason, Response, ToolMessage, Usage
+from verifiers.v1.trace import Error, ModelCall, PolicyEvent, TimeSpan, ToolExecution
+from verifiers.v1.types import (
+    AssistantMessage,
+    FinishReason,
+    Response,
+    ToolMessage,
+    Usage,
+)
 from verifiers.v1.utils.aio import run_shielded
 from verifiers.v1.utils.format import format_time
 from verifiers.v1.utils.logging import clip, get_logger, isolated
@@ -716,6 +722,7 @@ class InterceptionServer(Interception):
         app.router.add_get("/state", self.handle_state_get)
         app.router.add_put("/state", self.handle_state_put)
         app.router.add_post("/tool", self.handle_tool)
+        app.router.add_post("/tool/result", self.handle_tool_result)
         # A launched tool server fetches its rollout's task here to run `setup_task` — the task
         # is never passed via env, only over this channel, keyed by the state bearer.
         app.router.add_get("/task", self.handle_task_get)
@@ -836,6 +843,54 @@ class InterceptionServer(Interception):
                 return web.json_response({"error": str(error)}, status=400)
             await session.flowing.wait()
             return web.json_response(verdict)
+
+    async def handle_tool_result(self, request: web.Request) -> web.Response:
+        """`POST /tool/result`: out-of-band structured execution provenance reported by a
+        harness after running (or denying) a tool call. Appends a `ToolExecution` record
+        to `Trace.tool_executions` without altering `ToolMessage.content`."""
+        session = self.sessions.get(
+            request.headers.get("Authorization", "").removeprefix("Bearer ")
+        )
+        if session is None or session.judge_only:
+            return web.json_response({"error": "unauthorized"}, status=401)
+        session.adopt(asyncio.current_task())
+        if session.released:
+            return web.json_response({"error": "rollout concluded"}, status=409)
+        try:
+            body = from_json(await request.read())
+            record = ToolExecution.model_validate(body)
+        except (ValueError, ValidationError) as error:
+            return web.json_response({"error": str(error)}, status=400)
+        if not record.tool_call_id:
+            return web.json_response(
+                {"error": "tool_call_id must be non-empty"}, status=400
+            )
+        # Always resolve node attribution server-side; ignore caller-supplied values.
+        record.node = None
+        with session.waits():
+            await session.flowing.wait()
+            with session.committing():
+                for index in range(len(session.trace.nodes) - 1, -1, -1):
+                    message = session.trace.nodes[index].message
+                    if (
+                        isinstance(message, AssistantMessage)
+                        and message.tool_calls
+                        and any(
+                            call.id == record.tool_call_id
+                            for call in message.tool_calls
+                        )
+                    ):
+                        record.node = index
+                        break
+                if any(
+                    existing.node == record.node
+                    and existing.tool_call_id == record.tool_call_id
+                    for existing in session.trace.tool_executions
+                ):
+                    return web.json_response({"ok": True, "duplicate": True})
+                session.trace.tool_executions.append(record)
+                session.trace.notify()
+        return web.json_response({"ok": True})
 
     def record_call(
         self,

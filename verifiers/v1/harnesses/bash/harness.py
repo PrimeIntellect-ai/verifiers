@@ -47,6 +47,11 @@ class BashHarnessConfig(HarnessConfig):
     """Context compaction. Auto-compaction by default; set `summarize_at_tokens`
     for a fixed threshold, and `null` (`"None"` in TOML) to disable it."""
 
+    record_tool_executions: bool = False
+    """Opt-in out-of-band Bash execution diagnostics (`Trace.tool_executions`): exit
+    codes, timeouts, held pipes, and output truncation reported to `/tool/result`
+    without altering `ToolMessage.content`."""
+
 
 class BashHarness(Harness[BashHarnessConfig]):
     APPENDS_SYSTEM_PROMPT = True
@@ -84,6 +89,13 @@ class BashHarness(Harness[BashHarnessConfig]):
         args = ["--bash"]
         if tool_interception_url:
             args.append(f"--tool-interception-url={tool_interception_url}")
+        if self.config.record_tool_executions:
+            result_url = (
+                f"{tool_interception_url.rstrip('/')}/result"
+                if tool_interception_url
+                else f"{endpoint.rstrip('/').removesuffix('/v1')}/tool/result"
+            )
+            args.append(f"--tool-result-url={result_url}")
         args += compaction_args(self.config.compaction)
         if self.config.edit:
             args.append("--edit")
