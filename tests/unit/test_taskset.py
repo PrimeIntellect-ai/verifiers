@@ -91,8 +91,9 @@ def test_include_keeps_tasks_that_any_list_names() -> None:
 
 def test_keys_match_the_keys_traces_record(tmp_path) -> None:
     prompt = tmp_path / "prompt.txt"
-    prompt.write_text("be brief")
+    prompt.write_text("संक्षेप में जवाब दें", encoding="utf-8-sig")
     taskset = FiniteTaskset(vf.TasksetConfig(system_prompt=prompt))
+    assert taskset.system_prompt == "संक्षेप में जवाब दें"
     key = list(taskset)[4].key
     assert idxs(taskset.include(keys=[key])) == [4]
     assert 4 not in idxs(taskset.exclude(keys=[key]))
