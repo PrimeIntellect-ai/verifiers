@@ -6,10 +6,8 @@ from decimal import Decimal, InvalidOperation
 from itertools import chain
 from typing import TYPE_CHECKING
 
-from math_verify import parse, verify
-from math_verify.errors import TimeoutException as MathVerifyTimeout
-
 from verifiers.v1.errors import SandboxError
+from verifiers.v1.utils.math import compare_math_answers
 
 if TYPE_CHECKING:
     from verifiers.v1.runtimes import Runtime
@@ -118,23 +116,9 @@ def verify_boxed_math_answer(
     gold = (extract_boxed_answer(answer, strict=True) or answer).strip()
     if not prediction or not gold:
         return 0.0
-
-    # math-verify expects both sides as boxed math expressions.
-    try:
-        parsed_gold = parse(f"\\boxed{{{gold}}}", parsing_timeout=timeout_seconds)
-        parsed_prediction = parse(
-            f"\\boxed{{{prediction}}}",
-            parsing_timeout=timeout_seconds,
-        )
-        return float(
-            verify(
-                parsed_gold,
-                parsed_prediction,
-                timeout_seconds=timeout_seconds,
-            )
-        )
-    except (Exception, MathVerifyTimeout):  # noqa: BLE001 - malformed answers score zero
-        return 0.0
+    return float(
+        compare_math_answers(gold, prediction, timeout_seconds=timeout_seconds)
+    )
 
 
 def compare_stdout_results(

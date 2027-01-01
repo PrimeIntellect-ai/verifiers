@@ -18,7 +18,6 @@ CONFIG_TREE_PACKAGES = {
     "pydantic_core",
     "renderers",
     "tomli",
-    "tomli_w",
     "typing_extensions",
     "typing_inspection",
     "verifiers",

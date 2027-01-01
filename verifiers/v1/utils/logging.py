@@ -8,14 +8,13 @@ inherit the scope they start in. Ids are shortened to `ID_CHARS`: a prefix of th
 full id, so it still greps against stored traces.
 
 The library (`verifiers.v1`) logs via stdlib logging and is silent by default
-(a NullHandler on the package root). A CLI opts in: it points loguru at
-stderr — so logs never mix with the results printed to stdout — and installs an
-`InterceptHandler` on the `verifiers.v1` logger so those records render through
-loguru. Mirrors prime-rl's `intercept_vf_logging`.
+(a NullHandler on the package root). A CLI opts in via `setup_logging`: it routes
+`verifiers.v1` records to stderr — so logs never mix with the results printed to
+stdout — and optionally to a file.
 """
 
-import inspect
 import logging
+import os
 import sys
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -23,9 +22,15 @@ from contextvars import ContextVar
 from pathlib import Path
 
 LIBRARY_LOGGER = "verifiers.v1"
-FORMAT = (
-    "<dim>{time:HH:mm:ss}</dim> <level>{level: >7}</level> <level>{message}</level>"
-)
+_DIM = "\x1b[2m"
+_RESET = "\x1b[0m"
+_LEVEL_COLORS = {
+    logging.DEBUG: "\x1b[36m",
+    logging.INFO: "\x1b[1m",
+    logging.WARNING: "\x1b[33m",
+    logging.ERROR: "\x1b[31m",
+    logging.CRITICAL: "\x1b[1;31m",
+}
 
 ID_CHARS = 8
 
@@ -112,40 +117,45 @@ def isolated() -> Iterator[None]:
             var.reset(token)
 
 
-class InterceptHandler(logging.Handler):
-    """Forward stdlib log records into loguru, preserving level and call site."""
+class _Formatter(logging.Formatter):
+    def __init__(self, *, color: bool = False) -> None:
+        super().__init__(datefmt="%H:%M:%S")
+        self._color = color
 
-    def emit(self, record: logging.LogRecord) -> None:
-        from loguru import logger
-
-        try:
-            level = logger.level(record.levelname).name
-        except ValueError:
-            level = record.levelno
-        # Step out of this handler, then past stdlib logging's frames, to the call site.
-        frame, depth = inspect.currentframe(), 0
-        while frame and (depth == 0 or frame.f_code.co_filename == logging.__file__):
-            frame = frame.f_back
-            depth += 1
-        logger.opt(depth=depth, exception=record.exc_info).log(
-            level, record.getMessage()
-        )
+    def format(self, record: logging.LogRecord) -> str:
+        timestamp = self.formatTime(record, self.datefmt)
+        level = f"{record.levelname:>7}"
+        message = record.getMessage()
+        if record.exc_info:
+            message = f"{message}\n{self.formatException(record.exc_info)}"
+        if not self._color:
+            return f"{timestamp} {level} {message}"
+        color = _LEVEL_COLORS.get(record.levelno, "")
+        return f"{_DIM}{timestamp}{_RESET} {color}{level} {message}{_RESET}"
 
 
 def setup_logging(level: str = "INFO", log_file: str | None = None) -> None:
-    """Route the library's stdlib logs through loguru, to stderr and, when given, a
-    `log_file`."""
-    # Library modules import this file, and only the CLIs need loguru.
-    from loguru import logger
-
+    """Route the library's stdlib logs to stderr and, when given, a `log_file`."""
     lvl = level.upper()
-    logger.remove()
-    logger.add(sys.stderr, level=lvl, format=FORMAT)
+    library = logging.getLogger(LIBRARY_LOGGER)
+    for handler in library.handlers:
+        handler.close()
+    library.handlers.clear()
+
+    use_color = bool(
+        getattr(sys.stderr, "isatty", lambda: False)()
+    ) and not os.environ.get("NO_COLOR")
+    stderr_handler = logging.StreamHandler(sys.stderr)
+    stderr_handler.setLevel(lvl)
+    stderr_handler.setFormatter(_Formatter(color=use_color))
+    library.addHandler(stderr_handler)
+
     if log_file is not None:
         Path(log_file).parent.mkdir(parents=True, exist_ok=True)
-        logger.add(log_file, level=lvl, format=FORMAT)
-    library = logging.getLogger(LIBRARY_LOGGER)
-    library.handlers.clear()
-    library.addHandler(InterceptHandler())
+        file_handler = logging.FileHandler(log_file, encoding="utf-8")
+        file_handler.setLevel(lvl)
+        file_handler.setFormatter(_Formatter(color=False))
+        library.addHandler(file_handler)
+
     library.setLevel(lvl)
     library.propagate = False
