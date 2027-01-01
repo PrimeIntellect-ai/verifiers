@@ -18,13 +18,35 @@ from contextlib import AsyncExitStack, asynccontextmanager
 
 from prime_sandboxes import LanRule
 
+from verifiers.v1.errors import SandboxError
 from verifiers.v1.runtimes import PrimeBackend, PrimeConfig, RuntimeBackend
 from verifiers.v1.runtimes.backends.prime import _can_gang, leased_client
 from verifiers.v1.runtimes.base import register
+from verifiers.v1.runtimes.limiters import CreationLimiter
 from verifiers.v1.utils.aio import run_concurrently, run_shielded
 from verifiers.v1.utils.logging import get_logger
+from verifiers.v1.utils.retries import retrying
+from verifiers.v1.utils.scope import run_scope
 
 logger = get_logger(__name__)
+
+# Pace concurrent `POST /sandbox/networks` bursts across worker processes sharing a
+# run scope (`VF_RUN_ID`) so multi-task rollouts do not trip edge burst blocks.
+_LANS_PER_MIN = 240
+
+
+class _PermanentLanError(Exception):
+    pass
+
+
+def _is_transient_lan_error(exc: BaseException) -> bool:
+    msg = str(exc)
+    return (
+        "Blocked at edge" in msg
+        or "HTTP 429" in msg
+        or any(f"HTTP {code}" in msg for code in (500, 502, 503, 504))
+    )
+
 
 WORKSPACE_TAG = "vf-workspace"
 HARNESS_TAG = "vf-harness"
@@ -173,11 +195,35 @@ async def _lan_group(
 ) -> AsyncIterator[str]:
     """Start and release the LAN and all its VMs together, including partial boots."""
     vms = list(members)
+    scope = run_scope()
+    rates = [
+        vm.config.creates_per_min
+        for vm in vms
+        if vm.config.creates_per_min and vm.config.creates_per_min > 0
+    ]
+    lan_per_sec = min([_LANS_PER_MIN, *rates]) / 60
+    limiter = CreationLimiter("prime-lan", scope, lan_per_sec)
     async with leased_client() as client, AsyncExitStack() as stack:
 
         async def delete_network(network_id: str) -> None:
             try:
-                await client.delete_lan_network(network_id)
+                async for attempt in retrying(
+                    retries=3,
+                    give_up=_PermanentLanError,
+                    label=f"delete prime LAN {network_id}",
+                ):
+                    with attempt:
+                        try:
+                            await client.delete_lan_network(network_id)
+                        except Exception as exc:
+                            if (
+                                "HTTP 404" in str(exc)
+                                or "not found" in str(exc).lower()
+                            ):
+                                return
+                            if not _is_transient_lan_error(exc):
+                                raise _PermanentLanError(str(exc)) from exc
+                            raise
             except Exception:
                 logger.warning(
                     "Failed to delete private LAN %s", network_id, exc_info=True
@@ -193,11 +239,30 @@ async def _lan_group(
             )
 
         async def create() -> str:
-            network = await client.create_lan_network(
-                f"vf-{uuid.uuid4().hex[:16]}", rules=rules
-            )
-            stack.push_async_callback(teardown, network.id)
-            return network.id
+            try:
+                async for attempt in retrying(
+                    retries=5,
+                    give_up=_PermanentLanError,
+                    label="create prime LAN",
+                ):
+                    with attempt:
+                        async with limiter:
+                            try:
+                                network = await client.create_lan_network(
+                                    f"vf-{uuid.uuid4().hex[:16]}", rules=rules
+                                )
+                            except Exception as exc:
+                                if not _is_transient_lan_error(exc):
+                                    raise _PermanentLanError(str(exc)) from exc
+                                raise
+                        stack.push_async_callback(teardown, network.id)
+                        return network.id
+            except _PermanentLanError as exc:
+                cause = exc.__cause__ or exc
+                raise SandboxError(f"prime LAN provisioning failed: {cause}") from cause
+            except Exception as exc:
+                raise SandboxError(f"prime LAN provisioning failed: {exc}") from exc
+            raise AssertionError("unreachable")
 
         network_id = await run_shielded(create())
         for vm, tags in members.items():

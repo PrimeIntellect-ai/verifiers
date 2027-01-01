@@ -32,7 +32,6 @@ const MAX_HEADROOM_BYTES: u64 = 1024 * 1024 * 1024;
 const MIN_AGENT_MEMORY_BYTES: u64 = 256 * 1024 * 1024;
 
 // Linux capability and prctl constants from <linux/capability.h> and <sys/prctl.h>.
-const PR_SET_DUMPABLE: libc::c_int = 4;
 const PR_CAPBSET_DROP: libc::c_int = 24;
 const PR_CAP_AMBIENT: libc::c_int = 47;
 const PR_CAP_AMBIENT_CLEAR_ALL: libc::c_ulong = 4;
@@ -437,8 +436,12 @@ pub fn run_ns_init(ready_fd: RawFd, state_dir: &str) -> Result<()> {
         }
         unsafe {
             let _ = libc::prctl(libc::PR_SET_NAME, c"vf-ns-init".as_ptr(), 0, 0, 0);
-            let _ = libc::prctl(PR_SET_DUMPABLE, 0, 0, 0, 0);
-            let _ = drop_all_caps();
+            // Keep `dumpable = 1` and only `CAP_SYS_ADMIN` in `permitted` (with
+            // `effective = 0`): a root `vf-worker` with `CAP_SYS_ADMIN` but without
+            // `CAP_SYS_PTRACE` can still open `/proc/<pid>/ns/*`, while confined
+            // commands (which drop `CAP_SYS_ADMIN` and `CAP_SYS_PTRACE`) fail
+            // `cap_issubset` and cannot ptrace or inspect PID 1.
+            let _ = retain_only_sys_admin_permitted();
         }
         let mut sigchld: libc::sigset_t = unsafe { std::mem::zeroed() };
         unsafe {
@@ -722,13 +725,14 @@ impl Confinement {
     }
 }
 
-unsafe fn drop_all_caps() -> io::Result<()> {
+unsafe fn retain_only_sys_admin_permitted() -> io::Result<()> {
     let _ = unsafe { libc::prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_CLEAR_ALL, 0, 0, 0) };
     let hdr = CapUserHeader {
         version: LINUX_CAPABILITY_VERSION_3,
         pid: 0,
     };
-    let data = [CapUserData::default(); 2];
+    let mut data = [CapUserData::default(); 2];
+    data[(CAP_SYS_ADMIN >> 5) as usize].permitted = 1u32 << (CAP_SYS_ADMIN & 31);
     if unsafe { libc::syscall(libc::SYS_capset, &hdr, data.as_ptr()) } < 0 {
         return Err(io::Error::last_os_error());
     }
