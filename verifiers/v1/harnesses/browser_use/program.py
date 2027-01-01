@@ -197,22 +197,51 @@ def read_staged(path: str) -> bytes:
     return data
 
 
-def parse_args() -> argparse.Namespace:
+def resolve_wire(args: argparse.Namespace) -> None:
+    """Read and unlink `--wire-file` (when given) and populate wire arguments."""
+    if args.wire_file:
+        raw = json.loads(read_staged(args.wire_file))
+        if not isinstance(raw, dict):
+            raise ValueError(
+                f"wire file must contain a JSON object, got {type(raw).__name__}"
+            )
+        for field in ("base_url", "api_key", "model"):
+            if not getattr(args, field):
+                value = raw.get(field)
+                if value is not None:
+                    if not isinstance(value, str):
+                        raise ValueError(
+                            f"wire field {field!r} must be a string, got {type(value).__name__}"
+                        )
+                    setattr(args, field, value)
+    missing = [
+        field for field in ("base_url", "api_key", "model") if not getattr(args, field)
+    ]
+    if missing:
+        raise ValueError(f"missing required wire fields: {', '.join(missing)}")
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--base-url", required=True)
-    parser.add_argument("--api-key", required=True)
-    parser.add_argument("--model", required=True)
+    parser.add_argument("--wire-file", default="")
+    parser.add_argument("--base-url", default="")
+    parser.add_argument("--api-key", default="")
+    parser.add_argument("--model", default="")
     parser.add_argument("--state-dir", required=True)
     parser.add_argument("--browser", default="chromium")
     parser.add_argument("--cdp-url", default="")
     parser.add_argument("--system-prompt-file", default="")
     parser.add_argument("--initial-messages-file", default="")
     parser.add_argument("--mcp-config", default="")
-    return parser.parse_args()
+    args = parser.parse_args(argv)
+    if not args.wire_file and not (args.base_url and args.api_key and args.model):
+        parser.error("provide --wire-file or all of --base-url, --api-key, and --model")
+    return args
 
 
 async def main() -> None:
     args = parse_args()
+    resolve_wire(args)
     system_prompt = read_staged(args.system_prompt_file).decode()
     initial = json.loads(read_staged(args.initial_messages_file) or b"[]")
     state_dir = Path(args.state_dir)

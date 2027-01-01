@@ -33,8 +33,9 @@ def bundle_program(program: str, *modules: ModuleType) -> str:
 
 
 # The shared Null/Bash chat program is the utils modules themselves: `core` ends with
-# the `__main__` entry point, so the program text is only the script metadata. Secrets
-# use argv so tools do not inherit them.
+# the `__main__` entry point, so the program text is only the script metadata. Wire
+# arguments (endpoint, key, model) are staged in a file that the program reads and
+# unlinks at startup so neither argv nor tool subprocess environments expose them.
 CHAT_PROGRAM = (
     '# /// script\n# requires-python = ">=3.10"\n'
     '# dependencies = ["openai", "mcp==2.3.0", "httpx", "httpx2", "tenacity", "certifi"]\n'
@@ -78,10 +79,10 @@ async def stage_text(
 ) -> str:
     """Write `text` to a new file in `runtime` and return its path.
 
-    Prompt text reaches programs by file, never on argv: an agent's `pkill -f <word>`
-    kills every process whose command line contains the word, and Linux caps one
-    argument at 128 KiB. Each call gets its own path, so concurrent launches on one
-    trace do not collide. The program that reads the file deletes it."""
+    Prompt text and wire arguments reach programs by file, never on argv: an agent's
+    `pkill -f <word>` kills every process whose command line contains the word, and
+    Linux caps one argument at 128 KiB. Each call gets its own path, so concurrent
+    launches on one trace do not collide. The program that reads the file deletes it."""
     stem, dot, suffix = name.partition(".")
     path = runtime.temp_path(
         f"{stem}-{trace.id}-{uuid.uuid4().hex[:8]}{dot}{suffix}", env=env
@@ -107,20 +108,29 @@ async def launch_chat_program(
     activate: bool = True,
 ) -> ProgramResult:
     """Prepare and run a standalone chat program with the shared wire arguments."""
-    args = [
-        f"--base-url={endpoint}",
-        f"--api-key={secret}",
-        f"--model={ctx.model}",
-        *extra_args,
-    ]
     process_env = env if env is not None else {**config.resolved_env}
-    prompt_files = []
+    staged_files: list[str] = []
     try:
+        wire_path = await stage_text(
+            runtime,
+            trace,
+            "wire.json",
+            json.dumps(
+                {
+                    "base_url": endpoint,
+                    "api_key": secret,
+                    "model": ctx.model,
+                }
+            ),
+            env=process_env,
+        )
+        staged_files.append(wire_path)
+        args = [f"--wire-file={wire_path}", *extra_args]
         if system_prompt:
             path = await stage_text(
                 runtime, trace, "system-prompt.txt", system_prompt, env=process_env
             )
-            prompt_files.append(path)
+            staged_files.append(path)
             args.append(f"--system-prompt-file={path}")
         if mcp_urls:
             mcp_headers = config.resolve_mcp_headers(mcp_urls)
@@ -151,7 +161,7 @@ async def launch_chat_program(
                 json.dumps(initial),
                 env=process_env,
             )
-            prompt_files.append(path)
+            staged_files.append(path)
             args.append(f"--initial-messages-file={path}")
         program = await runtime.prepare_uv_script(
             source, config.resolved_env, activate=activate
@@ -160,14 +170,14 @@ async def launch_chat_program(
             [*program, *args], process_env, program=current_program.get()
         )
     finally:
-        for path in prompt_files:
+        for path in staged_files:
             try:
-                await remove_dir(runtime, path, "prompt file")
+                await remove_dir(runtime, path, "staged file")
             except Exception as error:
                 # Teardown is the backstop if the runtime is gone or the agent
                 # changed permissions. Preserve the result or original failure.
                 logger.warning(
-                    "Failed to clean up prompt file - %s: %s",
+                    "Failed to clean up staged file - %s: %s",
                     type(error).__name__,
                     clip(str(error)),
                     exc_info=logger.isEnabledFor(logging.DEBUG),
