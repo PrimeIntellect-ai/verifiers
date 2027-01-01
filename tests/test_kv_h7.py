@@ -190,12 +190,14 @@ def test_kv_info_result_raises_keyerror_with_valid_keys(monkeypatch):
 
 
 def test_kv_system_prompt_contains_mid_episode_quick_reference():
-    for prompt in (KV_SYSTEM_PROMPT, STATELESS_KV_SYSTEM_PROMPT):
-        assert "kv.info()['live_tokens']" in prompt
-        assert "kv.messages()" in prompt
-        assert "kv.evict(" in prompt
-        assert "kv.commit()" in prompt
-        assert "not just at turn 0" in prompt.lower()
+    assert "kv.info()['live_tokens']" in KV_SYSTEM_PROMPT
+    assert "kv.messages()" in KV_SYSTEM_PROMPT
+    assert "kv.pin(" in KV_SYSTEM_PROMPT
+    assert "kv.evict(" in KV_SYSTEM_PROMPT
+    assert "kv.commit()" in KV_SYSTEM_PROMPT
+    assert "not just at turn 0" in KV_SYSTEM_PROMPT.lower()
+    # Keep STATELESS_KV_SYSTEM_PROMPT free of deletion-biased snippets so kv.merge/probe benchmarks stay unbiased
+    assert "role == 'tool'" not in STATELESS_KV_SYSTEM_PROMPT
 
 
 # ---------------------------------------------------------------------------

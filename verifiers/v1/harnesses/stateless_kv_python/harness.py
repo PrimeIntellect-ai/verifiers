@@ -59,13 +59,6 @@ Core `kv` API (`kv.messages()`, `kv.turns()`, `kv.find(...)`, `span.find(...)`, 
   - `kv.scale(span, k=..., v=..., scope="full_attn")` / `kv.affine(span, k_scale=..., v_scale=..., k_bias=..., v_bias=...)` — in-place K/V tensor scaling/steering (does NOT free `live_tokens`).
   - `kv.copy(src, dst, alpha=...)` / `kv.merge(sources, dst=None, weights=..., evict_sources=True)` — positional KV blend over `[:min(len(src), len(dst))]` (when `dst=None`, folds `sources[1:]` into `sources[0]`). Note: `kv.read_text(dst)` decodes original token IDs and does NOT reflect in-place KV-tensor blends; read merged spans via your own attention.
 
-Quick reference (run mid-episode after bulky tool outputs arrive, not just at turn 0):
-```python
-live = kv.info()['live_tokens']
-stale = [m for m in kv.messages()[1:-2] if m.role == 'tool' and m.length > 500 and not m.pinned]
-if stale: kv.evict(stale); kv.commit()
-```
-
 Runtime rules:
 - Each `ipython` call runs in a fresh, stateless Python process with no writable disk, no shell, and no network.
 - Variables do NOT persist across tool calls. Your live GPU KV cache is your ONLY persistent memory across turns — manage it via the `kv` API to stay within your live KV budget."""

@@ -51,10 +51,10 @@ Core `kv` API (`kv.messages()`, `kv.turns()`, `kv.find(...)`, and `kv.slice(...)
   - `kv.scale(span, k=..., v=..., scope="full_attn")` / `kv.affine(span, k_scale=..., v_scale=..., k_bias=..., v_bias=...)` — adjust the influence of specific spans in attention.
   - `kv.copy(src, dst, alpha=...)` / `kv.merge(sources, dst, weights=..., evict_sources=True)` — consolidate or blend KV representations across spans.
 
-Quick reference (run mid-episode after bulky tool outputs arrive, not just at turn 0):
+Quick reference (clean proactively mid-episode as phases finish, not just at turn 0 or near the limit):
 ```python
-live = kv.info()['live_tokens']
-stale = [m for m in kv.messages()[1:-2] if m.role == 'tool' and m.length > 500 and not m.pinned]
+live = kv.info()['live_tokens']  # check live KV tokens; pin key specs/diffs with kv.pin(...)
+stale = [m for m in kv.messages()[1:-2] if m.length > 400 and not m.pinned]  # or slice noisy spans via kv.find/kv.slice
 if stale: kv.evict(stale); kv.commit()
 ```
 
