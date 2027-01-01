@@ -9,7 +9,7 @@ from typing import Literal
 from verifiers.v1.acp import ACPConfig, ACPHarness, ACPTurn, JsonObject
 from verifiers.v1.clients import ModelContext
 from verifiers.v1.configs.harness import DialectName, HarnessConfig, PinnedVersion
-from verifiers.v1.errors import InterceptionError
+from verifiers.v1.errors import HarnessError, InterceptionError
 from verifiers.v1.harnesses.utils.install import RELEASE, ensure_installed, remove_dir
 from verifiers.v1.harnesses.utils.replay import drop_blank_text
 from verifiers.v1.runtimes import Runtime
@@ -278,11 +278,27 @@ class AntigravityHarness(ACPHarness[AntigravityHarnessConfig]):
         state_dir = config.env["VF_AGY_STATE_DIR"]
         gemini_dir = f"{state_dir}/gemini"
         hooks_path = f"{gemini_dir}/config/hooks.json"
-        gate_program = await runtime.prepare_uv_script(
+        python, script = await runtime.prepare_uv_script(
             GATE_HOOK,
             {**self.config.resolved_env, "UV_FROZEN": "false"},
             activate=False,
         )
+        # agy starts a fresh hook for every call. Resolve uv's symlink inside the
+        # runtime now so pruning the cache mid-rollout can't break this stdlib-only hook.
+        base = await runtime.run(
+            [
+                python,
+                "-IS",
+                "-c",
+                "import os, sys; print(os.path.realpath(sys.executable))",
+            ],
+            {},
+        )
+        if base.exit_code or not base.stdout.strip():
+            raise HarnessError(
+                f"Cannot resolve Antigravity tool gate Python: {base.stderr.strip()}"
+            )
+        gate_program = [base.stdout.strip(), "-IS", script]
         config.env["VF_AGY_GATE_URL"] = url
         config.env["VF_AGY_GATE_SECRET"] = secret
         existing = await runtime.read(hooks_path)
