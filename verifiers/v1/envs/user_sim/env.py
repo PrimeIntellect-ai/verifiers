@@ -45,7 +45,7 @@ class UserSimEnvConfig(vf.EnvConfig):
     and `{done}` with the done marker (plain replacement, braces in the text are
     safe)."""
     done_marker: str = Field(DONE, min_length=1)
-    """The user ends the conversation by replying with this marker."""
+    """The user ends the conversation with a reply that contains this marker."""
 
 
 class UserSimEnv(vf.Env[UserSimEnvConfig]):
@@ -82,9 +82,9 @@ class UserSimEnv(vf.Env[UserSimEnvConfig]):
             # run-away exchange ends through the user agent's own `max_turns`
             # (its segment comes back `terminated`), not a separate counter.
             ask = await sim.turn("Hello! How can I help you today?")
-            while (
-                not ask.terminated and ask.last_reply.strip() != self.config.done_marker
-            ):
+            # The marker ends the exchange wherever it appears: a modeled user often
+            # adds a sign-off or formatting to it, whatever the persona says.
+            while not ask.terminated and self.config.done_marker not in ask.last_reply:
                 answer = await assistant.turn(ask.last_reply)
                 if answer.terminated:
                     break
