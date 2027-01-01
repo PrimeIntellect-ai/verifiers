@@ -36,6 +36,24 @@ class FakeClient:
         self.deleted.append(sandbox_id)
 
 
+@pytest.mark.parametrize(
+    ("config", "lists"),
+    [
+        (PrimeConfig(), {"network_denylist": []}),
+        (PrimeConfig(allow=["example.com"]), {}),
+        (PrimeConfig(block=["example.com"]), {}),
+        (PrimeConfig(checkpoint="ckpt"), {}),
+    ],
+)
+def test_only_unrestricted_fresh_boxes_ask_for_allow_all(monkeypatch, config, lists):
+    monkeypatch.setattr(prime, "ensure_prime_auth", lambda: None)
+    request = PrimeBackend(config)._create_request("scope")
+    sent = request.model_dump(
+        include={"network_allowlist", "network_denylist"}, exclude_none=True
+    )
+    assert sent == lists
+
+
 def test_a_memory_restore_retry_deletes_the_box_that_died(monkeypatch):
     client = FakeClient()
     monkeypatch.setattr(prime, "ensure_prime_auth", lambda: None)
