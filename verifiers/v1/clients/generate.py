@@ -176,14 +176,30 @@ def _parse_packed_completion_logprobs(
     packed: Mapping[str, Any], completion_ids: list[int]
 ) -> np.ndarray:
     """prime-rl's packed form: base64 float32 ``{data, shape, dtype}``, one per token."""
-    values = np.frombuffer(base64.b64decode(packed["data"]), dtype=packed["dtype"])
+    if (
+        not isinstance(packed, Mapping)
+        or packed.get("dtype") != "float32"
+        or packed.get("shape") != [len(completion_ids)]
+        or type(packed["shape"][0]) is not int
+    ):
+        raise MalformedGenerateResponseError(
+            "Expected choice.completion_logprobs to be a float32 vector with one value per token"
+        )
+    try:
+        values = np.frombuffer(
+            base64.b64decode(packed["data"], validate=True), dtype=np.float32
+        )
+    except (KeyError, TypeError, ValueError, binascii.Error) as exc:
+        raise MalformedGenerateResponseError(
+            "Invalid choice.completion_logprobs data"
+        ) from exc
     valid = np.isfinite(values) & (values > VLLM_LOGPROB_SENTINEL)
     if len(values) != len(completion_ids) or not valid.all():
         raise MalformedGenerateResponseError(
             f"Engine response choice.completion_logprobs: {len(values)} values for "
             f"{len(completion_ids)} completion tokens, or a non-finite or missing (-9999) logprob."
         )
-    return values.astype(np.float32, copy=False)
+    return values
 
 
 def _decode_compact_logprobs(
