@@ -63,3 +63,45 @@ def test_parse_judge_choice_prefers_final_marker_then_boxed() -> None:
     assert (
         vf.parse_judge_choice("Draft: \\boxed{A}\nAnswer: B", choices=("A", "B")) == "A"
     )
+
+
+def test_parse_judge_choice_rejects_unclosed_think_after_closed_block() -> None:
+    assert (
+        vf.parse_judge_choice("<think>Final verdict: yes", choices=("yes", "no"))
+        is None
+    )
+    assert (
+        vf.parse_judge_choice(
+            "<think>initial check</think><think>Final verdict: yes",
+            choices=("yes", "no"),
+        )
+        is None
+    )
+    assert (
+        vf.parse_judge_choice(
+            "<think>initial check</think>\n<think>Final verdict: yes",
+            choices=("yes", "no"),
+        )
+        is None
+    )
+    assert (
+        vf.parse_judge_choice(
+            "<think>step 1</think><think>step 2</think>Final verdict: yes",
+            choices=("yes", "no"),
+        )
+        == "yes"
+    )
+
+
+def test_verify_boxed_math_answer_rejects_unclosed_think_after_closed_block() -> None:
+    assert vf.verify_boxed_math_answer("<think>\\boxed{42}", "42") == 0.0
+    assert (
+        vf.verify_boxed_math_answer("<think>step 1</think><think>\\boxed{42}", "42")
+        == 0.0
+    )
+    assert (
+        vf.verify_boxed_math_answer(
+            "<think>step 1</think><think>step 2</think>\\boxed{42}", "42"
+        )
+        == 1.0
+    )
