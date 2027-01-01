@@ -124,6 +124,95 @@ async def test_defer_scoring_defers_only_task_scoring() -> None:
     assert trace.reward == 0.0
 
 
+class ReplyTask(vf.Task):
+    @vf.reward(weight=-1)
+    async def empty(self, trace: vf.Trace) -> float:
+        return float(not trace.last_reply)
+
+    @vf.reward
+    async def stats(self, trace: vf.Trace) -> dict[str, float | None]:
+        reply = trace.last_reply
+        return {
+            "characters": float(len(reply)),
+            "ascii": float(reply.isascii()) if reply else None,
+        }
+
+
+@pytest.mark.parametrize("duplicate_first", [True, False])
+async def test_duplicate_rejects_the_whole_reward_mapping(
+    duplicate_first: bool,
+) -> None:
+    class OverlappingTask(ReplyTask):
+        @vf.reward
+        async def stats(self, trace: vf.Trace) -> dict[str, float | None]:
+            reply = trace.last_reply
+            scores = {"empty": float(not reply), "ascii": float(reply.isascii())}
+            return scores if duplicate_first else dict(reversed(scores.items()))
+
+    task = OverlappingTask(vf.TaskData(idx=0, prompt=None))
+    trace = vf.Trace(
+        agent=vf.AgentInfo(config=vf.AgentConfig()),
+        task=vf.TraceTask(type="OverlappingTask", data=task.data),
+    )
+    with pytest.raises(vf.TaskError, match="reward key 'empty'"):
+        await task.score(trace)
+
+    assert set(trace.rewards) == {"empty"}
+    assert trace.reward == -1.0
+
+
+async def test_skipped_mapping_key_can_overlap_an_earlier_reward() -> None:
+    class AsciiTask(ReplyTask):
+        @vf.reward
+        async def ascii(self, trace: vf.Trace) -> float:
+            return float(trace.last_reply.isascii())
+
+    task = AsciiTask(vf.TaskData(idx=0, prompt=None))
+    trace = vf.Trace(
+        agent=vf.AgentInfo(config=vf.AgentConfig()),
+        task=vf.TraceTask(type="AsciiTask", data=task.data),
+    )
+    # On an empty reply stats returns None for the already scored ascii key.
+    await task.score(trace)
+    assert set(trace.rewards) == {"ascii", "empty", "characters"}
+    assert trace.rewards["ascii"] is not None
+    assert trace.rewards["ascii"].score == 1.0
+
+
+@pytest.mark.parametrize("key", ["empty", "characters"])
+async def test_judge_cannot_overwrite_a_task_reward(key: str) -> None:
+    task = ReplyTask(
+        vf.TaskData(idx=0, prompt=None),
+        vf.TaskConfig(judges=[vf.DecisionJudgeConfig(name=key)]),
+    )
+    trace = vf.Trace(
+        agent=vf.AgentInfo(config=vf.AgentConfig()),
+        task=vf.TraceTask(type="ReplyTask", data=task.data),
+    )
+    # The decision judge scores an empty reply as zero without a model call.
+    with pytest.raises(vf.TaskError, match=f"reward key '{key}'"):
+        await task.score(trace)
+    assert trace.reward == -1.0
+
+
+@pytest.mark.parametrize("key", ["stats", "ascii"])
+async def test_judge_can_use_an_unscored_key_on_rescore(key: str) -> None:
+    task = ReplyTask(
+        vf.TaskData(idx=0, prompt=None),
+        vf.TaskConfig(judges=[vf.DecisionJudgeConfig(name=key)]),
+    )
+    trace = vf.Trace(
+        agent=vf.AgentInfo(config=vf.AgentConfig()),
+        task=vf.TraceTask(type="ReplyTask", data=task.data),
+    )
+    # Only concrete keys in the current scoring pass count as duplicates.
+    for _ in range(2):
+        await task.score(trace)
+        assert set(trace.rewards) == {"empty", "characters", key}
+        assert trace.rewards[key].score == 0.0
+        assert trace.reward == -1.0
+
+
 def test_plugged_stops_set_skip_scoring(tmp_path) -> None:
     fns = tmp_path / "fns.py"
     fns.write_text(PLUGGED_FNS_PY)
