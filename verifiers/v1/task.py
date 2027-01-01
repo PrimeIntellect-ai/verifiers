@@ -250,9 +250,13 @@ class Task(Generic[DataT, StateT, ConfigT]):
 
     async def rescore(self, trace: Trace) -> None:
         """Score a finished trace again, offline: clear its rewards, metrics, judge
-        calls and drop, then run this task's signals that need only the trace."""
+        calls and drop, then run this task's signals that need only the trace. A trace
+        whose rollout skipped task scoring (`Trace.scoring_skipped`) stays as it is."""
         if trace.has_error:
             raise ValueError("the rollout errored: its transcript is incomplete")
+        # A trace unpickled from before the field has no such attribute.
+        if getattr(trace, "scoring_skipped", None) is not None:
+            return
         trace.info.pop("judge_calls", None)
         trace.rewards, trace.metrics, trace.extra_usage = {}, {}, []
         trace.dropped = None

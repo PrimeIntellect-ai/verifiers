@@ -1986,6 +1986,7 @@ class Rollout:
                         if skip := skip or self._scoring_skip():
                             reason, reward = skip
                             logger.debug("Skipped scoring - %s", reason)
+                            trace.scoring_skipped = reason
                             trace.info["scoring_skipped"] = reason
                             if reward is not None:
                                 trace.record_reward(reason, reward)

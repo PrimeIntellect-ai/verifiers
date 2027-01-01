@@ -74,8 +74,10 @@ def test_rewind_restores_info_with_state():
     )
     trace.checkpoints.append(checkpoint)
     trace.info = {"setup": "nonce", "scoring_skipped": "stale"}
+    trace.scoring_skipped = "stale"
     trace.rewind(checkpoint)
     assert trace.info == {"setup": "nonce"}
+    assert trace.scoring_skipped is None
 
 
 def test_rewind_keeps_the_dropped_turns_calls():
