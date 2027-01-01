@@ -34,6 +34,8 @@ MAX_PACKET_BYTES = 128 * 1024 * 1024
 ACP_ROOT = "/tmp/vf-acp"
 """Where a detached runner keeps its socket, log and request files, per rollout."""
 RUNNER_START_SECONDS = 120
+CANCEL_STOP_SECONDS = 5
+"""How long a cancelled turn may spend on the ACP shutdown handshake."""
 _STOP_CONDITIONS = {
     "max_tokens": "max_output_tokens",
     "max_turn_requests": "max_turns",
@@ -163,6 +165,10 @@ class ACPHarness(Harness[ConfigT]):
         raise HarnessError(
             f"harness {self.config.id!r} requires a rollout-scoped session"
         )
+
+
+def _remaining(deadline: float | None, default: float) -> float:
+    return default if deadline is None else max(0.0, deadline - time.monotonic())
 
 
 def _packet(value: JsonObject) -> bytes:
@@ -367,7 +373,7 @@ class ACPHarnessSession(HarnessSession):
                 result = await self.runtime.attach(state["job"], program=self.program)
                 response = await self._reply(result, state["reply"])
             except BaseException:
-                await run_shielded(self._stop(graceful=False))
+                await run_shielded(self._stop_cancelled())
                 raise
             finally:
                 self._prompt = None
@@ -464,7 +470,7 @@ class ACPHarnessSession(HarnessSession):
             try:
                 response = await self._request("prompt", config=config)
             except BaseException:
-                await run_shielded(self._stop(graceful=False))
+                await run_shielded(self._stop_cancelled())
                 raise
         return self._finish(response, calls_before)
 
@@ -493,12 +499,17 @@ class ACPHarnessSession(HarnessSession):
         _require_model_turn(self.trace, calls_before, result)
         return result
 
-    async def _stop_detached(self, *, graceful: bool) -> dict[str, Any]:
+    async def _stop_detached(
+        self, *, graceful: bool, timeout: float | None = None
+    ) -> dict[str, Any]:
         response_metadata: dict[str, Any] = {}
+        deadline = None if timeout is None else time.monotonic() + timeout
         try:
             if graceful:
                 with contextlib.suppress(BaseException):
-                    response = await asyncio.wait_for(self._call("shutdown", {}), 30)
+                    response = await asyncio.wait_for(
+                        self._call("shutdown", {}), _remaining(deadline, 30)
+                    )
                     result = response.get("result")
                     if response.get("ok") and isinstance(result, dict):
                         metadata = result.get("response_metadata")
@@ -511,33 +522,36 @@ class ACPHarnessSession(HarnessSession):
                     self.runtime.run(
                         ["sh", "-c", f'kill "$(cat {pid})" 2>/dev/null; true'], {}
                     ),
-                    30,
+                    max(5.0, _remaining(deadline, 30)),
                 )
         finally:
             self._detached = None
         return response_metadata
 
-    async def _stop(self, *, graceful: bool) -> dict[str, Any]:
+    async def _stop(
+        self, *, graceful: bool, timeout: float | None = None
+    ) -> dict[str, Any]:
         if self._detached is not None:
-            return await self._stop_detached(graceful=graceful)
+            return await self._stop_detached(graceful=graceful, timeout=timeout)
         process = self._process
         response_task = self._response_task
         stderr_task, self._stderr_task = self._stderr_task, None
         if process is None:
             return {}
         response_metadata: dict[str, Any] = {}
+        deadline = None if timeout is None else time.monotonic() + timeout
         try:
             if graceful:
                 with contextlib.suppress(BaseException):
                     response = await asyncio.wait_for(
-                        self._request("shutdown"), timeout=10
+                        self._request("shutdown"), _remaining(deadline, 10)
                     )
                     result = response.get("result")
                     if response.get("ok") and isinstance(result, dict):
                         metadata = result.get("response_metadata")
                         if isinstance(metadata, dict):
                             response_metadata = metadata
-            for timeout, stop in (
+            for wait, stop in (
                 (10 if graceful else 0.1, None),
                 (5, process.terminate),
                 (5, process.kill),
@@ -546,7 +560,7 @@ class ACPHarnessSession(HarnessSession):
                     with contextlib.suppress(BaseException):
                         await stop()
                 try:
-                    await asyncio.wait_for(process.wait(), timeout)
+                    await asyncio.wait_for(process.wait(), _remaining(deadline, wait))
                     break
                 except TimeoutError:
                     continue
@@ -565,6 +579,19 @@ class ACPHarnessSession(HarnessSession):
                     await stderr_task
         return response_metadata
 
+    def _consume_close_metadata(self, response_metadata: dict[str, Any]) -> None:
+        harness = cast(ACPHarness, self.harness)
+        harness._consume_protocol_metadata(self.trace, response_metadata)
+        harness.acp_close_result(self.trace, response_metadata)
+
+    async def _stop_cancelled(self) -> None:
+        response_metadata = await self._stop(graceful=True, timeout=CANCEL_STOP_SECONDS)
+        if not response_metadata:
+            return
+        # Consuming the close response must never mask the cancellation.
+        with contextlib.suppress(Exception):
+            self._consume_close_metadata(response_metadata)
+
     async def close(self) -> None:
         if self._closed:
             return
@@ -577,8 +604,6 @@ class ACPHarnessSession(HarnessSession):
             async with self._lock:
                 response_metadata = await self._stop(graceful=True)
                 if response_metadata:
-                    harness = cast(ACPHarness, self.harness)
-                    harness._consume_protocol_metadata(self.trace, response_metadata)
-                    harness.acp_close_result(self.trace, response_metadata)
+                    self._consume_close_metadata(response_metadata)
 
         await run_shielded(close_process())
