@@ -147,6 +147,26 @@ async def test_run_averages_the_ensemble_and_weighs_the_task(make_trace):
     assert all(t.metrics["pass_at_n"] == 1.0 for t in attempts)
 
 
+async def test_attempts_tied_across_the_ensemble_share_best(make_trace, monkeypatch):
+    env = make_env(n=4, judges=3)
+    attempts = [attempt(make_trace, 0.0) for _ in range(4)]
+    a, b, c, d = (t.id for t in attempts)
+    orders = iter([[a, b, c, d], [a, b, c, d], [b, c, a, d]])
+
+    async def rank(task, attempts, agents):
+        return Ranking(ranking=[[t] for t in next(orders)], reasons={}).scores()
+
+    monkeypatch.setattr(env, "_rank", rank)
+    task = vf.Task(vf.TaskData(prompt="go"))
+    await env.run(task, SimpleNamespace(agent=ReplayAgent(attempts), judge=None))
+    episode = vf.Episode(task=vf.TraceTask.from_task(task), traces=attempts)
+    await env.finalize(task, episode)
+
+    # a and b each win 7 of their 9 comparisons.
+    assert [t.reward for t in attempts] == [7 / 9, 7 / 9, 4 / 9, 0.0]
+    assert [t.metrics["best"] for t in attempts] == [1.0, 1.0, 0.0, 0.0]
+
+
 async def test_passed_comes_from_the_task_not_the_rank(make_trace):
     env = make_env(score={"task_weight": 0.5, "judge_weight": 2.0})
     attempts = [attempt(make_trace, r) for r in (1.0, 0.0, 0.0)]
