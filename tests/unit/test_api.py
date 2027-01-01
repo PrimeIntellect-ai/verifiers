@@ -64,3 +64,18 @@ def test_config_tree_imports_without_the_runtime():
     )
 
     assert set(json.loads(result.stdout)) - CONFIG_TREE_PACKAGES == set()
+
+
+def test_taskset_adapters_do_not_load_the_mcp_sdk():
+    code = """
+import sys
+from verifiers.v1.mcp import SharedToolsetConfig
+from verifiers.v1.tasksets.harbor.taskset import HarborTask, HarborTaskConfig
+from verifiers.v1.tasksets.nemo_gym.toolset import NeMoGymToolset
+
+server = {"name": "example", "transport": "stdio", "command": "echo"}
+HarborTask.toolsets(HarborTaskConfig(mcp_servers=[server]))
+NeMoGymToolset(SharedToolsetConfig())
+assert "mcp" not in sys.modules
+"""
+    subprocess.run([sys.executable, "-c", code], check=True, timeout=60)

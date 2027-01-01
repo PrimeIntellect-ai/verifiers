@@ -1,17 +1,21 @@
 """Expose NeMo Gym resource tools through Verifiers MCP."""
 
+from __future__ import annotations
+
 from contextlib import nullcontext
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
 
 import httpx
-from mcp.server.mcpserver import Context, MCPServer
-from mcp.types import CallToolResult, TextContent, Tool
 from pydantic import Field
 
 from verifiers.v1.clients.base import shared_httpx
 from verifiers.v1.harnesses.utils.mcp import mcp_client
 from verifiers.v1.mcp import SharedToolsetConfig, Toolset
 from verifiers.v1.state import State
+
+if TYPE_CHECKING:
+    from mcp.server.mcpserver import Context, MCPServer
+    from mcp.types import CallToolResult, Tool
 
 
 class NeMoGymState(State):
@@ -79,6 +83,8 @@ class NeMoGymToolset(Toolset[SharedToolsetConfig, NeMoGymState]):
             async with mcp_client(self.state.mcp_spec()) as client:
                 tools = (await client.list_tools()).tools
         else:
+            from mcp.types import Tool
+
             tools = [
                 Tool(
                     name=spec["name"],
@@ -102,6 +108,8 @@ class NeMoGymToolset(Toolset[SharedToolsetConfig, NeMoGymState]):
 
         if name not in self.state.direct_tools:
             raise ValueError(f"unknown NeMo Gym tool: {name}")
+
+        from mcp.types import CallToolResult, TextContent
 
         response = await self.state.post(name, arguments, client=self._http)
         return CallToolResult(
