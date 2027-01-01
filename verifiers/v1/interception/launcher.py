@@ -14,6 +14,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, TypedDict
 
+from verifiers.v1.configs.client import TrainClientConfig
 from verifiers.v1.errors import RelayError, ToolsetError
 from verifiers.v1.runtimes.runtime import post_control, run_control, start_control
 from verifiers.v1.runtimes.worker_install import workspace_worker
@@ -204,6 +205,7 @@ class HarnessSessionHandle:
             "harness_config_cls": _session_ref(harness.config),
             "harness_config": harness.config.model_dump(mode="json"),
             "model": session.ctx.model,
+            "training": isinstance(session.ctx.client, TrainClientConfig),
             "sampling": session.ctx.sampling.model_dump(exclude_none=True),
             "limits": asdict(session.limits),
             "network_policy": session.network_policy.model_dump(

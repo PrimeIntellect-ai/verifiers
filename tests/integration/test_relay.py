@@ -12,6 +12,7 @@ import json
 import os
 import signal
 from typing import Self
+from urllib.parse import urlsplit
 
 import pytest
 from aiohttp import web
@@ -117,11 +118,14 @@ async def drop_tunnel(url: str) -> None:
     serving while frpc stays connected."""
     from prime_tunnel import TunnelClient
 
+    # The hostname starts with the tunnel's ID. Don't look the tunnel up in the list:
+    # other jobs create enough tunnels to push it off the first page within seconds.
+    host = urlsplit(url).hostname
+    assert host is not None
+    tunnel_id = host.split(".")[0]
     async with TunnelClient() as api:
-        tunnels = await api.list_tunnels(per_page=100)
-        (tunnel,) = [t for t in tunnels if t.url.rstrip("/") == url.rstrip("/")]
-        assert await api.delete_tunnel(tunnel.tunnel_id)
-    frpc = [pid for pid in _children() if f"{tunnel.tunnel_id}.toml" in _cmdline(pid)]
+        assert await api.delete_tunnel(tunnel_id)
+    frpc = [pid for pid in _children() if f"{tunnel_id}.toml" in _cmdline(pid)]
     assert frpc, "no frpc process for the tunnel"
     for pid in frpc:
         os.kill(pid, signal.SIGKILL)

@@ -265,10 +265,11 @@ class ServerBase(Generic[ConfigT, StateT]):
 
         from verifiers import __version__
 
-        _die_with_parent()
-        mcp_secret = os.environ.get("TOOL_SERVICE_MCP_SECRET", "")
+        # Consume the credential before setup can launch any child processes.
+        mcp_secret = os.environ.pop("TOOL_SERVICE_MCP_SECRET", "")
         if not mcp_secret:
             raise ValueError("TOOL_SERVICE_MCP_SECRET is required to serve MCP")
+        _die_with_parent()
         host = os.environ.get("MCP_HOST", "127.0.0.1")
         # Pass IPPROTO_TCP and set TCP_NODELAY explicitly: CPython's asyncio._set_nodelay
         # checks `sock.proto == IPPROTO_TCP`, which skips default proto=0 pre-bound sockets and

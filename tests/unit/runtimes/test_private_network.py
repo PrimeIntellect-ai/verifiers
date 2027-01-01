@@ -395,7 +395,7 @@ async def test_managed_mcp_always_has_bearer_auth(monkeypatch):
         }
 
 
-def test_mcp_bearer_authorization_helper():
+def test_mcp_bearer_authorization_helper(monkeypatch):
     from verifiers.v1.mcp.auth import authorized
 
     assert authorized([(b"Authorization", b"Bearer s3cr3t")], "s3cr3t")
@@ -405,3 +405,15 @@ def test_mcp_bearer_authorization_helper():
         [(b"Authorization", b"Bearer s3cr3t"), (b"authorization", b"Bearer s3cr3t")],
         "s3cr3t",
     )
+
+    monkeypatch.delenv("TOOL_SERVICE_MCP_SECRET", raising=False)
+    with pytest.raises(ValueError, match="TOOL_SERVICE_MCP_SECRET"):
+        vf.Toolset(vf.ToolsetConfig())._serve()
+
+    monkeypatch.setenv("EXTERNAL_AUTH", "Basic external")
+    config = vf.HarnessConfig(
+        mcp_header_env={"remote": {"Authorization": "EXTERNAL_AUTH"}}
+    )
+    assert config.resolve_mcp_headers(
+        {"remote": vf.MCPEndpoint("https://tools.example/mcp")}
+    ) == {"remote": {"Authorization": "Basic external"}}

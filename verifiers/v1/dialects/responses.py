@@ -26,8 +26,8 @@ from verifiers.v1.dialects.base import (
     RequestFilter,
     StreamParser,
     append_user_notice,
+    openai_error,
     openai_error_status,
-    openai_stream_error,
     provider_domains,
     terminal_sse_payload,
 )
@@ -65,6 +65,7 @@ _KEEPALIVE_RESPONSE = {
 }
 
 FINAL_EVENTS = ("response.completed", "response.incomplete", "response.failed")
+CODEX_SEARCH_ROUTE = "/v1/alpha/search"
 _TERMINAL_MARKERS = tuple(event.encode() for event in FINAL_EVENTS)
 _STREAM_MARKERS = (*_TERMINAL_MARKERS, b'"error"')
 # Sampling knobs the eval owns, in this format's shape (Responses uses `max_output_tokens`).
@@ -336,7 +337,7 @@ class ResponsesStreamParser(StreamParser):
         # A bare error can end the stream without a response.failed event.
         event = terminal_sse_payload(raw, _STREAM_MARKERS)
         if event.get("type") == "error":
-            raise openai_stream_error(event.get("error") or event)
+            raise openai_error(event.get("error") or event, streaming=True)
         if event.get("type") in FINAL_EVENTS:
             self.response = event["response"]
             self.done = True
@@ -370,6 +371,7 @@ class ResponsesDialect(Dialect[OpenAIResponse]):
         }
     )
     routes = ("/v1/responses", "/responses")
+    aux_routes = (CODEX_SEARCH_ROUTE,)
     upstream_path = "/responses"
     response_type = OpenAIResponse
 

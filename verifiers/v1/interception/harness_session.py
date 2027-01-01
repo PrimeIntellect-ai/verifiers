@@ -678,7 +678,7 @@ async def _build_daemon_session(
     """Reconstruct `RolloutSession` + `ScopedPrimeBackend` inside the harness VM."""
     from verifiers.v1.clients import ModelContext, ModelRoute
     from verifiers.v1.configs.agent import AgentConfig
-    from verifiers.v1.configs.client import EvalClientConfig
+    from verifiers.v1.configs.client import EvalClientConfig, TrainClientConfig
     from verifiers.v1.configs.runtime import NetworkPolicyConfig
     from verifiers.v1.configs.sampling import SamplingConfig
     from verifiers.v1.runtimes.backends.scoped_prime import ScopedPrimeBackend
@@ -714,10 +714,11 @@ async def _build_daemon_session(
         )
     else:
         task = Task(TaskData())
+    client_cls = TrainClientConfig if boot.get("training") else EvalClientConfig
     model_route = ModelRoute(
         ModelContext(
             model=boot["model"],
-            client=EvalClientConfig(base_url=gateway.gateway_url),
+            client=client_cls(base_url=gateway.gateway_url),
             sampling=SamplingConfig.model_validate(boot["sampling"]),
         )
     )
@@ -725,7 +726,9 @@ async def _build_daemon_session(
         id=boot["trace_id"],
         task=TraceTask.from_task(task),
         state=state_cls(type(task)).model_validate(boot.get("state", {})),
-        agent=AgentInfo(config=AgentConfig(model=boot["model"])),
+        agent=AgentInfo(
+            config=AgentConfig(model=boot["model"], harness=harness.config)
+        ),
     )
     fs_worker = ws_info["fs_worker"]
     session = RolloutSession(

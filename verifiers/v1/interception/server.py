@@ -41,7 +41,7 @@ from aiohttp import web
 from pydantic import ValidationError
 from pydantic_core import PydanticSerializationError, from_json, to_json
 
-from verifiers.v1 import graph
+from verifiers.v1 import graph, harnesses
 from verifiers.v1.clients import Client, ModelContext, resolve_client
 from verifiers.v1.clients.base import join_url, shared_httpx
 from verifiers.v1.clients.client import RelayReply
@@ -59,6 +59,7 @@ from verifiers.v1.dialects.base import (
     is_sse_done_event,
 )
 from verifiers.v1.dialects.chat import ChatDialect
+from verifiers.v1.dialects.responses import CODEX_SEARCH_ROUTE
 from verifiers.v1.errors import (
     HarnessError,
     ProviderError,
@@ -66,6 +67,7 @@ from verifiers.v1.errors import (
     TaskError,
     TunnelError,
 )
+from verifiers.v1.harnesses.codex import CodexHarnessConfig
 from verifiers.v1.interception.base import Interception, Slot
 from verifiers.v1.interception.launcher import _symbol_ref
 from verifiers.v1.interception.tunnel import Tunnel, make_tunnel
@@ -321,8 +323,7 @@ def _bearer_token(request: web.Request) -> str:
 def _mediate_session_capabilities(
     session: RolloutSession, dialect: Dialect, body: dict
 ) -> tuple[dict, list[str]]:
-    source = session.network_policy_source
-    policy = source() if source is not None else session.network_policy
+    policy = session.current_network_policy
     if not policy.network_restricted:
         return body, []
     mediated, capabilities = dialect.mediate_external_capabilities(body, policy)
@@ -1059,6 +1060,18 @@ async def _begin_harness_request(
     model = ctx.model or dialect.request_model(request, body)
     if not isinstance(model, str) or not model:
         return _error("model is required", dialect=dialect)
+    if (
+        isinstance(dialect, ChatDialect)
+        and not session.judge_only
+        and not isinstance(ctx.client, TrainClientConfig)
+        and session.trace.agent is not None
+        and isinstance(
+            harness := session.trace.agent.config.harness,
+            harnesses.AntigravityHarnessConfig,
+        )
+    ):
+        # Match the utility model before overrides and normal network filtering.
+        harness.apply_search_tool(body)
     body = dialect.apply_overrides(
         body, model, ctx.sampling, authoritative=not session.judge_only
     )
@@ -1758,9 +1771,31 @@ class InterceptionServer(Interception):
             model = ctx.model or dialect.request_model(request, body) or ""
             if ctx.model:
                 body["model"] = ctx.model
-            body = _mediate_session_capabilities(session, dialect, body)[0]
+            route = request.path
+            if route == CODEX_SEARCH_ROUTE:
+                # The sandbox can call this route directly. Enforce the same policy
+                # as the Codex provider config, even if the caller edits its TOML.
+                harness = (
+                    session.trace.agent.config.harness
+                    if session.trace.agent is not None
+                    else None
+                )
+                if (
+                    session.judge_only
+                    or not isinstance(harness, CodexHarnessConfig)
+                    or not harness.supports_standalone_search(
+                        ctx, session.current_network_policy
+                    )
+                ):
+                    return _error("standalone web search is disabled", 403, dialect)
+                if harness.web_search == "cached":
+                    body.setdefault("settings", {})["external_web_access"] = False
+                # Like /responses, the search path is relative to the provider base URL.
+                route = route.removeprefix("/v1")
+            else:
+                body = _mediate_session_capabilities(session, dialect, body)[0]
             client = self._client(ctx.client)
-            path = dialect.resolve_upstream_path(model, route=request.path)
+            path = dialect.resolve_upstream_path(model, route=route)
             result = await client.relay_aux(
                 dialect, path, body, headers=request.headers
             )

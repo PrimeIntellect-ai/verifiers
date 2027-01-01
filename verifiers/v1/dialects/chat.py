@@ -20,7 +20,7 @@ from verifiers.v1.dialects.base import (
     RequestFilter,
     StreamParser,
     append_user_notice,
-    openai_stream_error,
+    openai_error,
     parse_sse_event,
 )
 from verifiers.v1.dialects.chat_stream import CLIENT_TOOL_TYPES, ChatStream
@@ -259,11 +259,12 @@ class ChatStreamParser(ChatStream, StreamParser):
         # A provider fails a stream mid-way with a chunk carrying `error` (which the OpenAI
         # SDK raises on) and/or finishing with "error": fail the turn, not a partial reply.
         if chunk.get("error") is not None:
-            raise openai_stream_error(chunk["error"])
+            raise openai_error(chunk["error"], streaming=True)
         for choice in chunk.get("choices") or []:
             if choice.get("finish_reason") == "error":
-                raise openai_stream_error(
-                    choice.get("error") or (choice.get("delta") or {}).get("error")
+                raise openai_error(
+                    choice.get("error") or (choice.get("delta") or {}).get("error"),
+                    streaming=True,
                 )
         self.add(chunk)
 
@@ -425,6 +426,19 @@ class ChatDialect(Dialect[ChatCompletion]):
         if (mct := settings.pop("max_completion_tokens", None)) is not None:
             settings.setdefault("max_tokens", mct)
         return SamplingConfig.model_validate(settings)
+
+    def validate_response(self, raw: dict) -> ChatCompletion:
+        # OpenRouter can report a provider failure inside HTTP 200. Read it before
+        # the SDK rejects finish_reason="error" as a malformed completion.
+        if not isinstance(raw, dict):
+            return super().validate_response(raw)
+        if raw.get("error") is not None:
+            raise openai_error(raw["error"], streaming=False)
+        if isinstance(choices := raw.get("choices"), list):
+            for choice in choices:
+                if isinstance(choice, dict) and choice.get("finish_reason") == "error":
+                    raise openai_error(choice.get("error"), streaming=False)
+        return super().validate_response(raw)
 
     def parse_response(self, response: ChatCompletion) -> Response:
         return response_from_wire(response)

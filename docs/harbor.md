@@ -39,6 +39,19 @@ __all__ = ["TerminalBench2Taskset"]
 
 Harbor is a task-format adapter: its tasks work directly under `SingleAgentEnv`, `BestOfNEnv`, `AgenticJudgeEnv`, and other standard environments.
 
+## Host environment variables
+
+By default, Harbor tasks cannot read host variables through environment templates. When a task loads, Verifiers checks whole values such as `${DATA_REGION}` and `${DATA_REGION:-local}` in `[environment.env]`, `[verifier.env]`, and the active separate verifier's `[verifier.environment.env]`. If any name lacks approval, loading stops and lists the missing names. A default still requires approval because the host value takes precedence when present. Literal values and partial templates stay unchanged.
+
+Review the task and pin the dataset by digest before sharing host variables. Approve only names whose values every task you load may receive. Use `--env.taskset.allow-host-env DATA_REGION` with `vf-run` or `--taskset.allow-host-env DATA_REGION` with `vf-validate` and `vf-debug`. You can also set the list in your `vf-run` configuration file.
+
+```toml
+[env.taskset]
+allow_host_env = ["DATA_REGION"]
+```
+
+Evaluator settings such as `agent.scoring.env` and `harness.forward_env` retain their own behavior.
+
 ## Task images
 
 For standard single-container tasks, verifiers requires a pullable container image rather than building Dockerfiles on the fly. To prepare images for your tasks, build each Dockerfile, push it to a registry, and set the resulting image reference on the task data. Compose tasks can build service images on the evaluator's Docker host. Harbor's Compose template variables are set as Harbor sets them: `CPUS` and `MEMORY` from the task's resources, `TEST_DIR`, and the log mount paths, whose mounts become project volumes shared by every service that mounts them. Local Docker runs the containers; Prime imports their filesystems and starts native service processes for the supported Compose subset (see [Deployment and services](runtimes.md#deployment-and-services)). Task subclasses can also declare prepared native VM services with `ServicesSpec` and start their processes during setup.
@@ -135,7 +148,7 @@ api_key_var = "PRIME_API_KEY"
 reasoning_effort = "low"
 ```
 
-During scoring, `OPENAI_BASE_URL`, `OPENAI_API_BASE`, and `OPENAI_API_KEY` point to a temporary inference endpoint and token. Provider credentials and configured `headers` / `headers_from_env` stay on the host. These variables are blank during verifier setup, and the token is revoked when scoring finishes or fails. The endpoint is a framework connection, so it works with `allow = []` without allowing public internet access. Shared scoring, separate verifier environments, and `vf-validate`'s noop check use the same lifecycle.
+During scoring, `OPENAI_BASE_URL`, `OPENAI_API_BASE`, and `OPENAI_API_KEY` point to a temporary inference endpoint and token. The proxy keeps provider credentials and configured `headers` / `headers_from_env` on the host. A task can still receive a credential through an [approved host variable](#host-environment-variables), even under another name. The three judge variables are blank during verifier setup, and the token is revoked when scoring finishes or fails. The endpoint is a framework connection, so it works with `allow = []` without allowing public internet access. Shared scoring, separate verifier environments, and `vf-validate`'s noop check use the same lifecycle.
 
 The grader keeps its requested model unless `scoring.judge.model` is set. Only explicitly configured sampling fields override its requests; structured outputs, tool calls, and streaming responses retain the provider's format. Judge calls appear in `trace.info["judge_calls"]` and `trace.extra_usage`, separately from the solver's turns and token limits. Call failures and network-policy changes are recorded under `trace.info["scoring_diagnostics"]["judge"]`.
 

@@ -2,6 +2,20 @@
 
 A harness runs the agent loop, sends model requests to the interception server, and connects the agent to its tools. Use `bash` for shell and file editing, `null` for chat with optional MCP tools, or a bundled CLI harness such as Pi, Claude Code, or Codex.
 
+## Antigravity web search on OpenRouter
+
+Antigravity allows `search_web` by default, but its Chat Completions request only sends a prompt. When evaluating through OpenRouter, opt into [server-side web search](https://openrouter.ai/docs/guides/features/server-tools/web-search) on that request alone:
+
+```toml
+[env.agent.harness]
+id = "antigravity"
+openrouter_search_engine = "native"
+```
+
+On Gemini, `native` requests Google Search and `auto` normally uses Exa. OpenRouter can fall back to another engine on spend-limited keys. The model decides whether to search, and searches cost extra. Check `usage.server_tool_use_details.web_search_requests` in the provider response to see how many searches ran.
+
+Omit `openrouter_search_engine` to leave requests unchanged. Set `web_search = false` to disable Antigravity's tool entirely. Restricted network policies block provider-side search.
+
 ## Bash harness
 
 `bash` runs commands in the workspace. Its `edit` tool replaces a single occurrence of a string in an existing UTF-8 file up to 10 MiB in size. Both tools pass through the rollout’s tool gate. Set `edit = false` to run shell commands without a filesystem mount. Bash also supports MCP tools and conversation resume.
@@ -78,6 +92,12 @@ The supervisor routes process launches. It does not move in-process code, mirror
 
 Claude Code's `Read` and `Write` refuse paths outside the shared mount, such as `/tmp`, because its shell and its file tools see different copies there. It can still read the output files of its own background commands. Kimi Code and OpenCode run their own `rg` in the harness VM against the mounted files. OpenCode creates worktrees under `.opencode/worktrees` in the working directory, so both Git and its file tools can see them.
 
+## Codex web search
+
+Codex defaults to `web_search = "cached"`. Set `web_search = "live"` in `[env.agent.harness]` for live results, or `"disabled"` if your provider doesn't support search.
+
+Codex chooses the search API by model. Some models use the hosted Responses `web_search` tool. Responses Lite models use a separate `POST /alpha/search` under the same provider base URL, with the same credentials. Verifiers disables this standalone route for training and for rollouts with network restrictions because the route can open URLs outside the allowed domains.
+
 ## A minimal harness implementation
 
 Subclass `vf.Harness` and `vf.HarnessConfig` to integrate an agent program. The example assumes the program is available in the harness image and accepts a prompt file.
@@ -121,7 +141,7 @@ Declare the capabilities your harness implements.
 - `SUPPORTS_SKILLS` means the harness calls `install_skills` where the program discovers them.
 - `SUPPORTS_TOOL_INTERCEPTION` means the harness consults `env.gate_url` before executing tools.
 
-Use `self.config.mcp_servers(env.mcp)` to send each URL with its headers. Clients with a different configuration format can use `self.config.resolve_mcp_headers(env.mcp)`. Managed servers require their bearer credentials, even on a private LAN.
+Use `self.config.mcp_servers(env.mcp)` to send each URL with its headers. Clients with a different configuration format can use `self.config.resolve_mcp_headers(env.mcp)`. Managed servers require their bearer credentials, even on a private LAN. If you launch a Verifiers tool server manually with `ServerBase.run()`, set `TOOL_SERVICE_MCP_SECRET` to a fresh random value and send it as a bearer token on MCP requests.
 
 ACP clients prepare their private configuration under `env.agent_dir`. The runner starts in the workspace working directory. Only harnesses with `NEEDS_WORKSPACE_FS` see the task files there.
 

@@ -593,6 +593,12 @@ class RolloutSession:
             )
 
     @property
+    def current_network_policy(self) -> NetworkPolicyConfig:
+        if self.network_policy_source is not None:
+            return self.network_policy_source()
+        return self.network_policy
+
+    @property
     def ctx(self) -> ModelContext:
         """The model, client config and sampling of its next model turn: the route's, with
         `max_turn_tokens` capping its `max_tokens` whatever sampling the route was given."""
