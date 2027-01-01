@@ -34,7 +34,7 @@ from aiohttp import web
 from pydantic import ValidationError
 from pydantic_core import PydanticSerializationError, from_json, to_json
 
-from verifiers.v1 import graph
+from verifiers.v1 import graph, harnesses
 from verifiers.v1.clients import Client, resolve_client
 from verifiers.v1.clients.base import join_url, shared_httpx
 from verifiers.v1.clients.client import RelayReply
@@ -933,6 +933,17 @@ class InterceptionServer(Interception):
         model = ctx.model or dialect.request_model(request, body)
         if not isinstance(model, str) or not model:
             return _error_response(dialect, "model is required", status=400)
+        if (
+            isinstance(dialect, ChatDialect)
+            and not session.judge_only
+            and not isinstance(ctx.client, TrainClientConfig)
+            and isinstance(
+                harness := session.trace.agent.config.harness,
+                harnesses.AntigravityHarnessConfig,
+            )
+        ):
+            # Match the utility model before overrides and normal network filtering.
+            harness.apply_search_tool(body)
         body = dialect.apply_overrides(
             body, model, ctx.sampling, authoritative=not session.judge_only
         )

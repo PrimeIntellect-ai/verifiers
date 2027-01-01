@@ -268,12 +268,29 @@ def openai_error_status(error: object) -> int:
     return 502
 
 
-def openai_stream_error(error: object) -> ProviderError:
+def openai_error(error: object, *, streaming: bool) -> ProviderError:
     message = error
     if isinstance(error, dict):
         message = error.get("message") or error.get("detail") or error.get("code")
+        # OpenRouter can put the provider's explanation behind a generic message.
+        # Extract just the message, not the rest of the provider's metadata.
+        if isinstance(metadata := error.get("metadata"), dict):
+            detail = metadata.get("raw")
+            if isinstance(detail, str) and detail.lstrip().startswith(("{", "[")):
+                try:
+                    detail = from_json(detail)
+                except ValueError:
+                    detail = None
+            if isinstance(detail, dict):
+                detail = detail.get("error", detail)
+                if isinstance(detail, dict):
+                    detail = detail.get("message")
+            if isinstance(detail, str) and detail and detail != message:
+                provider = metadata.get("provider_name") or "provider"
+                message = f"{message or 'unknown error'} ({provider}): {detail}"
+    source = "stream" if streaming else "response"
     return ProviderError(
-        f"upstream stream failed: {message or 'unknown error'}",
+        f"upstream {source} failed: {message or 'unknown error'}",
         status_code=openai_error_status(error),
     )
 

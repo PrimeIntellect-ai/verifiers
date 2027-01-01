@@ -4,6 +4,7 @@ import json
 import shutil
 from pathlib import Path
 
+import httpx
 import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestServer
@@ -12,11 +13,14 @@ from test_prompt_transport import RecordingRuntime
 import verifiers.v1 as vf
 from verifiers.v1 import graph
 from verifiers.v1.acp import ACPConfig, ACPTurn
-from verifiers.v1.clients import EvalClientConfig, ModelContext
+from verifiers.v1.clients import EvalClientConfig, ModelContext, ModelRoute
+from verifiers.v1.configs.runtime import NetworkPolicyConfig
 from verifiers.v1.errors import InterceptionError
 from verifiers.v1.harnesses import AntigravityHarness, AntigravityHarnessConfig
 from verifiers.v1.harnesses.antigravity.harness import DISABLED_UTILITY_MODEL
+from verifiers.v1.interception import InterceptionServer
 from verifiers.v1.runtimes import SubprocessBackend, provision_runtime
+from verifiers.v1.session import RolloutSession
 from verifiers.v1.trace import Error, ModelCall
 from verifiers.v1.types import (
     AssistantMessage,
@@ -112,6 +116,97 @@ async def test_antigravity_web_search_default_on_and_toggle() -> None:
         hooks_disabled["vf-disabled-tools"]["PreToolUse"][0]["matcher"]
         == "^(search_web)$"
     )
+
+
+@pytest.mark.parametrize(
+    "settings,restricted,expected_engine",
+    [
+        ({"openrouter_search_engine": "native"}, False, "native"),
+        ({"openrouter_search_engine": "auto"}, False, "auto"),
+        ({}, False, None),
+        ({"openrouter_search_engine": "native"}, True, None),
+        ({"openrouter_search_engine": "native", "web_search": False}, False, None),
+        (
+            {"openrouter_search_engine": "native", "disabled_tools": ["search_web"]},
+            False,
+            None,
+        ),
+    ],
+)
+async def test_openrouter_grounding_only_on_search_web(
+    settings, restricted, expected_engine
+):
+    requests = []
+
+    async def complete(request):
+        body = await request.json()
+        requests.append(body)
+        message = {"role": "assistant", "content": "ok"}
+        choice = {"index": 0, "finish_reason": "stop", "message": message}
+        return web.json_response(
+            {
+                "id": "chatcmpl-test",
+                "created": 0,
+                "object": "chat.completion",
+                "model": body["model"],
+                "choices": [choice],
+            }
+        )
+
+    app = web.Application()
+    app.router.add_post("/api/v1/chat/completions", complete)
+    config = AntigravityHarnessConfig(id="antigravity", **settings)
+    harness = AntigravityHarness(config)
+    data = vf.TaskData(idx=0, prompt="task")
+    trace = vf.Trace(
+        agent=vf.AgentInfo(config=vf.AgentConfig(harness=config)),
+        task=vf.TraceTask(type="Task", data=data),
+    )
+    async with TestServer(app) as provider, InterceptionServer() as server:
+        ctx = ModelContext(
+            model="google/gemini-4-neon",
+            client=EvalClientConfig(
+                base_url=str(provider.make_url("/api/v1")), api_key_var="TEST_CHAT_KEY"
+            ),
+        )
+        policy = NetworkPolicyConfig(allow=[] if restricted else ["*"])
+        session = RolloutSession(ModelRoute(ctx), trace, network_policy=policy)
+        async with server.acquire(session) as (url, secret, _):
+            acp = await harness.prepare_acp(
+                ctx, trace, RecordingRuntime(), url + "/v1", secret, {}, data
+            )
+            async with httpx.AsyncClient(
+                base_url=acp.env["AGY_LLM_GATEWAY_URL"],
+                headers={
+                    "Authorization": f"Bearer {acp.env['AGY_LLM_GATEWAY_API_KEY']}"
+                },
+                trust_env=False,
+            ) as client:
+                for tier in (
+                    "AGY_LLM_GATEWAY_MODELS",
+                    "AGY_LLM_GATEWAY_TIER_FLASH_LITE",
+                ):
+                    response = await client.post(
+                        "/v1/chat/completions",
+                        json={
+                            "model": acp.env[tier],
+                            "messages": [
+                                {"role": "user", "content": "search for today's news"}
+                            ],
+                            "stream_options": {"include_usage": True},
+                        },
+                    )
+                    response.raise_for_status()
+    main, search = requests
+    assert main["model"] == search["model"] == ctx.model
+    assert not main.get("tools")
+    if expected_engine:
+        assert search["tools"] == [
+            {"type": "openrouter:web_search", "parameters": {"engine": expected_engine}}
+        ]
+        assert "stream_options" not in search
+    else:
+        assert not search.get("tools")
 
 
 async def test_antigravity_disabled_tools_and_tool_gate_hooks() -> None:
