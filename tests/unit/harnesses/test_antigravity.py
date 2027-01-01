@@ -1,6 +1,8 @@
 """Contract tests for the Antigravity harness configuration and setup."""
 
 import json
+import shutil
+from pathlib import Path
 
 import httpx
 import pytest
@@ -10,13 +12,14 @@ from test_prompt_transport import RecordingRuntime
 
 import verifiers.v1 as vf
 from verifiers.v1 import graph
-from verifiers.v1.acp import ACPTurn
+from verifiers.v1.acp import ACPConfig, ACPTurn
 from verifiers.v1.clients import EvalClientConfig, ModelContext, ModelRoute
 from verifiers.v1.configs.runtime import NetworkPolicyConfig
 from verifiers.v1.errors import InterceptionError
 from verifiers.v1.harnesses import AntigravityHarness, AntigravityHarnessConfig
 from verifiers.v1.harnesses.antigravity.harness import DISABLED_UTILITY_MODEL
 from verifiers.v1.interception import InterceptionServer
+from verifiers.v1.runtimes import SubprocessBackend, provision_runtime
 from verifiers.v1.session import RolloutSession
 from verifiers.v1.trace import Error, ModelCall
 from verifiers.v1.types import (
@@ -242,6 +245,49 @@ async def test_antigravity_disabled_tools_and_tool_gate_hooks() -> None:
         hooks_both["vf-disabled-tools"]["PreToolUse"][0]["matcher"]
         == "^(run_command|search_web)$"
     )
+
+
+async def test_antigravity_tool_gate_survives_uv_cache_cleanup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def decide(request: web.Request) -> web.Response:
+        assert request.headers["Authorization"] == "Bearer secret"
+        if (await request.json())["name"] == "read_file":
+            return web.json_response({"action": "allow"})
+        return web.json_response({"action": "stop", "reason": "blocked"})
+
+    app = web.Application()
+    app.router.add_post("/tool", decide)
+    cache = tmp_path / "uv-cache"
+    monkeypatch.setattr(SubprocessBackend, "scripts_dir", str(tmp_path / "vf scripts"))
+    async with (
+        TestServer(app) as server,
+        provision_runtime(
+            vf.SubprocessConfig(), env={"UV_CACHE_DIR": str(cache)}
+        ) as runtime,
+    ):
+        harness = AntigravityHarness(AntigravityHarnessConfig())
+        acp = ACPConfig(
+            env={"VF_AGY_STATE_DIR": str(tmp_path)}, command=[], prompt=None
+        )
+        hooks = tmp_path / "gemini/config/hooks.json"
+        await runtime.write(str(hooks), b"{}")
+        await harness.gate_tools(acp, runtime, str(server.make_url("/tool")), "secret")
+        gate = json.loads(hooks.read_text())["vf-tool-gate"]["PreToolUse"][0]
+        command = gate["hooks"][0]["command"]
+
+        async def invoke(name: str) -> dict:
+            event = json.dumps({"toolCall": {"name": name}})
+            result = await runtime.run(
+                ["sh", "-c", f"echo '{event}' | {command}"], acp.env
+            )
+            assert result.exit_code == 0, result.stderr
+            return json.loads(result.stdout)
+
+        assert await invoke("read_file") == {"decision": "allow"}
+        shutil.rmtree(cache)
+        assert await invoke("run_command") == {"decision": "deny", "reason": "blocked"}
+        assert await invoke("read_file") == {"decision": "allow"}
 
 
 def test_antigravity_acp_turn_result_surfaces_model_and_transport_errors() -> None:
