@@ -2,6 +2,20 @@
 
 verifiers ships with a range of harnesses out of the box, including Claude Code, Codex, Pi, Prime-Agent, the tool-enabled `bash` harness, the CDP-driven `browser-use` harness, and the minimal `null` harness (which has no built-in shell tools of its own, though it can still call task MCP tools). Most third-party CLI harnesses must run inside a container runtime, and individual harnesses vary in which optional features they support (such as MCP tools, follow-up messages, image input, and skills).
 
+## Antigravity web search on OpenRouter
+
+Antigravity allows `search_web` by default, but its Chat Completions request only sends a prompt. When evaluating through OpenRouter, opt into [server-side web search](https://openrouter.ai/docs/guides/features/server-tools/web-search) on that request alone:
+
+```toml
+[env.agent.harness]
+id = "antigravity"
+openrouter_search_engine = "native"
+```
+
+On Gemini, `native` requests Google Search and `auto` normally uses Exa. OpenRouter can fall back to another engine on spend-limited keys. The model decides whether to search, and searches cost extra. Check `usage.server_tool_use_details.web_search_requests` in the provider response to see how many searches ran.
+
+Omit `openrouter_search_engine` to leave requests unchanged. Set `web_search = false` to disable Antigravity's tool entirely. Restricted network policies block provider-side search.
+
 ## Bash harness
 
 The built-in `bash` harness provides shell execution and file-editing tools, and supports task MCP servers, multi-turn conversation resume, and tool interception (though not harness skills). Because it runs an in-house loop rather than installing an external CLI, it can run either on `subprocess` for trusted local work or inside a container.
