@@ -2022,12 +2022,21 @@ class Rollout:
                                     else None,
                                 )
                             except TimeoutError:
-                                self.timeout("scoring")
-                                if self._on_score is not None:
+                                # Only the scoring deadline is ours: the verifier's
+                                # setup limit can expire before it.
+                                if (
+                                    scoring_deadline is not None
+                                    and loop.time() >= scoring_deadline
+                                ):
+                                    self.timeout("scoring")
                                     self.fail(
                                         TaskError(
                                             "verification exceeded its scoring deadline"
                                         )
+                                    )
+                                else:
+                                    self.fail(
+                                        TaskError("verifier setup exceeded its timeout")
                                     )
                         else:
                             with (
@@ -2054,10 +2063,7 @@ class Rollout:
                                     )
                 except TimeoutError:
                     self.timeout("scoring")
-                    if self._on_score is not None:
-                        self.fail(
-                            TaskError("verification exceeded its scoring deadline")
-                        )
+                    self.fail(TaskError("verification exceeded its scoring deadline"))
                 finally:
                     if grader is None:
                         # Graded in the agent's own box: now the session can close, and

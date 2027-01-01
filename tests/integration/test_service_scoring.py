@@ -159,7 +159,8 @@ async def test_service_scoring(tmp_path, mode, collect_fails, scoring_timeout):
         assert "collect hook failed" in str(trace.errors)
         assert "solver_released_before_grading" not in trace.info
     elif scoring_timeout:
-        assert trace.ok and trace.is_timeout and not trace.errors
+        assert not trace.ok and trace.is_timeout
+        assert [error.type for error in trace.errors] == ["TaskError"]
         assert trace.stop_condition == "scoring_timeout"
         assert all(reward is None for reward in trace.rewards.values())
     else:
