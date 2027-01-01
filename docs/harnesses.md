@@ -30,6 +30,26 @@ compaction = { summarize_at_tokens = 100000 }
 
 Web search is disabled by default; setting `search = true` enables it and requires `SERPER_API_KEY` on the evaluator host.
 
+## Persistent reasoning with Astra
+
+For GPT-6.3 Astra, set `--sampling.reasoning-effort persistent` with a harness that uses the Responses API, such as Codex. To use OpenAI directly, set `OPENAI_API_KEY` and add these settings to your run config:
+
+```toml
+model = "gpt-6.3-astra"
+
+[client]
+base_url = "https://api.openai.com/v1"
+api_key_var = "OPENAI_API_KEY"
+
+[sampling]
+reasoning_effort = "persistent"
+
+[env.agent.harness]
+id = "codex"
+```
+
+Verifiers requests [persistent reasoning](https://developers.openai.com/api/docs/guides/persistent-reasoning) with a hosted clock and a 24-hour deadline instead of a fixed effort. Tool calls count toward that deadline. Your rollout timeout and token limits still apply, and longer runs can cost more.
+
 ## Codex web search
 
 Codex defaults to `web_search = "cached"`. Set `web_search = "live"` in `[env.agent.harness]` for live results, or `"disabled"` if your provider doesn't support search.

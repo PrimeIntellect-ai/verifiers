@@ -52,7 +52,7 @@ from verifiers.v1.dialects.base import (
     is_sse_done_event,
 )
 from verifiers.v1.dialects.chat import ChatDialect
-from verifiers.v1.dialects.responses import CODEX_SEARCH_ROUTE
+from verifiers.v1.dialects.responses import CODEX_SEARCH_ROUTE, ResponsesDialect
 from verifiers.v1.errors import (
     ProviderError,
     RolloutError,
@@ -1015,6 +1015,11 @@ class InterceptionServer(Interception):
 
         if not session.judge_only:
             try:
+                if (
+                    isinstance(dialect, ResponsesDialect)
+                    and ctx.sampling.reasoning_effort == "persistent"
+                ):
+                    dialect.restore_timing(body, session.trace.assistant_messages)
                 if isinstance(dialect, ChatDialect) and isinstance(
                     body.get("messages"), list
                 ):
