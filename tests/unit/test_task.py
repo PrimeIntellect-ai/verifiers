@@ -11,7 +11,7 @@ from verifiers.v1.rollout import Rollout
 from verifiers.v1.types import AssistantMessage, UserMessage
 
 PLUGGED_FNS_PY = """
-from verifiers.v1 import Trace
+from verifiers.v1 import Trace, stop
 
 
 async def reply_length(trace) -> float:
@@ -28,6 +28,11 @@ async def marker(trace) -> float:
 
 async def two_turns(trace: Trace) -> bool:
     return trace.num_turns >= 2
+
+
+@stop
+async def any_turn(trace: Trace) -> bool:
+    return trace.num_turns >= 1
 """
 
 
@@ -40,7 +45,7 @@ class HookTask(vf.Task[HookData]):
     async def single_turn(self, trace: vf.Trace) -> bool:
         return trace.num_turns >= 1
 
-    @vf.stop(skip_scoring=True)
+    @vf.stop(priority=5, skip_scoring=True)
     async def no_reply(self, trace: vf.Trace) -> bool:
         return trace.last_reply is None
 
@@ -146,6 +151,31 @@ def test_plugged_stops_set_skip_scoring(tmp_path) -> None:
         skips({"no_reply": vf.StopFunctionConfig(skip_scoring=False)})["no_reply"]
         is False
     )
+
+
+def test_plugged_fns_keep_replaced_hook_metadata(tmp_path) -> None:
+    fns = tmp_path / "fns.py"
+    fns.write_text(PLUGGED_FNS_PY)
+    config = vf.TaskConfig(
+        stops={
+            "no_reply": vf.StopFunctionConfig(fn=f"{fns}:any_turn"),
+            "fresh": vf.StopFunctionConfig(fn=f"{fns}:two_turns"),
+        },
+        rewards={
+            "fmt": vf.RewardFunctionConfig(fn=f"{fns}:marker"),
+            "fresh": vf.RewardFunctionConfig(fn=f"{fns}:marker"),
+        },
+    )
+    task = HookTask(HookData(idx=0, prompt="abc"), config)
+    stops = {fn.__name__: fn for fn in task.hooks("stop")}
+    rewards = {fn.__name__: fn for fn in task.hooks("reward")}
+    assert (
+        rewards["fmt"]._vf_weight,
+        stops["no_reply"].stop_priority,
+        stops["no_reply"].stop_skip_scoring,
+    ) == (0.0, 5, True)
+    assert rewards["fresh"]._vf_weight == 1.0
+    assert stops["fresh"].stop_priority == 0
 
 
 def test_skip_scoring_takes_a_reward(tmp_path) -> None:
