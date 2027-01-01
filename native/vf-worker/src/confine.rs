@@ -156,6 +156,13 @@ fn enable_memory_subtree(root: &Path) -> Result<()> {
     Ok(())
 }
 
+fn cgroup_is_capped() -> bool {
+    fs::read_to_string(Path::new(AGENT_CGROUP).join("memory.max"))
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .is_some_and(|n| n > 0)
+}
+
 pub fn setup_cgroup() -> Option<PathBuf> {
     let root = Path::new(CGROUP_ROOT);
     let controllers = fs::read_to_string(root.join("cgroup.controllers")).ok()?;
@@ -167,7 +174,10 @@ pub fn setup_cgroup() -> Option<PathBuf> {
     enable_memory_subtree(root).ok()?;
     let agent = PathBuf::from(AGENT_CGROUP);
     fs::create_dir_all(&agent).ok()?;
-    fs::write(agent.join("memory.max"), format!("{limit}\n")).ok()?;
+    if fs::write(agent.join("memory.max"), format!("{limit}\n")).is_err() {
+        let _ = fs::remove_dir(&agent);
+        return None;
+    }
     let _ = fs::write(agent.join("memory.swap.max"), b"0\n");
     Some(agent)
 }
@@ -563,7 +573,7 @@ pub fn resolve_user(spec: &str) -> Result<UserCreds> {
             Some(uname),
             (!home.is_empty()).then_some(home),
         ),
-        (Some(uid), None) => (uid, 0, None, None),
+        (Some(uid), None) => (uid, uid, None, None),
         (None, None) => bail!("unknown workspace user: {user_part}"),
     };
 
@@ -630,15 +640,19 @@ impl Confinement {
         {
             bail!("switching to workspace user {} requires root worker", c.uid);
         }
-        if unsafe { libc::geteuid() } == 0 && !Path::new(AGENT_CGROUP).is_dir() {
+        if unsafe { libc::geteuid() } == 0 && !cgroup_is_capped() {
             let _ = setup_cgroup();
         }
-        let cgroup_procs = open(
-            Path::new(AGENT_CGROUP).join("cgroup.procs").as_path(),
-            OFlag::O_WRONLY | OFlag::O_CLOEXEC,
-            Mode::empty(),
-        )
-        .ok();
+        let cgroup_procs = cgroup_is_capped()
+            .then(|| {
+                open(
+                    Path::new(AGENT_CGROUP).join("cgroup.procs").as_path(),
+                    OFlag::O_WRONLY | OFlag::O_CLOEXEC,
+                    Mode::empty(),
+                )
+                .ok()
+            })
+            .flatten();
         let mut pid_ns = None;
         let mut mnt_ns = None;
         if let Ok(Some((pfd, mfd))) = ensure_namespace() {
