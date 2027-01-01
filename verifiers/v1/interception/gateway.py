@@ -13,6 +13,7 @@ from pydantic import TypeAdapter, ValidationError
 
 from verifiers.v1 import graph
 from verifiers.v1.dialects import DIALECTS, Dialect
+from verifiers.v1.dialects.responses import ResponsesDialect
 from verifiers.v1.errors import TaskError
 from verifiers.v1.interception import server as proxy
 from verifiers.v1.interception.server import _error, _failure
@@ -152,6 +153,11 @@ async def handle_gateway_turn(
     streaming = bool(payload.get("streaming", dialect.streaming(body)))
 
     try:
+        if (
+            isinstance(dialect, ResponsesDialect)
+            and ctx.sampling.reasoning_effort == "persistent"
+        ):
+            dialect.restore_timing(body, session.trace.assistant_messages)
         prompt = dialect.parse_request(body)
         acp_raw = payload.get("acp")
         acp = ACPInfo.model_validate(acp_raw) if acp_raw is not None else None

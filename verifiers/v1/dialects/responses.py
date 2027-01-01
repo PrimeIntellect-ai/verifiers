@@ -80,7 +80,14 @@ _CLIENT_TOOL_TYPES = (
     "computer_use_preview",
 )
 _WEB_SEARCH_TOOL_TYPE = re.compile(r"web_search(?:_\d{4}_\d{2}_\d{2})?").fullmatch
+_TIMING_ITEMS = (
+    "reasoning_deadline",
+    "current_time_reminder",
+    "clock_call",
+    "clock_call_output",
+)
 _SAFE_INPUT_TYPES = (
+    *_TIMING_ITEMS,
     "input_text",
     "input_file",
     "input_image",
@@ -173,6 +180,9 @@ class ResponsesRequestFilter(RequestFilter):
         if kind == "namespace":
             nested = self.tools(tool.get("tools"), f"{path}.tools")
             return {**tool, "tools": nested} if nested else None
+        # The hosted clock only reports time and cannot access the network.
+        if kind == "clock":
+            return tool
         environment = tool.get("environment")
         if (
             kind in _CLIENT_TOOL_TYPES
@@ -234,6 +244,31 @@ class ResponsesRequestFilter(RequestFilter):
         if kind in (None, "message") and "role" in value and "content" in value:
             return self.blocked(value["content"], f"{path}.content")
         return None if kind in _SAFE_INPUT_TYPES else f"{path}.type"
+
+
+def _pop_persistent(reasoning: dict) -> bool:
+    experimental = reasoning.get("experimental")
+    if not isinstance(experimental, dict) or experimental.get("persistent") != {
+        "deadline": "24h"
+    }:
+        return False
+    remaining = dict(experimental)
+    del remaining["persistent"]
+    if remaining:
+        reasoning["experimental"] = remaining
+    else:
+        reasoning.pop("experimental")
+    return True
+
+
+def _assistant_item(item: dict) -> bool:
+    role = item.get("role")
+    kind = item.get("type") or ""
+    # The provider returns the clock result in the same output as the call.
+    return role == "assistant" or (
+        role is None
+        and (kind == "clock_call_output" or not kind.endswith(("_output", "_response")))
+    )
 
 
 def fold_assistant(items: list[dict] | None) -> AssistantMessage:
@@ -515,6 +550,8 @@ class ResponsesDialect(Dialect[OpenAIResponse]):
             reasoning = dict(reasoning)
             if reasoning.get("effort"):
                 settings["reasoning_effort"] = reasoning.pop("effort")
+            elif _pop_persistent(reasoning):
+                settings["reasoning_effort"] = "persistent"
             if reasoning:
                 settings["reasoning"] = reasoning
             else:
@@ -522,6 +559,41 @@ class ResponsesDialect(Dialect[OpenAIResponse]):
         if "max_output_tokens" in settings:
             settings["max_tokens"] = settings.pop("max_output_tokens")
         return SamplingConfig.model_validate(settings)
+
+    def restore_timing(self, body: RawRequest, replies: list[AssistantMessage]) -> None:
+        """Codex 0.179 drops hosted timing items from stateless history. Restore
+        only items anchored to a provider output ID this branch actually replays."""
+        items = body.get("input")
+        if not isinstance(items, list) or body.get("previous_response_id"):
+            return
+        positions = {
+            item["id"]: i
+            for i, item in enumerate(items)
+            if isinstance(item.get("id"), str) and _assistant_item(item)
+        }
+        if not positions:
+            return
+        missing: dict[int, list[dict]] = {}
+        for reply in replies:
+            pending = []
+            last = None
+            for item in reply.provider_state or []:
+                if (pos := positions.get(item.get("id"))) is not None:
+                    if pending:
+                        missing.setdefault(pos, []).extend(pending)
+                        pending = []
+                    last = pos
+                elif item.get("type") in _TIMING_ITEMS:
+                    pending.append(item)
+            if pending and last is not None:
+                missing.setdefault(last + 1, []).extend(pending)
+        if missing:
+            restored = []
+            for pos, item in enumerate(items):
+                restored.extend(missing.get(pos, ()))
+                restored.append(item)
+            restored.extend(missing.get(len(items), ()))
+            body["input"] = restored
 
     def parse_request(self, body: RawRequest) -> Request:
         prompt: Messages = []
@@ -533,12 +605,7 @@ class ResponsesDialect(Dialect[OpenAIResponse]):
         )
         run: list[dict] = []  # the current run of assistant-side items
         for item in items:
-            role = item.get("role")
-            assistant = (
-                role == "assistant"
-                or role is None
-                and not (item.get("type") or "").endswith(("_output", "_response"))
-            )
+            assistant = _assistant_item(item)
             if run and not assistant:
                 prompt.append(fold_assistant(run))
                 run = []
@@ -632,12 +699,7 @@ class ResponsesDialect(Dialect[OpenAIResponse]):
 
         targets = []
         for item in items or []:
-            role = item.get("role")
-            kind = item.get("type") or ""
-            assistant = role == "assistant" or (
-                role is None and not kind.endswith(("_output", "_response"))
-            )
-            if assistant or role in ("system", "developer"):
+            if _assistant_item(item) or item.get("role") in ("system", "developer"):
                 continue
             targets.append(item)
         for item, old, new in zip(targets, original, rewritten, strict=True):
@@ -775,7 +837,7 @@ class ResponsesDialect(Dialect[OpenAIResponse]):
             and ("/" not in model or model.startswith("openai/"))
         )
         overrides: dict = {**s, "model": model}
-        if reasoning_model:
+        if reasoning_model or reasoning_effort == "persistent":
             # Preserve opaque reasoning state so it can be replayed on the next turn.
             include = list(overrides.get("include") or body.get("include") or [])
             if "reasoning.encrypted_content" not in include:
@@ -788,8 +850,19 @@ class ResponsesDialect(Dialect[OpenAIResponse]):
             **dict(body.get("reasoning") or {}),
             **dict(sampling_reasoning or {}),
         }
-        if reasoning_effort is not None:
+        if reasoning_effort == "persistent":
+            # Persistent reasoning is a deadline, mutually exclusive with fixed effort.
+            reasoning.pop("effort", None)
+            reasoning["experimental"] = {
+                **(reasoning.get("experimental") or {}),
+                "persistent": {"deadline": "24h"},
+            }
+            tools = overrides.get("tools", body.get("tools")) or []
+            if not any(tool.get("type") == "clock" for tool in tools):
+                overrides["tools"] = [*tools, {"type": "clock"}]
+        elif reasoning_effort is not None:
             reasoning["effort"] = reasoning_effort
+            _pop_persistent(reasoning)
         if reasoning:
             overrides["reasoning"] = reasoning
         drop = (
@@ -804,4 +877,7 @@ class ResponsesDialect(Dialect[OpenAIResponse]):
         steered = {
             k: v for k, v in body.items() if k not in drop and k not in overrides
         }
-        return {**steered, **overrides}
+        request = {**steered, **overrides}
+        if reasoning_effort == "persistent":
+            request.pop("truncation", None)
+        return request

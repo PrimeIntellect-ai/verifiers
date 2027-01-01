@@ -59,7 +59,7 @@ from verifiers.v1.dialects.base import (
     is_sse_done_event,
 )
 from verifiers.v1.dialects.chat import ChatDialect
-from verifiers.v1.dialects.responses import CODEX_SEARCH_ROUTE
+from verifiers.v1.dialects.responses import CODEX_SEARCH_ROUTE, ResponsesDialect
 from verifiers.v1.errors import (
     HarnessError,
     ProviderError,
@@ -441,6 +441,11 @@ async def _prepare_request(
         await session.flowing.wait()
         return _error(f"rollout stopped: {session.trace.stop_condition}", 400, dialect)
     try:
+        if (
+            isinstance(dialect, ResponsesDialect)
+            and exchange.ctx.sampling.reasoning_effort == "persistent"
+        ):
+            dialect.restore_timing(body, session.trace.assistant_messages)
         messages = body.get("messages")
         if isinstance(dialect, ChatDialect) and isinstance(messages, list):
             original = dialect.parse_request(body, session.last_request)
