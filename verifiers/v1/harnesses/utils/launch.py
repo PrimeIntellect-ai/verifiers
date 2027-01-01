@@ -54,6 +54,10 @@ class CompactionConfig(BaseConfig):
     summary must be a complete, tool-free text reply, or it is resampled. When no attempt
     gives one, the rollout stops as a `format_violation` (`compaction_failed` when the
     conversation cannot be made to fit). Set 1 for training without summary resampling."""
+    budget_notice: bool = False
+    """Opt-in host-injected notice appended to each post-compaction handoff message
+    reporting authoritative remaining turns, token caps, and active agent time from
+    `RolloutLimits` and `Rollout`."""
 
 
 def compaction_args(compaction: CompactionConfig | None) -> list[str]:

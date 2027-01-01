@@ -321,6 +321,12 @@ class Rollout:
             request_stops=[fn for boundary, fn in stops if boundary is Request],
             response_stops=[fn for boundary, fn in stops if boundary is Response],
             gates_tools=harness.SUPPORTS_TOOL_INTERCEPTION,
+            compaction_budget_notice=bool(
+                getattr(
+                    getattr(harness.config, "compaction", None), "budget_notice", False
+                )
+            ),
+            time_remaining=self._remaining_agent_time,
             codex_version=harness.config.version
             if isinstance(harness, CodexHarness)
             else None,
@@ -1087,6 +1093,11 @@ class Rollout:
         if self._hold_started is not None:
             held += now - max(self._hold_started, self._segment_start)
         return max(0.0, now - self._segment_start - held)
+
+    def _remaining_agent_time(self) -> float | None:
+        if self._agent_time_remaining is None:
+            return None
+        return max(0.0, self._agent_time_remaining - self._segment_agent_time())
 
     def _begin_hold(self) -> None:
         """Hold the rollout for its owner. The hold is the owner's time: the agent
