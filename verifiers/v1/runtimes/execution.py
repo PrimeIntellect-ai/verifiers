@@ -151,8 +151,21 @@ class _Worker:
         return tasks
 
     async def kill(self) -> dict:
+        code = await self.process.poll()
+        if code is not None:
+            self._record_exit(code)
+            return {"exit_code": code}
         pumps = self._drain_pipes()
         try:
+            if self.name == "process":
+                await self.process.terminate()
+                try:
+                    async with asyncio.timeout(2):
+                        code = await self.process.wait()
+                    self._record_exit(code)
+                    return {"exit_code": code}
+                except TimeoutError:
+                    pass
             await self.process.kill()
             code = await self.process.wait()
             self._record_exit(code)
@@ -164,26 +177,7 @@ class _Worker:
 
     async def stop(self) -> None:
         """Let a process worker stop its command's group before it exits."""
-        code = await self.process.poll()
-        if code is not None:
-            self._record_exit(code)
-            return
-        pumps = self._drain_pipes()
-        try:
-            if self.name == "process":
-                await self.process.terminate()
-                try:
-                    async with asyncio.timeout(2):
-                        self._record_exit(await self.process.wait())
-                    return
-                except TimeoutError:
-                    pass
-            await self.process.kill()
-            self._record_exit(await self.process.wait())
-        finally:
-            for pump in pumps:
-                pump.cancel()
-            await asyncio.gather(*pumps, return_exceptions=True)
+        await self.kill()
 
 
 class ExecutionConnection:

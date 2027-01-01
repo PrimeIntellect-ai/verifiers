@@ -597,6 +597,10 @@ pub fn resolve_user(spec: &str) -> Result<UserCreds> {
         (default_gid, gids)
     };
 
+    ensure!(
+        uid != libc::uid_t::MAX && gid != libc::gid_t::MAX && !groups.contains(&libc::gid_t::MAX),
+        "invalid workspace uid or gid"
+    );
     Ok(UserCreds {
         uid,
         gid,
