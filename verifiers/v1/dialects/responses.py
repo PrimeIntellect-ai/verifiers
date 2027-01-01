@@ -65,6 +65,7 @@ _KEEPALIVE_RESPONSE = {
 }
 
 FINAL_EVENTS = ("response.completed", "response.incomplete", "response.failed")
+CODEX_SEARCH_ROUTE = "/v1/alpha/search"
 _TERMINAL_MARKERS = tuple(event.encode() for event in FINAL_EVENTS)
 _STREAM_MARKERS = (*_TERMINAL_MARKERS, b'"error"')
 # Sampling knobs the eval owns, in this format's shape (Responses uses `max_output_tokens`).
@@ -370,6 +371,7 @@ class ResponsesDialect(Dialect[OpenAIResponse]):
         }
     )
     routes = ("/v1/responses", "/responses")
+    aux_routes = (CODEX_SEARCH_ROUTE,)
     upstream_path = "/responses"
     response_type = OpenAIResponse
 

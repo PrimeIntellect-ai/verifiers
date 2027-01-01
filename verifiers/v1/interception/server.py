@@ -52,12 +52,14 @@ from verifiers.v1.dialects.base import (
     is_sse_done_event,
 )
 from verifiers.v1.dialects.chat import ChatDialect
+from verifiers.v1.dialects.responses import CODEX_SEARCH_ROUTE
 from verifiers.v1.errors import (
     ProviderError,
     RolloutError,
     TaskError,
     TunnelError,
 )
+from verifiers.v1.harnesses.codex import CodexHarnessConfig
 from verifiers.v1.interception.base import Interception, Slot
 from verifiers.v1.interception.tunnel import Tunnel, make_tunnel
 from verifiers.v1.interception.tunnel.base import HEALTH_PATH
@@ -789,11 +791,7 @@ class InterceptionServer(Interception):
     def mediate_capabilities(
         self, session: RolloutSession, dialect: Dialect, body: dict
     ) -> tuple[dict, list[str]]:
-        policy = (
-            session.network_policy_source()
-            if session.network_policy_source is not None
-            else session.network_policy
-        )
+        policy = session.current_network_policy
         if not policy.network_restricted:
             return body, []
         mediated, capabilities = dialect.mediate_external_capabilities(body, policy)
@@ -1387,7 +1385,26 @@ class InterceptionServer(Interception):
             model = ctx.model or dialect.request_model(request, body) or ""
             if ctx.model:
                 body["model"] = ctx.model
-            body = self.mediate_capabilities(session, dialect, body)[0]
+            if route == CODEX_SEARCH_ROUTE:
+                # The sandbox can call this route directly. Enforce the same policy
+                # as the Codex provider config, even if the caller edits its TOML.
+                harness = session.trace.agent.config.harness
+                if (
+                    session.judge_only
+                    or not isinstance(harness, CodexHarnessConfig)
+                    or not harness.supports_standalone_search(
+                        ctx, session.current_network_policy
+                    )
+                ):
+                    return _error_response(
+                        dialect, "standalone web search is disabled", status=403
+                    )
+                if harness.web_search == "cached":
+                    body.setdefault("settings", {})["external_web_access"] = False
+                # Like /responses, the search path is relative to the provider base URL.
+                route = route.removeprefix("/v1")
+            else:
+                body = self.mediate_capabilities(session, dialect, body)[0]
             result = await self._client(ctx.client).relay_aux(
                 dialect,
                 dialect.resolve_upstream_path(model, route=route),

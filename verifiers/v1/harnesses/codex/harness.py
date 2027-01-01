@@ -9,8 +9,9 @@ from typing import Literal
 import tomli_w
 
 from verifiers.v1.acp import ACPConfig, ACPHarness, ACPTurn
-from verifiers.v1.clients import ModelContext
+from verifiers.v1.clients import ModelContext, TrainClientConfig
 from verifiers.v1.configs.harness import HarnessConfig, PinnedVersion
+from verifiers.v1.configs.runtime import NetworkPolicyConfig, RuntimeConfig
 from verifiers.v1.harnesses.node import NODE_BIN_DIR, NodePackages
 from verifiers.v1.harnesses.utils.install import remove_dir
 from verifiers.v1.runtimes import Runtime
@@ -43,8 +44,21 @@ class CodexHarnessConfig(HarnessConfig):
     """Enable Codex's native multi-agent v2 tools."""
     web_search: Literal["disabled", "cached", "live"] = "cached"
     """Codex's native web search tool (Codex's own `web_search` setting). Defaults to
-    Codex's own `"cached"` mode; set `"disabled"` for self-hosted providers (vLLM,
-    Dynamo) that reject the Responses `web_search` tool."""
+    `"cached"`. Set `"disabled"` for providers without the Responses `web_search`
+    tool or, for Responses Lite models, the standalone `alpha/search` endpoint."""
+
+    def supports_standalone_search(
+        self, ctx: ModelContext, policy: RuntimeConfig | NetworkPolicyConfig
+    ) -> bool:
+        # The standalone endpoint can open URLs as well as search. Its commands
+        # cannot enforce the rollout's domain restrictions.
+        return (
+            self.web_search != "disabled"
+            and not isinstance(ctx.client, TrainClientConfig)
+            and not (
+                isinstance(policy, NetworkPolicyConfig) and policy.network_restricted
+            )
+        )
 
 
 class CodexHarness(ACPHarness[CodexHarnessConfig]):
@@ -183,6 +197,9 @@ class CodexHarness(ACPHarness[CodexHarnessConfig]):
                     "name": "Verifiers",
                     "base_url": endpoint,
                     "wire_api": "responses",
+                    "supports_standalone_web_search": self.config.supports_standalone_search(
+                        ctx, runtime.config
+                    ),
                     "env_key": "CODEX_INTERCEPT_KEY",
                     "http_headers": {"X-Client-Feature-ID": "codex"},
                 }
