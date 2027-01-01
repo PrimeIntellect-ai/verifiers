@@ -53,7 +53,9 @@ CI_RETRIES = RetryConfig(
             message=(
                 r"\(unavailable\)"
                 r"|HTTP 429:"
+                r"|HTTP 403: Blocked at edge"
                 r"|process stream RPC failed \(not_found\): The sandbox has been terminated"
+                r"|fork/exec /bin/bash: input/output error"
                 r"|^workspace lost by its provider \(GUEST_CRASHED\)$"
                 r"|Upload failed:"
             ),

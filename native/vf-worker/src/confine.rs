@@ -212,7 +212,7 @@ fn open_ns_pair(pid: i32) -> Option<(OwnedFd, OwnedFd)> {
     Some((pid_ns, mnt_ns))
 }
 
-fn spawn_ns_init(dir: &Path) -> Result<Option<i32>> {
+fn spawn_ns_init(dir: &Path, extra_tools: Option<&Path>) -> Result<Option<i32>> {
     let (ready_r, ready_w) = pipe2(OFlag::O_CLOEXEC)?;
     // Pass `ready_w` across exec into `vf-worker ns-init <fd>`.
     let raw_w = ready_w.into_raw_fd();
@@ -228,11 +228,15 @@ fn spawn_ns_init(dir: &Path) -> Result<Option<i32>> {
     };
     ensure!(rc == 0, "fcntl F_SETFD failed");
 
-    let mut child = Command::new("/proc/self/exe")
-        .arg0("vf-ns-init")
+    let mut cmd = Command::new("/proc/self/exe");
+    cmd.arg0("vf-ns-init")
         .arg("ns-init")
         .arg(passed_w.as_raw_fd().to_string())
-        .arg(dir.as_os_str())
+        .arg(dir.as_os_str());
+    if let Some(extra) = extra_tools {
+        cmd.arg(extra.as_os_str());
+    }
+    let mut child = cmd
         .env_remove("VF_EXEC_ID")
         .env_remove("VF_EXEC_SEQ")
         .stdin(std::process::Stdio::null())
@@ -290,7 +294,8 @@ fn ensure_namespace() -> Result<Option<(OwnedFd, OwnedFd)>> {
         return Ok(Some(pair));
     }
 
-    let Some(pid) = spawn_ns_init(&dir)? else {
+    let extra_tools = materialize_dir_chain(Path::new(TOOLS_DIR)).unwrap_or(None);
+    let Some(pid) = spawn_ns_init(&dir, extra_tools.as_deref())? else {
         return Ok(None);
     };
     let pair = open_ns_pair(pid).ok_or_else(|| anyhow!("vf-ns-init {pid} vanished"))?;
@@ -324,36 +329,80 @@ fn mount_c(
     Ok(())
 }
 
-fn pin_ancestors(path: &Path) -> Result<()> {
-    let mut roots = vec![path.to_path_buf()];
-    if let Ok(canon) = fs::canonicalize(path)
-        && canon != path
-    {
-        roots.push(canon);
-    }
-    let mut seen: Vec<PathBuf> = Vec::new();
-    for candidate in &roots {
-        let mut ancestors: Vec<&Path> = candidate
-            .ancestors()
-            .skip(1)
-            .filter(|p| *p != Path::new("/") && !p.as_os_str().is_empty())
-            .collect();
-        ancestors.reverse();
-        for dir in ancestors {
-            if !dir.is_dir() || seen.iter().any(|p| p == dir) {
-                continue;
+/// Replace any symlink component along `path` with a directory bind-mounted to its
+/// resolved target so every ancestor is a real directory that `pin_ancestors` can
+/// turn into a non-renamable mountpoint. Returns the pre-replacement canonical path
+/// when it differs from `path` so both aliases are pinned read-only in `vf-ns-init`.
+fn materialize_dir_chain(path: &Path) -> Result<Option<PathBuf>> {
+    let orig_canon = fs::canonicalize(path)
+        .ok()
+        .filter(|canon| canon.as_path() != path);
+    let mut cur = PathBuf::from("/");
+    for comp in path.components() {
+        let std::path::Component::Normal(part) = comp else {
+            continue;
+        };
+        cur.push(part);
+        match fs::symlink_metadata(&cur) {
+            Ok(meta) if meta.file_type().is_dir() => continue,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                fs::DirBuilder::new().mode(0o755).create(&cur)?;
             }
-            let path_str = std::str::from_utf8(dir.as_os_str().as_bytes())
-                .context("non-UTF8 ancestor path")?;
-            mount_c(
-                Some(path_str),
-                dir,
-                None,
-                (libc::MS_BIND | libc::MS_REC) as libc::c_ulong,
-                None,
-            )?;
-            seen.push(dir.to_path_buf());
+            Ok(meta) if meta.file_type().is_symlink() => {
+                let orig_link = fs::read_link(&cur)?;
+                fs::create_dir_all(&cur)?;
+                let target = fs::canonicalize(&cur)?;
+                let target_str = std::str::from_utf8(target.as_os_str().as_bytes())
+                    .context("non-UTF8 symlink target")?;
+                fs::remove_file(&cur)?;
+                if let Err(err) = fs::DirBuilder::new().mode(0o755).create(&cur) {
+                    let _ = std::os::unix::fs::symlink(&orig_link, &cur);
+                    return Err(err.into());
+                }
+                if let Err(err) = mount_c(
+                    Some(target_str),
+                    &cur,
+                    None,
+                    (libc::MS_BIND | libc::MS_REC) as libc::c_ulong,
+                    None,
+                ) {
+                    let _ = fs::remove_dir(&cur);
+                    let _ = std::os::unix::fs::symlink(&orig_link, &cur);
+                    return Err(err);
+                }
+            }
+            Ok(_) => bail!("non-directory component along {}", cur.display()),
+            Err(err) => return Err(err.into()),
         }
+    }
+    Ok(orig_canon)
+}
+
+fn pin_ancestors(path: &Path) -> Result<()> {
+    let mut ancestors: Vec<&Path> = path
+        .ancestors()
+        .skip(1)
+        .filter(|p| *p != Path::new("/") && !p.as_os_str().is_empty())
+        .collect();
+    ancestors.reverse();
+    for dir in ancestors {
+        let Ok(meta) = fs::symlink_metadata(dir) else {
+            continue;
+        };
+        ensure!(
+            !meta.file_type().is_symlink() && meta.file_type().is_dir(),
+            "ancestor {} is not a real directory",
+            dir.display()
+        );
+        let path_str = std::str::from_utf8(dir.as_os_str().as_bytes())
+            .context("non-UTF8 ancestor path")?;
+        mount_c(
+            Some(path_str),
+            dir,
+            None,
+            (libc::MS_BIND | libc::MS_REC) as libc::c_ulong,
+            None,
+        )?;
     }
     Ok(())
 }
@@ -393,7 +442,7 @@ fn bind_readonly(path: &Path) -> Result<()> {
     mount_c(None, path, None, remount_flags, None)
 }
 
-pub fn run_ns_init(ready_fd: RawFd, state_dir: &str) -> Result<()> {
+pub fn run_ns_init(ready_fd: RawFd, state_dir: &str, extra_tools: Option<&str>) -> Result<()> {
     let mut ready = unsafe { OwnedFd::from_raw_fd(ready_fd) };
     let rc = unsafe { libc::unshare(libc::CLONE_NEWPID | libc::CLONE_NEWNS) };
     if rc < 0 {
@@ -432,6 +481,13 @@ pub fn run_ns_init(ready_fd: RawFd, state_dir: &str) -> Result<()> {
             )?;
             pin_ancestors(Path::new(TOOLS_DIR))?;
             bind_readonly(Path::new(TOOLS_DIR))?;
+            if let Some(extra) = extra_tools {
+                let extra_path = Path::new(extra);
+                if extra_path != Path::new(TOOLS_DIR) && extra_path.exists() {
+                    pin_ancestors(extra_path)?;
+                    bind_readonly(extra_path)?;
+                }
+            }
             bind_readonly(Path::new(CGROUP_ROOT))?;
             if let Ok(mountinfo) = fs::read_to_string("/proc/self/mountinfo") {
                 let prefix = format!("{CGROUP_ROOT}/");

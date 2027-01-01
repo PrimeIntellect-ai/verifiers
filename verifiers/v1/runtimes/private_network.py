@@ -48,6 +48,11 @@ def _is_rate_or_edge_block(exc: BaseException) -> bool:
     return "Blocked at edge" in msg or "HTTP 429" in msg
 
 
+def _is_server_5xx(exc: BaseException) -> bool:
+    msg = str(exc)
+    return any(f"HTTP {code}" in msg for code in (500, 502, 503, 504))
+
+
 WORKSPACE_TAG = "vf-workspace"
 HARNESS_TAG = "vf-harness"
 TASK_TAG = "vf-task"
@@ -226,9 +231,11 @@ async def _lan_group(
             )
 
         async def create() -> str:
+            name = f"vf-{uuid.uuid4().hex[:16]}"
+            # Back off through a full 60s edge rate-limit window, matching PrimeTunnel.
             try:
                 async for attempt in retrying(
-                    retries=5,
+                    retries=7,
                     give_up=_PermanentLanError,
                     label="create prime LAN",
                 ):
@@ -236,10 +243,17 @@ async def _lan_group(
                         async with limiter:
                             try:
                                 network = await client.create_lan_network(
-                                    f"vf-{uuid.uuid4().hex[:16]}", rules=rules
+                                    name, rules=rules
                                 )
                             except Exception as exc:
-                                if not _is_rate_or_edge_block(exc):
+                                if _is_server_5xx(exc):
+                                    # Clean up any half-created LAN with this name before
+                                    # retrying so ambiguous 5xx responses never leak.
+                                    with contextlib.suppress(Exception):
+                                        for item in await client.list_lan_networks():
+                                            if item.name == name:
+                                                await delete_network(item.id)
+                                elif not _is_rate_or_edge_block(exc):
                                     raise _PermanentLanError(str(exc)) from exc
                                 raise
                         stack.push_async_callback(teardown, network.id)

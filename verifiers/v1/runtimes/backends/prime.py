@@ -580,7 +580,7 @@ class PrimeBackend(RuntimeBackend[PrimeRuntimeInfo]):
             # Shield the POST through id capture: teardown must know every id even
             # if the caller cancels before receiving the response.
             boxes: list[Any] = []
-            for delay in (0.5, 1.5, 3.0, 6.0, None):
+            for delay in (0.5, 1.0, 2.0, 4.0, 8.0, 16.0, 30.0, None):
                 try:
                     if gang:
                         boxes = await client.create_gang(requests)

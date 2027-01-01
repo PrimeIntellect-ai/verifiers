@@ -37,7 +37,10 @@ fn main() -> Result<()> {
         }
         [command] if command == "setup" => confine::setup(),
         [command, ready_fd, state_dir] if command == "ns-init" => {
-            confine::run_ns_init(ready_fd.parse()?, state_dir)
+            confine::run_ns_init(ready_fd.parse()?, state_dir, None)
+        }
+        [command, ready_fd, state_dir, extra_tools] if command == "ns-init" => {
+            confine::run_ns_init(ready_fd.parse()?, state_dir, Some(extra_tools))
         }
         [command, rest @ ..] if command == "exec" => {
             let mut confine = false;
