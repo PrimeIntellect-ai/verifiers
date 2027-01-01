@@ -30,6 +30,12 @@ compaction = { summarize_at_tokens = 100000 }
 
 Web search is disabled by default; setting `search = true` enables it and requires `SERPER_API_KEY` on the evaluator host.
 
+## Codex web search
+
+Codex defaults to `web_search = "cached"`. Set `web_search = "live"` in `[env.agent.harness]` for live results, or `"disabled"` if your provider doesn't support search.
+
+Codex chooses the search API by model. Some models use the hosted Responses `web_search` tool. Responses Lite models use a separate `POST /alpha/search` under the same provider base URL, with the same credentials. Verifiers disables this standalone route for training and for rollouts with network restrictions because the route can open URLs outside the allowed domains.
+
 ## A minimal harness implementation
 
 If you want to integrate a custom agent loop or another third-party CLI harness, subclass `Harness` and `HarnessConfig`:
