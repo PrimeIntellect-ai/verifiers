@@ -8,6 +8,57 @@ from verifiers.v1.trace import Trace
 from verifiers.v1.types import AssistantMessage, ToolMessage
 
 
+def _is_responses_output_item(item: Any) -> bool:
+    if not isinstance(item, dict):
+        return False
+    kind = item.get("type")
+    if kind == "reasoning":
+        return isinstance(item.get("id"), str) and isinstance(item.get("summary"), list)
+    if kind == "message":
+        return (
+            isinstance(item.get("id"), str)
+            and item.get("role") == "assistant"
+            and isinstance(item.get("status"), str)
+            and isinstance(item.get("content"), list)
+        )
+    if kind == "function_call":
+        return (
+            isinstance(item.get("call_id"), str)
+            and isinstance(item.get("name"), str)
+            and isinstance(item.get("arguments"), str)
+        )
+    if kind == "custom_tool_call":
+        return (
+            isinstance(item.get("call_id"), str)
+            and isinstance(item.get("name"), str)
+            and isinstance(item.get("input"), str)
+        )
+    return False
+
+
+def _is_responses_output(message: AssistantMessage) -> bool:
+    items = message.provider_state
+    if not items or not all(_is_responses_output_item(item) for item in items):
+        return False
+    state_calls = [
+        (
+            item["call_id"],
+            "custom" if item["type"] == "custom_tool_call" else "function",
+        )
+        for item in items
+        if item["type"] in {"function_call", "custom_tool_call"}
+    ]
+    message_calls = [(call.id, call.type) for call in message.tool_calls or []]
+    return (
+        state_calls == message_calls
+        and (not message.content or any(item["type"] == "message" for item in items))
+        and (
+            not message.reasoning_content
+            or any(item["type"] == "reasoning" for item in items)
+        )
+    )
+
+
 def trace_to_nemo_response(
     trace: Trace,
     responses_create_params: dict[str, Any],
@@ -30,11 +81,7 @@ def trace_to_nemo_response(
         if isinstance(message, AssistantMessage) and node.sampled:
             started = True
             call_types.update((call.id, call.type) for call in message.tool_calls or [])
-            if message.provider_state and all(
-                item.get("type")
-                in {"reasoning", "message", "function_call", "custom_tool_call"}
-                for item in message.provider_state
-            ):
+            if message.provider_state and _is_responses_output(message):
                 output.extend(message.provider_state)
                 continue
             if message.reasoning_content:
@@ -106,14 +153,18 @@ def trace_to_nemo_response(
                     output[index] = item | {"name": tool_name}
                     break
 
+    parallel_tool_calls = responses_create_params.get("parallel_tool_calls")
+    tool_choice = responses_create_params.get("tool_choice")
     return {
         "id": f"resp_{trace.id}",
         "created_at": branches[0].nodes[-1].timestamp,
         "model": str(responses_create_params.get("model") or "verifiers"),
         "object": "response",
         "output": output,
-        "parallel_tool_calls": responses_create_params.get("parallel_tool_calls", True),
-        "tool_choice": responses_create_params.get("tool_choice", "auto"),
+        "parallel_tool_calls": True
+        if parallel_tool_calls is None
+        else parallel_tool_calls,
+        "tool_choice": "auto" if tool_choice is None else tool_choice,
         "tools": responses_create_params.get("tools") or [],
         "status": "completed",
     }
