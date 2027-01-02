@@ -80,26 +80,36 @@ def parse_judge_choice(
     allowed = "|".join(map(re.escape, choices_by_upper))
     choice_re = rf"(?<!\w)({allowed})(?!\w)"
     horizontal_space = r"[^\S\n]"
+    heading = rf"(?:#{{1,6}}{horizontal_space}+)?"
+    md = r"(?:\*\*|__|\*|_)?"
     # Keep trailing whitespace inside each optional group. Adjacent runs of
     # whitespace would retry every possible split when a choice is missing.
-    final_choices = re.findall(
-        rf"^{horizontal_space}*FINAL{horizontal_space}+"
-        rf"(?:JUDGMENT|ANSWER|VERDICT){horizontal_space}*"
-        rf"(?:IS{horizontal_space}*)?(?:[:-]{horizontal_space}*)?{choice_re}",
+    final_match = None
+    for final_match in re.finditer(
+        rf"^{horizontal_space}*{heading}{md}FINAL{horizontal_space}+"
+        rf"(?:JUDGMENT|ANSWER|VERDICT){md}{horizontal_space}*"
+        rf"(?:IS{horizontal_space}*)?(?:[:-]{md}{horizontal_space}*)?{md}{choice_re}",
         text_upper,
         re.MULTILINE,
-    )
-    if final_choices:
-        return choices_by_upper.get(final_choices[-1])
+    ):
+        pass
 
-    if boxed := extract_boxed_answer(text, strict=True).strip():
-        text_upper = boxed.upper()
     verdict_re = (
-        rf"(?:^|\n){horizontal_space}*(?:FINAL\s+JUDGMENT|FINAL\s+ANSWER|FINAL\s+VERDICT|"
-        r"JUDGMENT|VERDICT|ANSWER)\s*(?:IS\s*)?(?:[:-]\s*)?"
+        rf"^{horizontal_space}*{heading}{md}(?:FINAL\s+JUDGMENT|FINAL\s+ANSWER|FINAL\s+VERDICT|"
+        rf"JUDGMENT|VERDICT|ANSWER){md}\s*(?:IS\s*)?(?:[:-]{md}\s*)?"
     )
+    boxed = extract_boxed_answer(text, strict=True).strip()
+    verdict = None
+    if not boxed:
+        for verdict in re.finditer(verdict_re, text_upper, re.MULTILINE):
+            pass
+    if final_match and (verdict is None or verdict.start() <= final_match.start()):
+        return choices_by_upper.get(final_match.group(1))
 
-    verdict = re.search(verdict_re, text_upper)
+    if boxed:
+        text_upper = boxed.upper()
+        for verdict in re.finditer(verdict_re, text_upper, re.MULTILINE):
+            pass
     if verdict:
         match = re.search(choice_re, text_upper[verdict.end() :])
         return choices_by_upper.get(match.group(1)) if match else None
