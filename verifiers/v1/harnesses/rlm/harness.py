@@ -53,8 +53,9 @@ Core `kv` API (`kv.messages()`, `kv.turns()`, `kv.find(...)`, and `kv.slice(...)
 
 Quick reference (clean proactively mid-episode as phases finish, not just at turn 0 or near the limit):
 ```python
-live = kv.info()['live_tokens']  # check live KV tokens; pin key specs/diffs with kv.pin(...)
-stale = [m for m in kv.messages()[1:-2] if m.length > 400 and not m.pinned]  # or slice noisy spans via kv.find/kv.slice
+live = kv.info()['live_tokens']; msgs = kv.messages()
+if len(msgs) > 1: kv.pin(msgs[1])  # pin user brief/specs; msgs[0] is system
+stale = [m for m in msgs[2:-2] if m.length > 300 and not m.pinned] + [t for t in kv.turns()[:-3] if t.role == 'assistant' and t.length > 80 and not t.pinned]
 if stale: kv.evict(stale); kv.commit()
 ```
 
