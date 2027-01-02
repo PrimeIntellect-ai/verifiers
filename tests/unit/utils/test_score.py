@@ -63,3 +63,9 @@ def test_parse_judge_choice_prefers_final_marker_then_boxed() -> None:
     assert (
         vf.parse_judge_choice("Draft: \\boxed{A}\nAnswer: B", choices=("A", "B")) == "A"
     )
+
+
+def test_parse_judge_choice_issue_3629():
+    out = "Answer: The candidate claims yes, but let us check.\n**Final judgment:** no"
+    from verifiers.v1.utils.score import parse_judge_choice
+    assert parse_judge_choice(out, choices=["yes", "no"]) == "no"
