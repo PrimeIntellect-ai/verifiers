@@ -68,6 +68,7 @@ def scoring_transaction(trace: Trace):
     saved = copy.deepcopy(
         (trace.state, trace.rewards, trace.metrics, trace.info, trace.dropped)
     )
+    saved_passed = trace.passed
     try:
         yield
     except BaseException:
@@ -75,6 +76,7 @@ def scoring_transaction(trace: Trace):
             key: trace.info[key] for key in _SCORING_INFO_KEYS if key in trace.info
         }
         trace.state, trace.rewards, trace.metrics, trace.info, trace.dropped = saved
+        trace.passed = saved_passed
         trace.info.update(retained)
         raise
 
@@ -382,6 +384,7 @@ async def grade_task(
                     result.dropped,
                 )
                 trace.info = result.info
+                trace.passed = result.passed
                 try:
                     await stack.aclose()
                 except Exception as e:
