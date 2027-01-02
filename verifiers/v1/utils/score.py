@@ -73,7 +73,7 @@ def parse_judge_choice(
         return None
 
     text = answer.strip()
-    text_upper = text.upper()
+    text_upper = re.sub(r"[\*\_#`]", "", text).upper()
     choices_by_upper = {choice.upper(): choice for choice in choices}
     if len(text_upper) == 1 and text_upper.isalnum():
         return choices_by_upper.get(text_upper)
