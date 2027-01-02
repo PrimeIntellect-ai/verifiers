@@ -4,6 +4,8 @@ import hashlib
 import json
 from typing import Literal
 
+from pydantic import PositiveInt
+
 from verifiers.v1.acp import ACPConfig, ACPHarness, ACPTurn
 from verifiers.v1.clients import ModelContext
 from verifiers.v1.configs.harness import DialectName, HarnessConfig, skill_destination
@@ -82,6 +84,8 @@ class PrimeAgentHarnessConfig(HarnessConfig):
     OpenAI-compatible endpoint that serves only chat completions. Unset, Prime Agent picks the
     provider's native API (Responses for `openai`)."""
     dialect: Literal["auto"] = "auto"
+    context_window: PositiveInt | None = None
+    """Override the native model context window (in tokens) written to `models.json`."""
 
 
 class PrimeAgentHarness(ACPHarness[PrimeAgentHarnessConfig]):
@@ -219,6 +223,11 @@ class PrimeAgentHarness(ACPHarness[PrimeAgentHarnessConfig]):
             provider, model = "openai", ctx.model
         elif provider in ("internal", "dev"):
             provider, model = "prime-inference", ctx.model
+        limits = {}
+        if self.config.context_window is not None:
+            limits["contextWindow"] = self.config.context_window
+        if ctx.sampling.max_tokens is not None:
+            limits["maxTokens"] = ctx.sampling.max_tokens
         models = {
             "providers": {
                 provider: {
@@ -231,6 +240,7 @@ class PrimeAgentHarness(ACPHarness[PrimeAgentHarnessConfig]):
                             "id": model,
                             "reasoning": reasoning,
                             "input": ["text", "image"],
+                            **limits,
                         }
                     ],
                 }
