@@ -759,3 +759,163 @@ def test_prompt_supplied_assistant_messages_are_not_sampled_turns():
     assert [n.sampled for n in trace.nodes] == [False, False, False, True]
     assert trace.num_turns == 1
     assert trace.assistant_messages == [response]
+
+
+@pytest.mark.parametrize(
+    "shape", [[2, 1, 1], [1]], ids=["wrong_size", "missing_dimensions"]
+)
+def test_malformed_routed_experts_leaves_graph_unchanged_and_allows_clean_retry(shape):
+    """A commit rejected for a malformed routed-experts payload must not leave orphan
+    nodes in the trace or corrupt a subsequent retry into two trainable branches."""
+    trace = vf.Trace(
+        agent=vf.AgentInfo(config=vf.AgentConfig()),
+        task=vf.TraceTask(type="Task", data=vf.TaskData(idx=0, prompt="question")),
+    )
+    user = vf.UserMessage(content="question")
+    bad_payload = {
+        "data": base64.b64encode(b"\x01").decode(),
+        "shape": shape,
+        "start": 0,
+    }
+
+    with pytest.raises(ValueError):
+        graph.prepare_turn(trace, [user]).commit(
+            vf.Response(
+                id="bad",
+                created=0,
+                model="test",
+                message=vf.AssistantMessage(content="rejected"),
+                finish_reason="stop",
+                tokens=TurnTokens(
+                    prompt_ids=[10],
+                    completion_ids=[20],
+                    completion_logprobs=[-0.5],
+                    routed_experts=bad_payload,
+                ),
+            )
+        )
+
+    assert trace.nodes == []
+    assert trace.num_turns == 0
+
+    graph.prepare_turn(trace, [user]).commit(
+        vf.Response(
+            id="ok",
+            created=0,
+            model="test",
+            message=vf.AssistantMessage(content="accepted"),
+            finish_reason="stop",
+            tokens=TurnTokens(
+                prompt_ids=[10],
+                completion_ids=[20],
+                completion_logprobs=[-0.5],
+            ),
+        )
+    )
+
+    assert trace.num_turns == 1
+    assert [(b.trainable, [m.content for m in b.messages]) for b in trace.branches] == [
+        (True, ["question", "accepted"])
+    ]
+
+
+def test_malformed_routed_experts_on_second_turn_preserves_prefix_routing():
+    """A malformed routed-experts payload on turn 2 must not append nodes or alter
+    turn 1's stored routing rows."""
+    trace = vf.Trace(
+        agent=vf.AgentInfo(config=vf.AgentConfig()),
+        task=vf.TraceTask(type="Task", data=vf.TaskData(idx=0, prompt="x")),
+    )
+    user1 = vf.UserMessage(content="u1")
+    graph.prepare_turn(trace, [user1]).commit(
+        vf.Response(
+            id="a",
+            created=0,
+            model="t",
+            message=vf.AssistantMessage(content="a1"),
+            finish_reason="stop",
+            tokens=TurnTokens(
+                prompt_ids=[10, 11, 12],
+                completion_ids=[20, 21],
+                message_spans=[(0, 2)],
+                routed_experts=_routed_payload(4, 0, 0),
+            ),
+        )
+    )
+    nodes_before = len(trace.nodes)
+    assert trace.nodes[-1].routed_experts is not None
+    routing_before = trace.nodes[-1].routed_experts.copy()
+
+    prompt2: list[vf.Message] = [
+        user1,
+        vf.AssistantMessage(content="a1"),
+        vf.UserMessage(content="u2"),
+    ]
+    bad_payload = {
+        "data": base64.b64encode(b"\x01\x02").decode(),
+        "shape": [9, 2, 1],
+        "start": 0,
+    }
+    with pytest.raises(ValueError):
+        graph.prepare_turn(trace, prompt2).commit(
+            vf.Response(
+                id="bad2",
+                created=0,
+                model="t",
+                message=vf.AssistantMessage(content="rejected2"),
+                finish_reason="stop",
+                tokens=TurnTokens(
+                    prompt_ids=[10, 11, 12, 20, 21, 30, 31],
+                    completion_ids=[40, 41],
+                    message_spans=[(0, 2), None, (5, 7)],
+                    routed_experts=bad_payload,
+                ),
+            )
+        )
+
+    assert len(trace.nodes) == nodes_before
+    assert trace.num_turns == 1
+    assert trace.nodes[-1].routed_experts is not None
+    assert bool((trace.nodes[-1].routed_experts == routing_before).all())
+
+
+@pytest.mark.parametrize(
+    ("rejected", "match"),
+    [
+        ({"renderer_prompt_ids": [1, 9]}, "cannot align"),
+        ({"message_spans": [(2, 3), (0, 2)]}, "not in prompt order"),
+    ],
+    ids=["prompt_projection", "span_order"],
+)
+def test_rejected_turn_does_not_replace_the_multimodal_token_map(rejected, match):
+    """A turn rejected by a prompt check must not leave its renderer's token map on the trace."""
+    trace = vf.Trace(
+        agent=vf.AgentInfo(config=vf.AgentConfig()),
+        task=vf.TraceTask(type="Task", data=vf.TaskData(idx=0, prompt="x")),
+    )
+    prompt = [vf.SystemMessage(content="s"), vf.UserMessage(content="u")]
+
+    def response(**overrides) -> vf.Response:
+        tokens = {
+            "prompt_ids": [1, 9, 3],
+            "completion_ids": [4],
+            "message_spans": [(0, 2), (2, 3)],
+            "mm_token_type_id_map": {9: 1},
+            **overrides,
+        }
+        return vf.Response(
+            id="r",
+            created=0,
+            model="t",
+            message=vf.AssistantMessage(content="a"),
+            finish_reason="stop",
+            tokens=TurnTokens(**tokens),
+        )
+
+    with pytest.raises(ValueError, match=match):
+        graph.prepare_turn(trace, prompt).commit(response(**rejected))
+    assert trace.nodes == []
+    assert trace.mm_token_type_id_map == {}
+
+    graph.prepare_turn(trace, prompt).commit(response())
+    assert trace.mm_token_type_id_map == {9: 1}
