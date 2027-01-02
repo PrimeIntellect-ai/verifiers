@@ -27,6 +27,20 @@ def test_parse_pytest_outcomes_strips_xfail_xpass_reasons() -> None:
     }
 
 
+def test_parse_pytest_outcomes_strips_unfolded_skip_reasons() -> None:
+    # --no-fold-skipped reports one node ID per skip instead of a count.
+    output = (
+        "SKIPPED tests/test_mod.py::test_param[a - b] - Skipped: no GPU - slow\n"
+        "SKIPPED tests/test_mod.py::test_other - Skipped: unavailable\n"
+        "SKIPPED [2] tests/test_mod.py:24: unavailable\n"
+    )
+
+    assert vf.parse_pytest_outcomes(output) == {
+        "tests/test_mod.py::test_param[a - b]": "SKIPPED",
+        "tests/test_mod.py::test_other": "SKIPPED",
+    }
+
+
 def test_parse_judge_choice_prefers_final_marker_then_boxed() -> None:
     assert (
         vf.parse_judge_choice(

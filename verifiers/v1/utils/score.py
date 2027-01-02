@@ -177,12 +177,12 @@ def parse_pytest_outcomes(output: str | None) -> dict[str, str]:
         if outcome not in PYTEST_OUTCOMES:
             continue
 
-        # SKIPPED short-summary rows use "[N] file.py:line: reason", not a node id.
+        # Folded SKIPPED rows use "[N] file.py:line: reason", not a node id.
         if test_id.startswith("["):
             continue
 
         # A parameterized node ID can itself contain the reason separator.
-        if outcome in ("FAILED", "ERROR", "XFAIL", "XPASS"):
+        if outcome in ("FAILED", "ERROR", "SKIPPED", "XFAIL", "XPASS"):
             start = depth = 0
             while (end := test_id.find(" - ", start)) != -1:
                 depth += test_id.count("[", start, end) - test_id.count("]", start, end)
