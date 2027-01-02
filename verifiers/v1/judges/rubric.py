@@ -149,6 +149,16 @@ def load_criteria(
     names = [criterion.name for criterion in criteria]
     if len(set(names)) != len(names):
         raise ValueError(f"rubric file '{path}' has duplicate criterion names")
+    metric_names = set(names)
+    for criterion in criteria:
+        if isinstance(criterion.choices, dict) or criterion.drop:
+            for answer in criterion.answers:
+                key = f"{criterion.name}/{answer}"
+                if key in metric_names:
+                    raise ValueError(
+                        f"rubric file '{path}' has duplicate metric {key!r}"
+                    )
+                metric_names.add(key)
     overrides = weights or {}
     if unknown := set(overrides) - set(names):
         raise ValueError(
